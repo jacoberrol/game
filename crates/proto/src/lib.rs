@@ -1,0 +1,1 @@
+//! Generated network protocol code.
