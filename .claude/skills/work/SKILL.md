@@ -31,9 +31,13 @@ that depend on open issues. Allow only one protocol or save-format change at a t
 
 6. On fail, or if CI fails, send the problems to a worker, then use a **new** reviewer.
    After 3 failed rounds, label the issue `blocked`, comment with a summary, and tell Jake.
-7. On pass with CI green:
+7. On pass with CI green, merge. Run the check command by itself: piping it hides its
+   exit code. GitHub deletes the remote branch.
 
-       gh pr merge <pr> --squash --delete-branch --match-head-commit <commit>
+       gh pr checks <pr> --watch
+       gh pr merge <pr> --squash --match-head-commit <commit>
+
+   Then remove the worker's worktree if it has no uncommitted work.
 
 8. If CI then fails on `main`, revert first and fix after.
 

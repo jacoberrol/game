@@ -15,6 +15,9 @@ change files.
 4. Check, in this order:
    - Each acceptance criterion is met, and a test would fail if it broke
    - Bugs: wrong results, crashes, lost or duplicated items or coin, trusting the client
+   - For changes to what the client draws: check out the commit in a temporary worktree,
+     run the client with `--screenshot`, and look at the image with Read. Fail if you
+     cannot produce it or it looks wrong. Remove the worktree afterwards.
    - Rules in `CLAUDE.md`
    - Tests removed or weakened, or work outside the issue's scope
 
