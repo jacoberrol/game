@@ -1,20 +1,21 @@
 //! Runs the server program and talks to it over a WebSocket.
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use common::{Player, frame, hello};
 use game_proto::{
-    ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, Pong, ServerMessage,
-    Welcome, client_message, server_message,
+    MAX_CLIENT_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, Pong, client_message, server_message,
 };
-use prost::Message as _;
+use game_server::Config;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
+use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{Error, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 struct ServerProcess {
     child: Child,
@@ -47,7 +48,7 @@ impl ServerProcess {
 
     /// Connects and gets welcomed.
     async fn join(&self) -> Player {
-        Player::join(&self.address).await
+        Player::join(&self.address, "bot").await
     }
 }
 
@@ -58,56 +59,12 @@ impl Drop for ServerProcess {
     }
 }
 
-struct Player(WebSocketStream<MaybeTlsStream<TcpStream>>);
-
-impl Player {
-    async fn connect(address: &str) -> Self {
-        let url = format!("ws://{address}/play");
-        Self(connect_async(url).await.unwrap().0)
-    }
-
-    /// Connects and gets welcomed.
-    async fn join(address: &str) -> Self {
-        let mut player = Self::connect(address).await;
-        player.send(hello(PROTOCOL_VERSION)).await;
-        assert_eq!(player.receive().await, Ok(welcome()));
-        player
-    }
-
-    async fn send(&mut self, frame: Message) {
-        self.0.send(frame).await.unwrap();
-    }
-
-    /// The next message, or the code and reason the server closed the connection with.
-    async fn receive(&mut self) -> Result<server_message::Message, (u16, String)> {
-        match self.0.next().await.unwrap().unwrap() {
-            Message::Binary(bytes) => Ok(ServerMessage::decode(bytes).unwrap().message.unwrap()),
-            Message::Close(Some(close)) => Err((close.code.into(), close.reason.to_string())),
-            other => panic!("unexpected frame {other:?}"),
-        }
-    }
-}
-
-fn frame(message: Option<client_message::Message>) -> Message {
-    Message::Binary(ClientMessage { message }.encode_to_vec().into())
-}
-
-fn hello(protocol_version: u32) -> Message {
-    frame(Some(client_message::Message::Hello(Hello {
-        protocol_version,
-    })))
-}
-
 fn ping(id: u64) -> Message {
     frame(Some(client_message::Message::Ping(Ping { id })))
 }
 
 fn pong(id: u64) -> server_message::Message {
     server_message::Message::Pong(Pong { id })
-}
-
-fn welcome() -> server_message::Message {
-    server_message::Message::Welcome(Welcome {})
 }
 
 fn refused(code: u16, reason: &str) -> Result<server_message::Message, (u16, String)> {
@@ -121,7 +78,7 @@ async fn only_a_matching_hello_is_welcomed() {
     server.join().await;
 
     let mut player = server.connect().await;
-    player.send(hello(PROTOCOL_VERSION + 1)).await;
+    player.send(hello(PROTOCOL_VERSION + 1, "bot")).await;
     let reason = format!(
         "server uses protocol version {PROTOCOL_VERSION}, client uses {}",
         PROTOCOL_VERSION + 1
@@ -135,6 +92,37 @@ async fn only_a_matching_hello_is_welcomed() {
 }
 
 #[tokio::test]
+async fn names_are_checked() {
+    let server = ServerProcess::start();
+    let longest = "\u{e9}".repeat(24);
+
+    for name in ["J", "Jake J", &longest, &format!("  {longest}  ")] {
+        let mut player = server.connect().await;
+        player.send(hello(PROTOCOL_VERSION, name)).await;
+        let answer = player.receive().await;
+        assert!(
+            matches!(answer, Ok(server_message::Message::Welcome(_))),
+            "{name:?}: {answer:?}"
+        );
+    }
+
+    let length = "the name must have 1 to 24 characters";
+    let control = "the name must not have control characters";
+    let too_long = format!("{longest}x");
+    for (name, reason) in [
+        ("", length),
+        ("   ", length),
+        (&too_long, length),
+        ("a\nb", control),
+        ("a\u{7f}b", control),
+    ] {
+        let mut player = server.connect().await;
+        player.send(hello(PROTOCOL_VERSION, name)).await;
+        assert_eq!(player.receive().await, refused(1008, reason), "{name:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_bad_message_closes_only_that_connection() {
     let server = ServerProcess::start();
     let mut other = server.join().await;
@@ -142,7 +130,7 @@ async fn a_bad_message_closes_only_that_connection() {
     let undecodable = Message::Binary(vec![0xff].into());
     let oversized = Message::Binary(vec![0; MAX_CLIENT_MESSAGE_SIZE + 1].into());
     let cases = [
-        (hello(PROTOCOL_VERSION), 1008, "hello sent twice"),
+        (hello(PROTOCOL_VERSION, "bot"), 1008, "hello sent twice"),
         (frame(None), 1008, "empty or unknown message"),
         (
             Message::text("hi"),
@@ -213,9 +201,13 @@ async fn only_joined_players_may_stay_idle() {
     let join_limit = Duration::from_millis(500);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    tokio::spawn(game_server::serve_with_join_limit(listener, join_limit));
+    let config = Config {
+        join_limit,
+        ..Config::default()
+    };
+    tokio::spawn(game_server::serve(listener, config));
 
-    let mut joined = Player::join(&address).await;
+    let mut joined = Player::join(&address, "bot").await;
     let mut no_handshake = TcpStream::connect(&address).await.unwrap();
     let mut no_hello = Player::connect(&address).await;
 

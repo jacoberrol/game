@@ -1,0 +1,71 @@
+//! A client for tests.
+
+use futures_util::{SinkExt, StreamExt};
+use game_proto::server_message::Message as Received;
+use game_proto::{ClientMessage, Hello, PROTOCOL_VERSION, ServerMessage, client_message};
+use prost::Message as _;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{WebSocketStream, client_async};
+
+pub struct Player(WebSocketStream<TcpStream>);
+
+impl Player {
+    pub async fn connect(address: &str) -> Self {
+        Self::start(TcpStream::connect(address).await.unwrap()).await
+    }
+
+    /// Opens the WebSocket on a connection.
+    pub async fn start(stream: TcpStream) -> Self {
+        let url = format!("ws://{}/play", stream.peer_addr().unwrap());
+        Self(client_async(url, stream).await.unwrap().0)
+    }
+
+    /// Connects and gets welcomed.
+    pub async fn join(address: &str, name: &str) -> Self {
+        let mut player = Self::connect(address).await;
+        player.send(hello(PROTOCOL_VERSION, name)).await;
+        let answer = player.receive_any().await;
+        assert!(matches!(answer, Ok(Received::Welcome(_))), "{answer:?}");
+        player
+    }
+
+    pub async fn send(&mut self, frame: Message) {
+        self.0.send(frame).await.unwrap();
+    }
+
+    /// The next message, or the code and reason the server closed the connection with.
+    pub async fn receive_any(&mut self) -> Result<Received, (u16, String)> {
+        match self.0.next().await.unwrap().unwrap() {
+            Message::Binary(bytes) => Ok(ServerMessage::decode(bytes).unwrap().message.unwrap()),
+            Message::Close(Some(close)) => Err((close.code.into(), close.reason.to_string())),
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    /// Like [`receive_any`](Self::receive_any), but skips what the server sends on its own.
+    pub async fn receive(&mut self) -> Result<Received, (u16, String)> {
+        loop {
+            match self.receive_any().await {
+                Ok(
+                    Received::PlayerList(_)
+                    | Received::Positions(_)
+                    | Received::ChunkColumn(_)
+                    | Received::DropColumns(_),
+                ) => {}
+                other => return other,
+            }
+        }
+    }
+}
+
+pub fn frame(message: Option<client_message::Message>) -> Message {
+    Message::Binary(ClientMessage { message }.encode_to_vec().into())
+}
+
+pub fn hello(protocol_version: u32, name: &str) -> Message {
+    frame(Some(client_message::Message::Hello(Hello {
+        protocol_version,
+        name: name.to_owned(),
+    })))
+}

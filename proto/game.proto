@@ -11,6 +11,7 @@ message ClientMessage {
   oneof message {
     Hello hello = 1;
     Ping ping = 2;
+    Input input = 3;
   }
 }
 
@@ -18,15 +19,107 @@ message ServerMessage {
   oneof message {
     Welcome welcome = 1;
     Pong pong = 2;
+    PlayerList player_list = 3;
+    Positions positions = 4;
+    ChunkColumn chunk_column = 5;
+    DropColumns drop_columns = 6;
   }
 }
 
 message Hello {
   // Must equal the server's version.
   uint32 protocol_version = 1;
+  // 1 to 24 characters after removing spaces around it, without control characters.
+  string name = 2;
 }
 
-message Welcome {}
+// Always the first message from the server.
+message Welcome {
+  // Not used by anyone else until the server restarts.
+  uint32 player_id = 1;
+  // Where the player's feet are.
+  Vector spawn = 2;
+  // The text of the server's items.toml, recipes.toml and movement.toml.
+  string items = 3;
+  string recipes = 4;
+  string movement = 5;
+  // The item ID for each block number used in chunks. 0 is air and not listed.
+  map<uint32, string> item_numbers = 6;
+}
+
+// In blocks, or blocks per second. y is up.
+message Vector {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+// What the player wants to do in one simulation step. The client sends one per step, 20 a
+// second. The server runs them in order, but no more than real time allows, and skips the
+// oldest when too many are waiting.
+message Input {
+  // Counts up from 1.
+  uint64 number = 1;
+  // Walking to the right and forward, from -1 to 1.
+  double right = 2;
+  double forward = 3;
+  bool jump = 4;
+  // In radians. Yaw grows to the right and is 0 along negative z. Pitch grows upward.
+  double yaw = 5;
+  double pitch = 6;
+}
+
+// Everyone on the server, including the receiver. Sent when someone joins or leaves.
+message PlayerList {
+  repeated ListedPlayer players = 1;
+}
+
+message ListedPlayer {
+  uint32 id = 1;
+  string name = 2;
+}
+
+// Sent 10 times a second. Some are left out when the connection is slow.
+message Positions {
+  // The last input that was run or skipped, or 0 before the first.
+  uint64 last_input = 1;
+  // The receiver's own state after that input, exactly as the server has it.
+  Vector position = 2;
+  Vector velocity = 3;
+  bool on_ground = 4;
+  // Every other player near enough to see. One who is missing is out of sight.
+  repeated OtherPlayer others = 5;
+}
+
+message OtherPlayer {
+  uint32 id = 1;
+  // The feet, in blocks.
+  float x = 2;
+  float y = 3;
+  float z = 4;
+  // In radians, as in Input.
+  float yaw = 5;
+  float pitch = 6;
+}
+
+// All chunks at one place, sent closest first. x and z count chunks.
+message ChunkColumn {
+  int32 x = 1;
+  int32 z = 2;
+  // From the bottom up, in the compact form of game-core.
+  repeated bytes chunks = 3;
+}
+
+// The receiver is far from these columns and gets no more changes to them. They are sent
+// again when the player comes back.
+message DropColumns {
+  repeated ColumnPosition columns = 1;
+}
+
+message ColumnPosition {
+  int32 x = 1;
+  int32 z = 2;
+}
 
 message Ping {
   uint64 id = 1;

@@ -76,8 +76,18 @@ Catalog changes take effect when the server restarts.
 
 - One simulation thread owns all world state in memory and runs 20 ticks a second.
   Network tasks talk to it through queues, so game logic needs no locks.
+- The simulation never waits for the network or for new land. A few other threads generate
+  and encode chunks, and all players share one copy.
+- If a step runs long, the lost time is skipped, not caught up with a burst of steps.
 - Position updates go out 10 times a second and the client smooths between them.
-- Players receive only nearby chunks and changes.
+- Players receive only nearby chunks and changes. Chunks are sent as columns, closest first,
+  up to 9 columns away: one more than the client draws, because it needs the neighbors.
+  They are dropped beyond 11. Players see each other within the same 9 columns.
+- The client sends one numbered input per step. The server runs only as many as real time
+  allows, saving up to 10 steps for a network hiccup. After that a player without inputs
+  still falls. Inputs beyond a short queue are skipped, oldest first.
+- Each player has a short queue of outgoing messages. While it is full, position updates are
+  skipped, and chunks, drops and player lists wait until there is room.
 - The server checks every action: reach, speed, inventory, plot permission.
 - Machines and upkeep run on a slow timer, not every tick.
 
@@ -96,8 +106,11 @@ Catalog changes take effect when the server restarts.
 One WebSocket per player, at `/play`, carries all gameplay. Each binary frame holds exactly
 one protobuf message: `ClientMessage` to the server, `ServerMessage` to the client.
 
-- The first client message must be `Hello` with the server's protocol version. The server
-  answers with `Welcome`.
+- The first client message must be `Hello` with the server's protocol version and a name of
+  1 to 24 characters. The server answers with `Welcome`: the player's ID, the spawn point,
+  the text of the catalog and movement files, and the world's block numbers.
+- Position updates name the last input they include and hold the player's own exact state,
+  so that the client can predict its movement.
 - A client message can be at most 64 KiB and a server message at most 4 MiB. Larger ones are
   rejected before they are buffered.
 - The server closes a connection that breaks the protocol and gives a short reason. Other
@@ -107,10 +120,14 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 |---|---|
 | 1003 | Text instead of binary |
 | 1007 | Message cannot be decoded |
-| 1008 | Broken protocol rule, such as a missing hello or a version mismatch |
+| 1008 | Broken protocol rule, such as a missing hello, a bad name or a version mismatch |
 | 1009 | Message too large |
 
-- Neither side sends keepalives yet, so tests can show whether a host cuts idle connections.
+- A player whose connection takes more than 10 seconds to accept one message is disconnected.
+- Neither side sends keepalives. Inputs and position updates keep a joined player's
+  connection busy.
+- With 20 bots walking near each other, each received about 1 MB when joining and then
+  14 kB/s.
 
 **Why not gRPC:** VMs on exe.dev have no public IP, and traffic arrives through an HTTPS
 proxy. That proxy forwards HTTP/1.1 only, and gRPC needs HTTP/2. A WebSocket through the

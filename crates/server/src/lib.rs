@@ -1,18 +1,23 @@
-//! The game server's network side.
+//! The game server. This file is the network side; one thread in [`simulation`] owns the game.
+
+mod simulation;
+mod world;
 
 use std::pin::pin;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use game_proto::{
-    ClientMessage, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Pong,
-    ServerMessage, Welcome, client_message, server_message,
+    ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Pong,
+    ServerMessage, client_message, server_message,
 };
 use prost::Message as _;
+use prost::bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -21,31 +26,76 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
-/// Messages waiting for one player before the server stops reading from them.
-const OUTBOUND_QUEUE: usize = 64;
+use crate::simulation::Join;
+
+/// Messages waiting for one player before the server stops reading from them. Few, so that
+/// positions are recent when they are sent.
+const OUTBOUND_QUEUE: usize = 16;
+
+/// Longest player name in characters.
+const MAX_NAME_LENGTH: usize = 24;
 
 /// How long a refused player has to receive the reason.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long a new connection has to complete the WebSocket handshake and send a valid hello.
-const JOIN_LIMIT: Duration = Duration::from_secs(10);
 
 /// Keeps a repeating accept error from using all the CPU.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 type Socket = WebSocketStream<TcpStream>;
 
-/// Serves players on `listener` forever.
-pub async fn serve(listener: TcpListener) -> ! {
-    serve_with_join_limit(listener, JOIN_LIMIT).await
+pub struct Config {
+    /// What the world is generated from.
+    pub seed: u64,
+    /// How long a new connection has to complete the WebSocket handshake and send a valid
+    /// hello.
+    pub join_limit: Duration,
+    /// How long sending one message may take before the player is disconnected.
+    pub send_limit: Duration,
+    /// Gets the time each simulation step took, for tests.
+    pub step_times: Option<Sender<Duration>>,
 }
 
-/// Like [`serve`], but closes connections that have not joined within `join_limit`.
-pub async fn serve_with_join_limit(listener: TcpListener, join_limit: Duration) -> ! {
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            seed: 1,
+            join_limit: Duration::from_secs(10),
+            send_limit: Duration::from_secs(10),
+            step_times: None,
+        }
+    }
+}
+
+/// Serves players on `listener` forever.
+///
+/// # Panics
+///
+/// If the simulation thread fails, because nobody can play without it.
+pub async fn serve(listener: TcpListener, config: Config) -> ! {
+    let (joins, new_players) = std::sync::mpsc::channel();
+    let (running, stopped) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        // Dropped when this thread ends for any reason.
+        let _running = running;
+        simulation::run(config.seed, new_players, config.step_times);
+    });
+    tokio::select! {
+        _ = stopped => panic!("the simulation stopped"),
+        never = accept(listener, joins, config.join_limit, config.send_limit) => never,
+    }
+}
+
+async fn accept(
+    listener: TcpListener,
+    joins: Sender<Join>,
+    join_limit: Duration,
+    send_limit: Duration,
+) -> ! {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                tokio::spawn(handle_connection(stream, join_limit));
+                let joins = joins.clone();
+                tokio::spawn(handle_connection(stream, joins, join_limit, send_limit));
             }
             // For example, too many open files. Players who already joined can keep playing.
             Err(error) => {
@@ -56,7 +106,12 @@ pub async fn serve_with_join_limit(listener: TcpListener, join_limit: Duration) 
     }
 }
 
-async fn handle_connection(stream: TcpStream, join_limit: Duration) {
+async fn handle_connection(
+    stream: TcpStream,
+    joins: Sender<Join>,
+    join_limit: Duration,
+    send_limit: Duration,
+) {
     let join_deadline = Instant::now() + join_limit;
     // Only costs delay if it fails.
     let _ = stream.set_nodelay(true);
@@ -73,11 +128,11 @@ async fn handle_connection(stream: TcpStream, join_limit: Duration) {
 
     let (sink, mut inbound) = socket.split();
     let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
-    let mut writing = pin!(write_messages(sink, queue));
+    let mut writing = pin!(write_messages(sink, queue, send_limit));
     let result = tokio::select! {
         biased;
-        result = run_player(&mut inbound, outbound, join_deadline) => result,
-        // The connection failed.
+        result = run_player(&mut inbound, outbound, joins, join_deadline) => result,
+        // The connection failed or is too slow.
         _ = &mut writing => return,
     };
     if let Err(refusal) = result {
@@ -100,14 +155,16 @@ fn check_path(request: &Request, response: Response) -> Result<Response, ErrorRe
     Err(not_found)
 }
 
-/// Sends queued messages until the queue closes or the connection fails.
+/// Sends queued messages until the queue closes, the connection fails, or one message takes
+/// longer than `send_limit`.
 async fn write_messages(
     mut sink: SplitSink<Socket, Message>,
-    mut queue: mpsc::Receiver<ServerMessage>,
+    mut queue: mpsc::Receiver<Bytes>,
+    send_limit: Duration,
 ) -> SplitSink<Socket, Message> {
     while let Some(message) = queue.recv().await {
-        let frame = Message::Binary(message.encode_to_vec().into());
-        if sink.send(frame).await.is_err() {
+        let sending = sink.send(Message::Binary(message));
+        if !matches!(timeout(send_limit, sending).await, Ok(Ok(()))) {
             break;
         }
     }
@@ -134,7 +191,8 @@ async fn refuse(
 /// Handles one player's messages until the player leaves, or returns why to refuse them.
 async fn run_player(
     inbound: &mut SplitStream<Socket>,
-    outbound: mpsc::Sender<ServerMessage>,
+    outbound: mpsc::Sender<Bytes>,
+    joins: Sender<Join>,
     join_deadline: Instant,
 ) -> Result<(), CloseFrame> {
     use client_message::Message;
@@ -148,30 +206,64 @@ async fn run_player(
     let Some(Message::Hello(hello)) = first.message else {
         return Err(broken_rule("the first message must be hello"));
     };
+    let name = check_hello(&hello)?;
+
+    let (accepted, inputs) = oneshot::channel();
+    let join = Join {
+        name,
+        outbound: outbound.clone(),
+        accepted,
+    };
+    if joins.send(join).is_err() {
+        return Ok(());
+    }
+    // The simulation queues the welcome before it accepts, so no pong can come first.
+    // Dropping `inputs` tells it that the player left.
+    let Ok(inputs) = inputs.await else {
+        return Ok(());
+    };
+    while let Some(next) = next_message(inbound).await? {
+        let delivered = match next.message {
+            Some(Message::Input(input)) => inputs.send(input).await.is_ok(),
+            Some(Message::Ping(ping)) => {
+                let pong = encode(server_message::Message::Pong(Pong { id: ping.id }));
+                outbound.send(pong).await.is_ok()
+            }
+            Some(Message::Hello(_)) => return Err(broken_rule("hello sent twice")),
+            None => return Err(broken_rule("empty or unknown message")),
+        };
+        if !delivered {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The player's name, or why they cannot join.
+fn check_hello(hello: &Hello) -> Result<String, CloseFrame> {
     if hello.protocol_version != PROTOCOL_VERSION {
         return Err(broken_rule(format!(
             "server uses protocol version {PROTOCOL_VERSION}, client uses {}",
             hello.protocol_version
         )));
     }
-
-    let mut reply = server_message::Message::Welcome(Welcome {});
-    loop {
-        let message = ServerMessage {
-            message: Some(reply),
-        };
-        if outbound.send(message).await.is_err() {
-            return Ok(());
-        }
-        let Some(next) = next_message(inbound).await? else {
-            return Ok(());
-        };
-        reply = match next.message {
-            Some(Message::Ping(ping)) => server_message::Message::Pong(Pong { id: ping.id }),
-            Some(Message::Hello(_)) => return Err(broken_rule("hello sent twice")),
-            None => return Err(broken_rule("empty or unknown message")),
-        };
+    let name = hello.name.trim();
+    if !(1..=MAX_NAME_LENGTH).contains(&name.chars().count()) {
+        return Err(broken_rule(format!(
+            "the name must have 1 to {MAX_NAME_LENGTH} characters"
+        )));
     }
+    if name.contains(char::is_control) {
+        return Err(broken_rule("the name must not have control characters"));
+    }
+    Ok(name.to_owned())
+}
+
+fn encode(message: server_message::Message) -> Bytes {
+    let message = ServerMessage {
+        message: Some(message),
+    };
+    message.encode_to_vec().into()
 }
 
 /// The player's next message, or `None` once the connection has ended.

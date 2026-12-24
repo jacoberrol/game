@@ -1,8 +1,11 @@
-//! Headless client that measures round-trip delay and reports disconnects.
+//! Headless client that walks around, and measures round-trip delay and bandwidth.
 
-use std::collections::VecDeque;
+mod walk;
+
+use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -13,13 +16,21 @@ use game_proto::{
 };
 use prost::Message as _;
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
-/// Pings a game server and reports round-trip delay. Exits non-zero if the connection fails or
-/// a pong is missing.
+use crate::walk::Walker;
+
+/// Time between inputs. The server runs 20 steps a second.
+const STEP: Duration = Duration::from_millis(50);
+
+/// A bot starts walking once no land has arrived for this long.
+const SETTLED: Duration = Duration::from_secs(1);
+
+/// Joins a game server, walks around, and reports round-trip delay and bandwidth. Exits
+/// non-zero if a connection fails, a pong is missing or the server breaks the protocol.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -35,6 +46,9 @@ struct Args {
     /// Seconds to wait for each pong, and for the connection to be ready
     #[arg(long, default_value = "10", value_name = "SECONDS", value_parser = positive_seconds)]
     pong_timeout: Duration,
+    /// Number of players to join as
+    #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..))]
+    bots: u32,
 }
 
 fn positive_seconds(text: &str) -> Result<Duration, String> {
@@ -47,98 +61,221 @@ fn positive_seconds(text: &str) -> Result<Duration, String> {
 
 type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// What one bot measured. Traffic is the size of all messages, without the small overhead of
+/// WebSocket, TLS and TCP.
+#[derive(Default)]
+struct Report {
+    round_trips: Vec<Duration>,
+    received: usize,
+    sent: usize,
+    /// Time and bytes received until the land around the bot had arrived.
+    joining: (Duration, usize),
+    /// Set once the bot walks.
+    walking: Option<Walking>,
+}
+
+struct Walking {
+    since: Instant,
+    /// Traffic before walking.
+    received: usize,
+    sent: usize,
+    /// Set at the end.
+    seconds: f64,
+    meters: f64,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = Arc::new(Args::parse());
+    let bots: Vec<_> = (1..=args.bots)
+        .map(|number| tokio::spawn(run_bot(args.clone(), number)))
+        .collect();
+    let mut reports = Vec::new();
+    let mut failed = false;
+    for bot in bots {
+        match bot.await {
+            Ok(Some((report, succeeded))) => {
+                reports.push(report);
+                failed |= !succeeded;
+            }
+            Ok(None) | Err(_) => failed = true,
+        }
+    }
+    if !reports.is_empty() {
+        print_reports(&reports);
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
 
-    let connection = match timeout(args.pong_timeout, connect(&args.url)).await {
+/// Plays as one bot and returns what it measured and whether it lasted to the end, or `None`
+/// if it could not join. Prints the reason if it fails.
+async fn run_bot(args: Arc<Args>, number: u32) -> Option<(Report, bool)> {
+    let name = format!("bot-{number}");
+    let mut report = Report::default();
+    let connection = match timeout(args.pong_timeout, connect(&args.url, &name, &mut report)).await
+    {
         Ok(Ok(connection)) => connection,
         Ok(Err(error)) => {
-            eprintln!("could not connect: {error}");
-            return ExitCode::FAILURE;
+            eprintln!("{name} could not connect: {error}");
+            return None;
         }
         Err(_) => {
             eprintln!(
-                "could not connect: no welcome within {:?}",
+                "{name} could not connect: no welcome within {:?}",
                 args.pong_timeout
             );
-            return ExitCode::FAILURE;
+            return None;
         }
     };
     let connected = Instant::now();
-    println!("connected to {}", args.url);
+    println!("{name} connected to {}", args.url);
 
-    let mut round_trips = Vec::new();
-    let result = ping(&args, connection, &mut round_trips).await;
+    let mut walker = Walker::new(number);
+    let result = play(&args, connection, &mut walker, &mut report).await;
     let elapsed = connected.elapsed().as_secs_f64();
+    if let Some(walking) = &mut report.walking {
+        walking.seconds = walking.since.elapsed().as_secs_f64();
+        walking.meters = walker.meters();
+    }
+    let succeeded = result.is_ok();
+    match result {
+        Ok(()) => {
+            println!("{name} had no disconnect in {elapsed:.1} s");
+        }
+        Err(error) => {
+            eprintln!("{name} failed after {elapsed:.1} s: {error}");
+        }
+    }
+    Some((report, succeeded))
+}
 
+/// Prints all round trips together, and the average traffic of one player.
+fn print_reports(reports: &[Report]) {
+    let mut round_trips: Vec<_> = (reports.iter())
+        .flat_map(|report| report.round_trips.iter().copied())
+        .collect();
     round_trips.sort_unstable();
-    match (percentile(&round_trips, 50), percentile(&round_trips, 99)) {
-        (Some(median), Some(p99)) => println!(
+    if let (Some(median), Some(p99)) = (percentile(&round_trips, 50), percentile(&round_trips, 99))
+    {
+        println!(
             "{} pongs, round trip median {:.2} ms, p99 {:.2} ms",
             round_trips.len(),
             median.as_secs_f64() * 1000.0,
             p99.as_secs_f64() * 1000.0
-        ),
-        _ => println!("0 pongs"),
+        );
     }
-    match result {
-        Ok(()) => {
-            println!("no disconnect in {elapsed:.1} s");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("failed after {elapsed:.1} s: {error}");
-            ExitCode::FAILURE
-        }
+    let joining = |value: fn(&Report) -> f64| average(reports.iter().map(value));
+    println!(
+        "joining, per player: received {:.0} kB in {:.1} s",
+        joining(|report| report.joining.1 as f64 / 1000.0),
+        joining(|report| report.joining.0.as_secs_f64()),
+    );
+    let walks: Vec<_> = (reports.iter())
+        .filter_map(|report| Some((report, report.walking.as_ref()?)))
+        .collect();
+    if walks.is_empty() {
+        println!("walking: not started");
+        return;
     }
+    let walking = |value: fn(&Report, &Walking) -> f64| {
+        average(walks.iter().map(|(report, walking)| value(report, walking)))
+    };
+    println!(
+        "walking, per player: received {:.1} kB/s, sent {:.1} kB/s, went {:.0} m in {:.1} s",
+        walking(|report, walking| {
+            (report.received - walking.received) as f64 / 1000.0 / walking.seconds
+        }),
+        walking(|report, walking| (report.sent - walking.sent) as f64 / 1000.0 / walking.seconds),
+        walking(|_, walking| walking.meters),
+        walking(|_, walking| walking.seconds),
+    );
+}
+
+fn average(values: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let count = values.len() as f64;
+    values.sum::<f64>() / count
 }
 
 /// Connects, says hello and waits for the welcome.
-async fn connect(url: &str) -> Result<Connection, Box<dyn Error>> {
+async fn connect(
+    url: &str,
+    name: &str,
+    report: &mut Report,
+) -> Result<Connection, Box<dyn Error + Send + Sync>> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE));
     // No keepalive: it would hide whether a host cuts idle connections.
     let disable_nagle = true;
     let (mut connection, _) = connect_async_with_config(url, Some(config), disable_nagle).await?;
-    connection
-        .send(client_frame(client_message::Message::Hello(Hello {
-            protocol_version: PROTOCOL_VERSION,
-        })))
-        .await?;
-    match next_message(&mut connection).await? {
+    let hello = client_message::Message::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        name: name.to_owned(),
+    });
+    send(&mut connection, hello, report).await?;
+    match next_message(&mut connection, report).await? {
         server_message::Message::Welcome(_) => Ok(connection),
         other => Err(format!("expected welcome, got {other:?}").into()),
     }
 }
 
-/// Pings at the start, at every interval and at the end, and collects round-trip times.
-async fn ping(
+/// Pings at the start, at every interval and at the end, and collects round-trip times. In
+/// between it sends an input every step, and walks once the land around it has arrived.
+async fn play(
     args: &Args,
     mut connection: Connection,
-    round_trips: &mut Vec<Duration>,
-) -> Result<(), Box<dyn Error>> {
+    walker: &mut Walker,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use server_message::Message;
+
     let start = Instant::now();
     let end = start + args.duration;
     let mut next_ping = Some(start);
     let mut next_id = 0;
     // Pings without a pong yet, oldest first.
     let mut waiting: VecDeque<(u64, Instant)> = VecDeque::new();
+    let mut steps = interval(STEP);
+    // Keeps to 20 inputs a second on average.
+    steps.set_missed_tick_behavior(MissedTickBehavior::Burst);
+    let mut last_land = start;
+    let mut columns = HashSet::new();
 
     while next_ping.is_some() || !waiting.is_empty() {
         let deadline = waiting.front().map(|(_, sent)| *sent + args.pong_timeout);
         tokio::select! {
             // Read first, so a pong that has arrived is never counted as late.
             biased;
-            message = next_message(&mut connection) => match (message?, waiting.pop_front()) {
-                (server_message::Message::Pong(pong), Some((id, sent))) if pong.id == id => {
-                    round_trips.push(sent.elapsed());
+            message = next_message(&mut connection, report) => match message? {
+                Message::Pong(pong) => match waiting.pop_front() {
+                    Some((id, sent)) if pong.id == id => report.round_trips.push(sent.elapsed()),
+                    oldest => {
+                        let expected = oldest.map(|(id, _)| id);
+                        return Err(format!("got {pong:?}, expected pong {expected:?}").into());
+                    }
+                },
+                Message::Positions(positions) => walker.update(&positions),
+                Message::ChunkColumn(column) => {
+                    if !columns.insert((column.x, column.z)) {
+                        return Err(format!("got column {}, {} twice", column.x, column.z).into());
+                    }
+                    if report.walking.is_none() {
+                        last_land = Instant::now();
+                        report.joining = (last_land - start, report.received);
+                    }
                 }
-                (other, oldest) => {
-                    let expected = oldest.map(|(id, _)| id);
-                    return Err(format!("got {other:?}, expected pong {expected:?}").into());
-                }
+                Message::DropColumns(dropped) => for column in dropped.columns {
+                    if !columns.remove(&(column.x, column.z)) {
+                        let (x, z) = (column.x, column.z);
+                        return Err(format!("told to drop column {x}, {z} without having it").into());
+                    }
+                },
+                Message::PlayerList(_) => {}
+                Message::Welcome(_) => return Err("welcomed twice".into()),
             },
             () = sleep_until(deadline.unwrap_or(end)), if deadline.is_some() => {
                 return Err(format!("no pong within {:?}", args.pong_timeout).into());
@@ -146,11 +283,25 @@ async fn ping(
             () = sleep_until(next_ping.unwrap_or(end)), if next_ping.is_some() => {
                 waiting.push_back((next_id, Instant::now()));
                 let ping = client_message::Message::Ping(Ping { id: next_id });
-                connection.send(client_frame(ping)).await?;
+                send(&mut connection, ping, report).await?;
                 next_id += 1;
                 next_ping = next_ping
                     .filter(|at| *at < end)
                     .map(|at| end.min(at + args.interval));
+            }
+            _ = steps.tick() => {
+                if report.walking.is_none() && last_land.elapsed() >= SETTLED {
+                    report.walking = Some(Walking {
+                        since: Instant::now(),
+                        received: report.received,
+                        sent: report.sent,
+                        seconds: 0.0,
+                        meters: 0.0,
+                    });
+                    walker.start();
+                }
+                let input = client_message::Message::Input(walker.next_input());
+                send(&mut connection, input, report).await?;
             }
         }
     }
@@ -159,10 +310,12 @@ async fn ping(
 
 async fn next_message(
     connection: &mut Connection,
-) -> Result<server_message::Message, Box<dyn Error>> {
+    report: &mut Report,
+) -> Result<server_message::Message, Box<dyn Error + Send + Sync>> {
     while let Some(frame) = connection.next().await {
         match frame? {
             Message::Binary(bytes) => {
+                report.received += bytes.len();
                 let message = ServerMessage::decode(bytes)?.message;
                 return Ok(message.ok_or("empty or unknown message")?);
             }
@@ -181,11 +334,17 @@ async fn next_message(
     Err("the server closed the stream".into())
 }
 
-fn client_frame(message: client_message::Message) -> Message {
+async fn send(
+    connection: &mut Connection,
+    message: client_message::Message,
+    report: &mut Report,
+) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     let message = ClientMessage {
         message: Some(message),
     };
-    Message::Binary(message.encode_to_vec().into())
+    let bytes = message.encode_to_vec();
+    report.sent += bytes.len();
+    connection.send(Message::Binary(bytes.into())).await
 }
 
 /// Nearest-rank percentile of sorted times.

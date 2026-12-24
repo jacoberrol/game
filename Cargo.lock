@@ -1034,6 +1034,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "futures-util",
+ "game-core",
  "game-proto",
  "prost",
  "tokio",
