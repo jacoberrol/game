@@ -15,6 +15,9 @@ Use the issue numbers given. Otherwise list them:
 Take the earliest milestone first, at most 3 at once, each in a different `area:`. Skip any
 that depend on open issues. Allow only one protocol or save-format change at a time.
 
+Run at most 4 workers and reviewers at once in total, because each one compiles the project.
+When a review and a new issue are both waiting, start the review first.
+
 ## Run each issue
 
 1. Change its label from `ready` to `in-progress`.
