@@ -5,17 +5,10 @@ version = 4
 [[package]]
 name = "game-bot"
 version = "0.1.0"
-dependencies = [
- "game-proto",
-]
 
 [[package]]
 name = "game-client"
 version = "0.1.0"
-dependencies = [
- "game-core",
- "game-proto",
-]
 
 [[package]]
 name = "game-core"
@@ -28,7 +21,3 @@ version = "0.1.0"
 [[package]]
 name = "game-server"
 version = "0.1.0"
-dependencies = [
- "game-core",
- "game-proto",
-]

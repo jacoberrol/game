@@ -8,5 +8,3 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-game-core.workspace = true
-game-proto.workspace = true

@@ -7,6 +7,15 @@ cd "$(dirname "$0")"
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 
+# Install the pinned toolchain first. Otherwise the parallel cargo commands
+# below would each try to install it and break each other.
+if command -v rustup >/dev/null; then
+  rustup toolchain install || exit 1
+fi
+
+# Covers Cargo's own warnings too, which clippy's "-D warnings" does not.
+export CARGO_BUILD_WARNINGS=deny
+
 names=() pids=()
 start() {
   local name=$1
