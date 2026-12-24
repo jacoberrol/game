@@ -2,3 +2,7 @@
 # Override with CARGO_BUILD_JOBS.
 [build]
 jobs = 4
+
+[alias]
+play = "run -p game-client --"
+serve = "run -p game-server --"
