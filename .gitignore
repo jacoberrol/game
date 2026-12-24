@@ -1,0 +1,9 @@
+/target
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+/assets/raw/
+.env
+/.claude/worktrees/
+/.claude/settings.local.json

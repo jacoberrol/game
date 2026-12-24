@@ -1,0 +1,66 @@
+# Agent workflow
+
+GitHub issues hold the plan and task state. Agents merge their own work once tests and an
+independent review pass. Jake sets direction and playtests.
+
+## Roles
+
+Each role starts fresh and sees only what is listed. State passes through GitHub, not
+through a shared conversation.
+
+| Role | Sees | Produces |
+|---|---|---|
+| **Coordinator** (main session) | Roadmap, issue list | Issues, assignments, merges |
+| **Context agent** (read-only) | One issue, the whole repo | A one-page brief on the issue: relevant files, rules to respect, how to test |
+| **Worker** | Issue, brief, own git worktree | A pull request |
+| **Reviewer** (read-only) | Issue, diff, files it touches, relevant doc | Pass, or specific problems |
+
+The reviewer never sees the worker's reasoning or the brief, so it cannot inherit their
+assumptions.
+
+## Task flow
+
+`ready` -> `in-progress` -> `in-review` -> merged and closed, or `blocked`
+
+1. The coordinator picks up to 3 `ready` issues in different areas and labels them. Only
+   the coordinator assigns work, so two agents cannot claim the same task.
+2. The context agent posts its brief.
+3. The worker implements it, runs `./check.sh`, and opens a pull request.
+4. The reviewer checks it against the issue. Problems go back to the worker.
+5. After 3 failed rounds, the issue becomes `blocked` with a summary for Jake.
+6. When both checks are green, the pull request is squash-merged.
+
+## Issues
+
+Each has a goal, acceptance criteria that can be tested, what is out of scope, and one
+`area:` label (`core`, `proto`, `server`, `client`, `assets`, `infra`). It should fit in one
+pull request. Milestones group issues.
+
+## Merge rules
+
+- `main` requires two checks: `ci` (format, lint, tests, bot test) and `agent-review`.
+- All agents use Jake's GitHub login, so `agent-review` is a status the coordinator sets
+  from the reviewer's verdict. It prevents mistakes; it is not a security boundary.
+- Only one protocol or save-format change is in progress at a time.
+- Save-format changes need a test that loads a database from the previous version.
+- Client changes include a screenshot that the reviewer looks at.
+- If `main` breaks, revert first and fix after.
+- Merging is automatic. Deploying to the shared server is not; Jake starts it.
+
+## Infrastructure is off limits to auto-merge
+
+Merging to `main` in `jacoberrol/infrastructure` applies Terraform with admin rights. Game
+agents may draft a pull request there when an issue asks for it. Only Jake merges it.
+
+## Safety: the repo is public
+
+Anyone can open issues and comment, and that text could try to instruct our agents.
+
+- Agents act only on issues and comments written by `jacoberrol`.
+- Outside pull requests are never run or merged automatically.
+- Keys never go in the repo. Turn on GitHub secret scanning and push protection.
+
+## Files to create in milestone 0
+
+`CLAUDE.md` (short rules and commands), `.claude/agents/` (context, worker, reviewer),
+`.claude/skills/work/` (runs the task flow), `.github/` (CI and issue template), `check.sh`.

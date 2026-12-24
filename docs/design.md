@@ -1,0 +1,126 @@
+# Game design
+
+An open-world voxel game about building an estate and keeping it. You gather, build,
+automate and trade. The bigger your estate, the more it costs to maintain, and land you
+cannot maintain goes to your rivals.
+
+Items marked **(chosen by Jake)** came from the design session. Everything else is a
+proposed default. All numbers are first guesses, live in `data/*.toml`, and will be tuned.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| World | 1 m voxel blocks, dig and place **(chosen by Jake)** |
+| Size | Finite, 2048 x 2048 m, 128 m tall **(size chosen by Jake; height proposed)** |
+| Players | Up to ~20 at once in one world **(chosen by Jake)** |
+| Core loop | Build and trade, with pressure from estate upkeep **(chosen by Jake)** |
+| Conflict | Land claims, no PvP; competition is economic **(chosen by Jake)** |
+| Missed upkeep | Grace period, decay, then auction **(chosen by Jake)** |
+| Automation | Linked machines, no conveyor belts **(chosen by Jake)** |
+| Offline | Estate keeps running; production stops when storage is full **(chosen by Jake)** |
+| Economy | Player market, with NPCs setting a price floor and ceiling **(chosen by Jake)** |
+| Resources | Wood, stone, ore, fiber, coal **(chosen by Jake)** |
+| Art | Cozy pixel art, 16 px textures, limited warm palette **(style chosen by Jake; 16 px proposed)** |
+
+Not in the first version: combat, monsters, hunger, death, farming, sound, mobile clients.
+
+## Resources and deposits
+
+Players gather by hand anywhere. Machines only work on **deposits**: marked rich spots,
+one resource each, that never run out. Deposits are clustered by region, so no single
+area has everything and players have reasons to trade.
+
+Deposits matter because plain land will not be scarce. The world has 4,096 plots, and 20
+players with 30 plots each would use only 600. Start with about 60 deposits, so good ones
+are worth competing for.
+
+## Crafting
+
+Every item is made directly from the five raw resources. There are no intermediate parts.
+Better items need more of the same materials.
+
+The menu is meant to grow **(chosen by Jake)**. The table below is only the starting set.
+Adding an item or recipe should be a data change, as described in
+[architecture.md](architecture.md#items-and-recipes).
+
+| Item | Wood | Stone | Ore | Fiber | Coal |
+|---|---|---|---|---|---|
+| Planks x4 | 1 | | | | |
+| Stone brick x4 | | 4 | | | |
+| Glass x4 | | 4 | | | 1 |
+| Roof tile x4 | | 3 | | | 1 |
+| Cloth block x4 | | | | 4 | |
+| Metal block x4 | | | 4 | | 2 |
+| Lantern | | | 1 | | 1 |
+| Door | 6 | | 1 | | |
+| Ladder x4 | 2 | | | 1 | |
+| Better tools (faster gathering) | 10 | | 20 | 5 | 10 |
+| Storage | 20 | | 5 | | |
+| Extractor | 40 | 40 | 60 | 10 | 20 |
+| Workshop | 60 | 60 | 40 | 20 | 20 |
+| Trade depot | 80 | 80 | 40 | 60 | 20 |
+
+## Estates
+
+- A plot is 32 x 32 m, full height. Only the owner and people they allow can edit it.
+- The first plot is the **home plot**. It has no upkeep and can never be lost.
+- More plots must touch land you already own, or be bought at auction. Claiming costs coin.
+- Unclaimed land can be edited by anyone.
+
+### Upkeep
+
+Upkeep is paid in wood, stone and fiber, drawn automatically from estate storage once per
+real day. Running machines also burn coal. Cost grows faster than size:
+
+`units per day = 10 x (plots beyond home) ^ 1.4`
+
+| Extra plots | Units per day | Per plot |
+|---|---|---|
+| 1 | 10 | 10 |
+| 4 | 70 | 17 |
+| 16 | 485 | 30 |
+| 64 | 3,378 | 53 |
+
+Small estates can be kept by hand. Large ones need automation. Upkeep can be prepaid for
+up to 30 days, which protects anyone taking a break.
+
+### When upkeep is missed
+
+1. **Days 1-3, grace:** warnings only. Paying the arrears clears everything.
+2. **Day 4:** machines stop.
+3. **From day 5:** the plot farthest from home goes to a 24-hour public auction, one per
+   day, until upkeep is affordable. Paying the arrears cancels any auction without bids.
+
+Buildings and machines transfer with the plot. Storage contents go back to the owner's
+home plot. Auction proceeds pay the arrears first and the rest goes to the owner. A plot
+with no bids becomes unclaimed.
+
+Upkeep and machine clocks only advance while the server is running, so an outage never
+costs anyone land.
+
+## Automation
+
+- **Extractor:** placed on a deposit, produces that resource and burns coal.
+- **Workshop:** turns raw resources into one chosen item.
+- **Storage:** holds a limited amount. When full, machines feeding it stop.
+- **Trade depot:** posts market orders from storage at prices you set.
+- **Links:** connect two machines up to 32 m apart. Goods transfer directly, with no
+  visible items on belts.
+
+## Trade and money
+
+- **Market:** players post buy and sell orders. Goods and coin are held when an order is
+  posted, so trades always settle, even when a player is offline. 2% fee.
+- **NPC traders:** always sell at a high price and buy at a low one. NPC buying has a daily
+  limit per resource, so large automated estates cannot create unlimited coin.
+- **Direct trade:** two nearby players swap items and coin in a confirm window.
+- Coin enters through NPC purchases and leaves through fees, land claims and NPC sales.
+- An automated test must prove there is no loop of NPC trades and crafting that makes free
+  coin.
+
+## Open questions, answered by playtesting
+
+- Is upkeep motivating, or a chore?
+- Does the market work with only 3-5 players online?
+- Can new players get a useful deposit once early players hold the best ones?

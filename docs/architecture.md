@@ -1,0 +1,149 @@
+# Architecture
+
+One Rust server process, one SQLite file, one native Rust client. No game engine.
+
+## Stack
+
+| Part | Choice | Why |
+|---|---|---|
+| Language | Rust for client and server | Game rules are written once and shared |
+| Graphics | `wgpu` + `winit` | Uses Metal on macOS; also runs on Windows and Linux |
+| UI | `egui` | Menus and market screens in plain code |
+| Network | Protobuf over gRPC (`tonic`) | Typed, efficient, standard |
+| Storage | SQLite (`rusqlite`), WAL mode | No database server to run |
+| Config | TOML files in `data/` | Balance changes need no code |
+
+Versions checked on 2026-12-24. The current `egui` release (0.38.1) resolves with `wgpu`
+30.0.2 and `winit` 0.30.13, so use those and not newest `wgpu` (31). It needs Rust 1.95 or
+later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
+
+## Layout
+
+```
+proto/game.proto     network protocol
+data/                blocks, recipes, economy numbers
+assets/              finished textures and their prompts
+crates/core/         chunks, world generation, movement, recipes, economy; no I/O
+crates/proto/        generated protocol code
+crates/server/       simulation loop, network, SQLite
+crates/client/       window, rendering, input, UI
+crates/bot/          headless client for tests and load
+tools/assets/        texture generation pipeline
+docs/                these documents
+```
+
+## Items and recipes
+
+New items and recipes must be easy to add. The code never names a specific item; it reads
+a catalog from `data/`.
+
+```toml
+[[item]]
+id = "lantern"
+name = "Lantern"
+category = "lighting"
+texture = "lantern"
+block = { solid = true, light = 12 }
+
+[[recipe]]
+output = { item = "lantern", count = 1 }
+inputs = { ore = 1, coal = 1 }
+```
+
+- **Behaviors are building blocks.** An item combines behaviors that exist in code, such as
+  `block`, `light`, `door`, `tool`, `storage`, `extractor` and `workshop`. A new item using
+  existing behaviors needs only data and a texture. A new kind of behavior needs code once,
+  and then any item can use it.
+- **The server sends the catalog, including any textures the client lacks, when a player
+  joins.** New items therefore appear without a client update. The crafting menu, market
+  and workshops are all built from the catalog.
+- **IDs are permanent.** Items have text IDs. Each world saves its own mapping from text ID
+  to the compact number stored in chunks, so adding or reordering items never corrupts a
+  save. The protocol uses these numbers, never a fixed list of items.
+- **Items are retired, not deleted.** A retired item can't be crafted, but existing ones
+  still work.
+- **Recipes can take any item as input,** and an item can have several recipes. The current
+  "raw resources only" rule is a design check that can be relaxed without code changes to
+  crafting.
+- **CI checks the catalog:** every reference and texture exists, no published ID has
+  disappeared, and no recipe creates free coin through NPC trades.
+
+Catalog changes take effect when the server restarts.
+
+## Server
+
+- One simulation thread owns all world state in memory and runs 20 ticks a second.
+  Network tasks talk to it through queues, so game logic needs no locks.
+- Position updates go out 10 times a second and the client smooths between them.
+- Players receive only nearby chunks and changes.
+- The server checks every action: reach, speed, inventory, plot permission.
+- Machines and upkeep run on a slow timer, not every tick.
+
+## Saving
+
+- The world comes from a seed. Only chunks that changed are stored, compressed.
+- Once a second, everything that changed is written in **one transaction**: blocks,
+  inventories, coin and orders together. A crash loses about a second at most, and can
+  never duplicate items or coin.
+- Coin and item counts are integers. Every coin movement is also written to a ledger.
+- Schema changes are numbered migrations. The server backs up the file before migrating.
+- Litestream copies the database continuously to a private, versioned S3 bucket.
+
+## Network
+
+One two-way stream per player carries all gameplay:
+
+`rpc Play(stream ClientMessage) returns (stream ServerMessage)`
+
+**Main technical risk: exe.dev.** VMs there have no public IP, and traffic arrives through
+an HTTPS proxy. Its docs do not say whether gRPC works through it or whether long
+connections are cut. The first milestone tests this with a real client. If it fails, the
+server moves to an AWS EC2 instance in Jake's account. EC2 has a public address, so clients
+connect directly and the game code stays the same.
+
+The client must reconnect and resume cleanly on either host.
+
+## Login
+
+The game port has to be public for friends to connect, so the game does its own login. A
+player redeems a single-use invite code and gets a random token, which the server stores
+only as a hash.
+
+## Client
+
+- Chunks are 32 x 32 x 32 blocks. Meshes are built on background threads, merging
+  matching faces.
+- Textures are one array; no model files. Players are simple textured boxes built in code.
+- Your own movement is immediate, using the same movement code as the server, and is
+  corrected if the server disagrees.
+- `--screenshot` renders a fixed scene to a PNG without opening a window, so agents can
+  look at graphics changes.
+
+## Assets
+
+Finished 16 px textures are tiny, so they live in git next to the code that uses them.
+Large raw AI images do not. They go to a private S3 bucket.
+
+1. Add an entry with a prompt to `assets/manifest.toml`.
+2. The tool calls the image provider and saves the raw result outside git.
+3. A script shrinks it to 16 px, maps it to the shared palette and checks that it tiles.
+4. The finished PNG is committed.
+
+The provider is swappable. We will compare several on the same 10 blocks before choosing.
+Until then, generated placeholder textures are used, so art never blocks code.
+
+## Hosting
+
+- Development: everything runs on the Mac.
+- Shared server, first choice: one exe.dev VM. The listed personal plan is $15 a month for 2 vCPU, 4 GB
+  memory, 100 GB disk and 200 GB outbound traffic.
+- Fallback: one small EC2 instance. The server then handles its own TLS certificate, only
+  the game port and SSH are open, and cost is checked before creating it.
+- The server is one program and one file, so moving hosts means copying both.
+- Deploy with a script: build, copy over SSH, back up, restart, check health.
+- AWS resources are Terraform in the separate `jacoberrol/infrastructure` repo, as a new
+  `aws/management/game` stack: an image bucket (milestone 1) and a backup bucket
+  (milestone 3), each with its own narrow credentials.
+- Client downloads will use S3 and CloudFront. Open question: share the existing downloads
+  site or give the game its own.
+- Not documented by exe.dev: the VM's CPU type. Check it before setting up builds.
