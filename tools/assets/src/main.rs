@@ -23,7 +23,8 @@ use retro_diffusion::{KEY_VARIABLE, LISTED_PRICE, NAME, RetroDiffusion};
 /// Makes the textures listed in assets/manifest.toml. Run it from the top of the repo.
 #[derive(Parser)]
 struct Args {
-    /// Textures to make, even if they exist. Default: all that have no finished file yet.
+    /// Textures to make, even if they exist. Default: all that have no finished file yet, or
+    /// with --reuse-raw, all that have a raw image.
     names: Vec<String>,
     /// Pay for images, up to this many dollars in total. Without it, nothing is made.
     #[arg(long, value_name = "DOLLARS")]
@@ -45,15 +46,16 @@ fn main() -> ExitCode {
 
 fn run(args: &Args, assets: &Path) -> Result<(), String> {
     let studio = Studio::open(assets)?;
-    let chosen = studio.choose(&args.names)?;
+    if args.reuse_raw {
+        return studio.reuse_raw(&args.names);
+    }
+    let chosen = studio.choose(&args.names, |texture| {
+        !studio.finished_path(&texture.name).exists()
+    })?;
     if chosen.is_empty() {
         println!("Every texture is finished. Name one to make it again.");
         return studio.write_sheet();
     }
-    if args.reuse_raw {
-        return studio.finish_all(&chosen, |texture| studio.newest_raw(&texture.name));
-    }
-
     let estimate = LISTED_PRICE.times(chosen.len());
     let names: Vec<_> = chosen.iter().map(|t| t.name.as_str()).collect();
     println!(
@@ -89,6 +91,13 @@ struct Record<'a> {
     error: Option<String>,
 }
 
+/// What to do when there is no raw image to finish.
+enum OnMissing {
+    /// When paying: the next request would likely fail too, and may cost money.
+    Stop,
+    Continue,
+}
+
 /// The assets folder and what its manifest and palette say.
 struct Studio {
     finished: PathBuf,
@@ -117,7 +126,12 @@ impl Studio {
         self.finished.join(format!("{name}.png"))
     }
 
-    fn choose(&self, names: &[String]) -> Result<Vec<&Texture>, String> {
+    /// The named textures, or without names those that match `default`.
+    fn choose(
+        &self,
+        names: &[String],
+        default: impl Fn(&Texture) -> bool,
+    ) -> Result<Vec<&Texture>, String> {
         if let Some(unknown) = names
             .iter()
             .find(|name| !self.textures.iter().any(|t| t.name == **name))
@@ -126,7 +140,7 @@ impl Studio {
         }
         let wanted = |texture: &&Texture| {
             if names.is_empty() {
-                !self.finished_path(&texture.name).exists()
+                default(texture)
             } else {
                 names.contains(&texture.name)
             }
@@ -143,7 +157,7 @@ impl Studio {
         max_cost: Usd,
     ) -> Result<(), String> {
         let mut spent = Usd::default();
-        let result = self.finish_all(textures, |texture| {
+        let result = self.finish_all(textures, OnMissing::Stop, |texture| {
             self.generate(texture, provider, max_cost, &mut spent)
         });
         println!("Spent {spent}.");
@@ -219,6 +233,20 @@ impl Studio {
         }
     }
 
+    /// Finishes textures from raw images that were paid for earlier.
+    fn reuse_raw(&self, names: &[String]) -> Result<(), String> {
+        let chosen = self.choose(names, |texture| {
+            let raw = self.newest_raw(&texture.name);
+            if let Err(error) = &raw {
+                println!("{}: skipped: {error}", texture.name);
+            }
+            raw.is_ok()
+        })?;
+        self.finish_all(&chosen, OnMissing::Continue, |texture| {
+            self.newest_raw(&texture.name)
+        })
+    }
+
     /// The last raw image made for a texture.
     fn newest_raw(&self, name: &str) -> Result<Vec<u8>, String> {
         let folder = self.raw.join(NAME);
@@ -236,10 +264,11 @@ impl Studio {
     }
 
     /// Finishes each texture from the raw image `source` gives, then draws the sheet. An image
-    /// that cannot be finished is reported and skipped. A failing `source` ends the run.
+    /// that cannot be finished is reported and skipped.
     fn finish_all(
         &self,
         textures: &[&Texture],
+        on_missing: OnMissing,
         mut source: impl FnMut(&Texture) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
         let mut problems = Vec::new();
@@ -247,10 +276,16 @@ impl Studio {
             let name = &texture.name;
             let raw = match source(texture) {
                 Ok(raw) => raw,
-                Err(error) => {
-                    problems.push(format!("{name}: {error}; stopped here"));
-                    break;
-                }
+                Err(error) => match on_missing {
+                    OnMissing::Stop => {
+                        problems.push(format!("{name}: {error}; stopped here"));
+                        break;
+                    }
+                    OnMissing::Continue => {
+                        problems.push(format!("{name}: {error}"));
+                        continue;
+                    }
+                },
             };
             match self.finish(texture, &raw) {
                 Ok(()) => println!("{name}: finished"),
@@ -385,7 +420,7 @@ mod tests {
         let studio = Studio::open(assets.path()).unwrap();
         let (provider, requests) = stand_in::start(replies);
         let result = studio.make(
-            &studio.choose(&[]).unwrap(),
+            &studio.choose(&[], |_| true).unwrap(),
             &provider,
             Usd::from_cents(max),
         );
@@ -442,7 +477,9 @@ mod tests {
             vec![quote(0.03), accepted(), (200, failed.into()), quote(0.03)],
             100,
         );
-        assert!(result.unwrap_err().contains("provider_busy"));
+        let error = result.unwrap_err();
+        assert!(error.contains("provider_busy"));
+        assert!(!error.contains("sand"), "went on to the next: {error}");
         assert_eq!(paid, 1);
         assert!(!assets.path().join("textures").exists());
         assert!(details(&assets).contains("t-1"));
@@ -506,5 +543,77 @@ mod tests {
         let args = Args::parse_from(["game-assets", "--reuse-raw"]);
         run(&args, assets.path()).unwrap();
         assert!(assets.path().join("textures/moss.png").exists());
+    }
+
+    /// Saves a raw image as if it had been paid for at `time`.
+    fn save_raw(assets: &TempDir, name: &str, time: u64, picture: &Picture) {
+        let path = assets.path().join(format!("raw/{NAME}/{name}-{time}.png"));
+        write(&path, &picture.encode().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn reusing_skips_textures_without_a_raw_image() {
+        let assets = assets();
+        // The texture without one comes first in the manifest.
+        save_raw(&assets, "sand", 1, &checkers());
+        let sand = assets.path().join("textures/sand.png");
+
+        let named = Args::parse_from(["game-assets", "--reuse-raw", "moss", "sand"]);
+        let error = run(&named, assets.path()).unwrap_err();
+        assert!(error.contains("moss: it has no raw image"), "{error}");
+        assert!(sand.exists());
+
+        fs::remove_file(&sand).unwrap();
+        run(
+            &Args::parse_from(["game-assets", "--reuse-raw"]),
+            assets.path(),
+        )
+        .unwrap();
+        assert!(sand.exists());
+    }
+
+    #[test]
+    fn reusing_redoes_finished_textures_from_the_newest_raw_image() {
+        let assets = assets();
+        let args = Args::parse_from(["game-assets", "--reuse-raw"]);
+        let plain = |value| Picture::from_fn(16, |_, _| [value, value, value, 255]);
+        let moss = || {
+            let bytes = fs::read(assets.path().join("textures/moss.png")).unwrap();
+            Picture::decode(&bytes).unwrap()
+        };
+        save_raw(&assets, "moss", 9, &plain(0));
+        save_raw(&assets, "moss", 10, &plain(255));
+        run(&args, assets.path()).unwrap();
+        assert_eq!(moss(), plain(255));
+
+        fs::write(assets.path().join("palette.hex"), "808080\n").unwrap();
+        run(&args, assets.path()).unwrap();
+        assert_eq!(moss(), plain(128));
+    }
+
+    #[test]
+    fn only_transparent_textures_ask_for_no_background() {
+        let assets = assets();
+        let manifest = MANIFEST.replacen("prompt", "transparent = true\nprompt", 1);
+        fs::write(assets.path().join("manifest.toml"), manifest).unwrap();
+        let one = || [quote(0.03), accepted(), image(&checkers(), 0.03)];
+        let studio = Studio::open(assets.path()).unwrap();
+        let (provider, requests) = stand_in::start([one(), one()].concat());
+        let textures = studio.choose(&[], |_| true).unwrap();
+        studio
+            .make(&textures, &provider, Usd::from_cents(6))
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        let posts: Vec<_> = requests.iter().filter(|r| r.starts_with("POST")).collect();
+        // A quote and a paid request for each.
+        assert_eq!(posts.len(), 4);
+        for post in posts {
+            let expected = post.contains("soft moss");
+            assert!(
+                post.contains(&format!(r#""remove_bg":{expected}"#)),
+                "{post}"
+            );
+        }
     }
 }

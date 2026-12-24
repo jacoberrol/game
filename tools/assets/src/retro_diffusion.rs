@@ -327,6 +327,27 @@ mod tests {
     }
 
     #[test]
+    fn every_request_carries_the_key() {
+        let (provider, requests) = stand_in::start(vec![
+            (200, r#"{"balance_cost": 0.03}"#.into()),
+            accepted(),
+            succeeded(r#"["aGk="]"#),
+        ]);
+        provider.quote(&REQUEST).unwrap();
+        provider.generate(&REQUEST, "moss-1", &mut |_| {}).unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            let key = request
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-rd-token"))
+                .map(|(_, value)| value);
+            assert_eq!(key, Some(stand_in::KEY), "{request}");
+        }
+    }
+
+    #[test]
     fn a_quote_is_marked_as_free() {
         let (provider, requests) = stand_in::start(vec![(200, r#"{"balance_cost": 0.03}"#.into())]);
         assert_eq!(provider.quote(&REQUEST), Ok(Usd::from_cents(3)));

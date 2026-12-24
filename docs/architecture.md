@@ -155,7 +155,7 @@ never spends more than the maximum given:
 ```
 cargo run -p game-assets                      # show the plan and estimated cost
 tools/secret.sh run retro-diffusion cargo run -p game-assets -- --max-cost 0.50
-cargo run -p game-assets -- --reuse-raw       # finish the saved raw images again, free
+cargo run -p game-assets -- --reuse-raw       # redo every texture that has a raw image, free
 ```
 
 It also draws every finished texture on `assets/raw/sheet.png`. Until the bucket exists, raw
