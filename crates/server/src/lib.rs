@@ -1,6 +1,5 @@
 //! The game server's network side.
 
-use std::io;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use prost::Message as _;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -28,31 +27,37 @@ const OUTBOUND_QUEUE: usize = 64;
 /// How long a refused player has to receive the reason.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a new connection has to complete the WebSocket handshake and send a valid hello.
+const JOIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// Keeps a repeating accept error from using all the CPU.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 type Socket = WebSocketStream<TcpStream>;
 
-/// Serves players on `listener` until it fails.
-pub async fn serve(listener: TcpListener) -> io::Result<()> {
+/// Serves players on `listener` forever.
+pub async fn serve(listener: TcpListener) -> ! {
+    serve_with_join_limit(listener, JOIN_LIMIT).await
+}
+
+/// Like [`serve`], but closes connections that have not joined within `join_limit`.
+pub async fn serve_with_join_limit(listener: TcpListener, join_limit: Duration) -> ! {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                tokio::spawn(handle_connection(stream));
+                tokio::spawn(handle_connection(stream, join_limit));
             }
-            // The connection failed before it was accepted; the listener still works.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => return Err(error),
+            // For example, too many open files. Players who already joined can keep playing.
+            Err(error) => {
+                eprintln!("cannot accept a connection: {error}");
+                sleep(ACCEPT_RETRY_DELAY).await;
+            }
         }
     }
 }
 
-async fn handle_connection(stream: TcpStream) {
+async fn handle_connection(stream: TcpStream, join_limit: Duration) {
+    let join_deadline = Instant::now() + join_limit;
     // Only costs delay if it fails.
     let _ = stream.set_nodelay(true);
     let config = WebSocketConfig::default()
@@ -61,7 +66,8 @@ async fn handle_connection(stream: TcpStream) {
         // Bounds the automatic replies to a player who sends pings and never reads.
         .max_write_buffer_size(2 * MAX_SERVER_MESSAGE_SIZE);
     // No keepalive: we are still measuring whether hosts cut idle connections.
-    let Ok(socket) = accept_hdr_async_with_config(stream, check_path, Some(config)).await else {
+    let handshake = accept_hdr_async_with_config(stream, check_path, Some(config));
+    let Ok(Ok(socket)) = timeout_at(join_deadline, handshake).await else {
         return;
     };
 
@@ -70,7 +76,7 @@ async fn handle_connection(stream: TcpStream) {
     let mut writing = pin!(write_messages(sink, queue));
     let result = tokio::select! {
         biased;
-        result = run_player(&mut inbound, outbound) => result,
+        result = run_player(&mut inbound, outbound, join_deadline) => result,
         // The connection failed.
         _ = &mut writing => return,
     };
@@ -129,10 +135,14 @@ async fn refuse(
 async fn run_player(
     inbound: &mut SplitStream<Socket>,
     outbound: mpsc::Sender<ServerMessage>,
+    join_deadline: Instant,
 ) -> Result<(), CloseFrame> {
     use client_message::Message;
 
-    let Some(first) = next_message(inbound).await? else {
+    let Ok(first) = timeout_at(join_deadline, next_message(inbound)).await else {
+        return Err(broken_rule("no hello in time"));
+    };
+    let Some(first) = first? else {
         return Ok(());
     };
     let Some(Message::Hello(hello)) = first.message else {
