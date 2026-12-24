@@ -1,17 +1,21 @@
-//! Runs the server program and talks to it with the generated client.
+//! Runs the server program and talks to it over a WebSocket.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 
-use game_proto::game_client::GameClient;
+use futures_util::{SinkExt, StreamExt};
 use game_proto::{
-    ClientMessage, Hello, PROTOCOL_VERSION, Ping, ServerMessage, client_message, server_message,
+    ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, Pong, ServerMessage,
+    Welcome, client_message, server_message,
 };
-use tonic::{Code, Status};
+use prost::Message as _;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 struct ServerProcess {
     child: Child,
-    url: String,
+    address: String,
 }
 
 impl ServerProcess {
@@ -26,21 +30,21 @@ impl ServerProcess {
             .read_line(&mut line)
             .unwrap();
         let address = line.trim().strip_prefix("listening on ").unwrap();
-        let url = format!("http://{address}");
-        Self { child, url }
+        let address = address.to_string();
+        Self { child, address }
     }
 
-    /// Sends the messages, closes the sending side, and returns the first reply.
-    async fn first_reply(
-        &self,
-        messages: Vec<client_message::Message>,
-    ) -> Result<Option<ServerMessage>, Status> {
-        let messages = messages.into_iter().map(|message| ClientMessage {
-            message: Some(message),
-        });
-        let mut client = GameClient::connect(self.url.clone()).await.unwrap();
-        let response = client.play(tokio_stream::iter(Vec::from_iter(messages)));
-        response.await?.into_inner().message().await
+    async fn connect(&self) -> Player {
+        let url = format!("ws://{}/play", self.address);
+        Player(connect_async(url).await.unwrap().0)
+    }
+
+    /// Connects and gets welcomed.
+    async fn join(&self) -> Player {
+        let mut player = self.connect().await;
+        player.send(hello(PROTOCOL_VERSION)).await;
+        assert_eq!(player.receive().await, Ok(welcome()));
+        player
     }
 }
 
@@ -51,24 +55,110 @@ impl Drop for ServerProcess {
     }
 }
 
-fn hello(protocol_version: u32) -> client_message::Message {
-    client_message::Message::Hello(Hello { protocol_version })
+struct Player(WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+impl Player {
+    async fn send(&mut self, frame: Message) {
+        self.0.send(frame).await.unwrap();
+    }
+
+    /// The next message, or the code and reason the server closed the connection with.
+    async fn receive(&mut self) -> Result<server_message::Message, (u16, String)> {
+        match self.0.next().await.unwrap().unwrap() {
+            Message::Binary(bytes) => Ok(ServerMessage::decode(bytes).unwrap().message.unwrap()),
+            Message::Close(Some(close)) => Err((close.code.into(), close.reason.to_string())),
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+}
+
+fn frame(message: Option<client_message::Message>) -> Message {
+    Message::Binary(ClientMessage { message }.encode_to_vec().into())
+}
+
+fn hello(protocol_version: u32) -> Message {
+    frame(Some(client_message::Message::Hello(Hello {
+        protocol_version,
+    })))
+}
+
+fn ping(id: u64) -> Message {
+    frame(Some(client_message::Message::Ping(Ping { id })))
+}
+
+fn pong(id: u64) -> server_message::Message {
+    server_message::Message::Pong(Pong { id })
+}
+
+fn welcome() -> server_message::Message {
+    server_message::Message::Welcome(Welcome {})
+}
+
+fn refused(code: u16, reason: &str) -> Result<server_message::Message, (u16, String)> {
+    Err((code, reason.to_string()))
 }
 
 #[tokio::test]
 async fn only_a_matching_hello_is_welcomed() {
     let server = ServerProcess::start();
 
-    let reply = server.first_reply(vec![hello(PROTOCOL_VERSION)]).await;
-    assert!(matches!(
-        reply.unwrap().unwrap().message,
-        Some(server_message::Message::Welcome(_))
-    ));
+    server.join().await;
 
-    let refused = server.first_reply(vec![hello(PROTOCOL_VERSION + 1)]).await;
-    assert_eq!(refused.unwrap_err().code(), Code::FailedPrecondition);
+    let mut player = server.connect().await;
+    player.send(hello(PROTOCOL_VERSION + 1)).await;
+    let reason = format!(
+        "server uses protocol version {PROTOCOL_VERSION}, client uses {}",
+        PROTOCOL_VERSION + 1
+    );
+    assert_eq!(player.receive().await, refused(1008, &reason));
 
-    let ping = client_message::Message::Ping(Ping { id: 1 });
-    let refused = server.first_reply(vec![ping]).await;
-    assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
+    let mut player = server.connect().await;
+    player.send(ping(1)).await;
+    let reason = "the first message must be hello";
+    assert_eq!(player.receive().await, refused(1008, reason));
+}
+
+#[tokio::test]
+async fn a_bad_message_closes_only_that_connection() {
+    let server = ServerProcess::start();
+    let mut other = server.join().await;
+
+    let undecodable = Message::Binary(vec![0xff].into());
+    let oversized = Message::Binary(vec![0; MAX_CLIENT_MESSAGE_SIZE + 1].into());
+    let cases = [
+        (hello(PROTOCOL_VERSION), 1008, "hello sent twice"),
+        (frame(None), 1008, "empty or unknown message"),
+        (
+            Message::text("hi"),
+            1003,
+            "messages must be binary, not text",
+        ),
+        (undecodable, 1007, "undecodable message"),
+        (oversized, 1009, "message larger than 65536 bytes"),
+    ];
+    for (id, (bad, code, reason)) in (0..).zip(cases) {
+        let mut player = server.join().await;
+        player.send(ping(1)).await;
+        player.send(ping(2)).await;
+        player.send(bad).await;
+        // Earlier messages are still answered, in order.
+        assert_eq!(player.receive().await, Ok(pong(1)));
+        assert_eq!(player.receive().await, Ok(pong(2)));
+        assert_eq!(player.receive().await, refused(code, reason));
+
+        other.send(ping(id)).await;
+        assert_eq!(other.receive().await, Ok(pong(id)));
+    }
+}
+
+#[tokio::test]
+async fn other_paths_are_not_found() {
+    let server = ServerProcess::start();
+
+    let result = connect_async(format!("ws://{}/", server.address)).await;
+
+    let Err(Error::Http(response)) = result else {
+        panic!("expected an HTTP error, got {result:?}");
+    };
+    assert_eq!(response.status(), 404);
 }

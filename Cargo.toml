@@ -9,14 +9,15 @@ publish = false
 
 [workspace.dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 game-proto = { path = "crates/proto" }
 game-server = { path = "crates/server" }
+prost = "0.14.6"
 rcgen = "0.14.12"
 tempfile = "3.27.0"
 tokio = "1.55.0"
 tokio-rustls = { version = "0.26.6", default-features = false }
-tokio-stream = "0.1.19"
-tonic = "0.14.11"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

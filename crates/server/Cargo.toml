@@ -9,7 +9,11 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+futures-util.workspace = true
 game-proto.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync"] }
-tokio-stream.workspace = true
-tonic.workspace = true
+prost.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = { workspace = true, features = ["connect"] }
