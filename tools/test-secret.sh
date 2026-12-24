@@ -16,6 +16,8 @@ case $1 in
   -i)
     IFS= read -r line
     item=$(sed -E 's/.* -s "([^"]*)".*/\1/' <<<"$line")
+    # Like the real command, refuse to replace a key unless told to with -U.
+    if [ -e "$STORE/$item" ] && [[ $line != *" -U "* ]]; then exit 45; fi
     [ -n "${CORRUPT:-}" ] && line='-w "cut"'
     sed -E 's/.* ?-w "([^"]*)".*/\1/' <<<"$line" >"$STORE/$item"
     ;;
@@ -45,6 +47,35 @@ echo new-key | tools/secret.sh set test-provider 2>/dev/null
 check "set replaces a key" new-key "$(tools/secret.sh run test-provider sh -c "$show")"
 check "run itself prints nothing" "" "$(tools/secret.sh run test-provider true 2>&1)"
 check "no key in arguments" 0 "$(grep -c -e new-key -e kkk "$ARGS")"
+
+# Type a key at a real terminal, after the prompt, and capture the screen.
+screen=$(python3 -I - <<'PTY'
+import os, pty, select, sys, time
+
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv("tools/secret.sh", ["tools/secret.sh", "set", "typed"])
+screen, sent, deadline = b"", False, time.time() + 10
+while time.time() < deadline:
+    if not select.select([terminal], [], [], 0.2)[0]:
+        # The prompt is up and the script is waiting for input.
+        if b"hidden" in screen and not sent:
+            os.write(terminal, b"typed-key\n")
+            sent = True
+        continue
+    try:
+        data = os.read(terminal, 1024)
+    except OSError:
+        break
+    if not data:
+        break
+    screen += data
+sys.stdout.write(screen.decode())
+PTY
+)
+check "a typed key is stored" typed-key "$(tools/secret.sh run typed sh -c 'printf %s "$TYPED_API_KEY"')"
+check "the terminal shows the prompt" 1 "$(grep -c 'Key for typed (hidden)' <<<"$screen")"
+check "the terminal does not show the key" 0 "$(grep -c typed-key <<<"$screen")"
 
 tools/secret.sh run test-provider sh -c 'exit 7'
 check "run passes on the exit code" 7 $?
