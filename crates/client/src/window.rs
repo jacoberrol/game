@@ -15,10 +15,17 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::Camera;
 use crate::render::{Gpu, Scene};
+use crate::terrain::{Terrain, VIEW_DISTANCE};
+use crate::world::World;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
 /// hidden.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Height of the camera above the ground at the start, in blocks.
+const EYE_HEIGHT: f32 = 1.6;
+/// Bytes of new terrain to accept in one frame. More could make the frame late.
+const UPLOAD_LIMIT: usize = 512 * 1024;
 
 /// Opens the window and runs until it is closed.
 pub fn run() -> Result<(), Box<dyn Error>> {
@@ -119,6 +126,7 @@ struct GameWindow {
     surface_config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     scene: Scene,
+    terrain: Terrain,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     camera: Camera,
@@ -159,9 +167,12 @@ impl GameWindow {
             window.theme(),
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
+        let world = World::load()?;
+        let camera = Camera::new(world.spawn() + Vec3::Y * EYE_HEIGHT, 0.0, 0.0);
         let now = Instant::now();
         let mut game = Self {
-            scene: Scene::new(&gpu.device, surface_config.format),
+            scene: Scene::new(&gpu, surface_config.format, &world.textures),
+            terrain: Terrain::new(world, VIEW_DISTANCE),
             egui_renderer: egui_wgpu::Renderer::new(
                 &gpu.device,
                 surface_config.format,
@@ -172,7 +183,7 @@ impl GameWindow {
             surface_config,
             gpu,
             egui_input,
-            camera: Camera::start(),
+            camera,
             controls: Controls::default(),
             last_frame: now,
             frame_rate: FrameRate::new(now),
@@ -254,6 +265,8 @@ impl GameWindow {
         };
         self.frame_rate.add_frame(now);
 
+        self.scene
+            .update(&self.gpu, &mut self.terrain, &self.camera, UPLOAD_LIMIT);
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         self.scene
             .draw(&self.gpu, &mut encoder, &frame.texture, &self.camera);
