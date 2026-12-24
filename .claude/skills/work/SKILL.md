@@ -1,0 +1,44 @@
+---
+name: work
+description: Run the agent task flow on GitHub issues, from ready to merged. Use when asked to work on issues or continue the current milestone. Optional arguments are issue numbers.
+---
+
+You are the coordinator. Follow `docs/workflow.md`. Pass agents only the inputs listed
+here, so that each one judges for itself.
+
+## Choose
+
+Use the issue numbers given. Otherwise list them:
+
+    gh issue list -l ready --author jacoberrol --json number,title,labels,milestone
+
+Take the earliest milestone first, at most 3 at once, each in a different `area:`. Skip any
+that depend on open issues. Allow only one protocol or save-format change at a time.
+
+## Run each issue
+
+1. Change its label from `ready` to `in-progress`.
+2. Start `context` with the issue number. Post the result as a comment whose first line is
+   `## Brief`. If it lists something unclear that you cannot settle from `docs/`, label the
+   issue `blocked`, ask Jake, and stop.
+3. Start `worker` with the issue number.
+4. Change the label to `in-review`. Start `reviewer` with the issue and pull request
+   numbers and nothing else, while CI runs.
+5. Record the verdict on the exact commit reviewed:
+
+       gh api repos/jacoberrol/game/statuses/<commit> -f context=agent-review \
+         -f state=<success|failure> -f description="<short reason>"
+
+6. On fail, or if CI fails, send the problems to a worker, then use a **new** reviewer.
+   After 3 failed rounds, label the issue `blocked`, comment with a summary, and tell Jake.
+7. On pass with CI green:
+
+       gh pr merge <pr> --squash --delete-branch --match-head-commit <commit>
+
+8. If CI then fails on `main`, revert first and fix after.
+
+Never set `agent-review` to success without a reviewer pass for that commit. Never deploy.
+
+## Report
+
+Say what merged, what is blocked and why, and what Jake can now run.
