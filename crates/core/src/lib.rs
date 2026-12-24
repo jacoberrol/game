@@ -1,6 +1,9 @@
 //! Game rules shared by the client and server. This crate does no I/O.
 
 pub mod catalog;
+pub mod chunk;
+pub mod position;
+pub mod worldgen;
 
 /// World width and depth in blocks. One block is one meter.
 pub const WORLD_SIZE: u32 = 2048;

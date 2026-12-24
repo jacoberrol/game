@@ -21,7 +21,7 @@ later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
 
 ```
 proto/game.proto     network protocol
-data/                blocks, recipes, economy numbers
+data/                blocks, recipes, world generation, economy numbers
 assets/              finished textures and their prompts
 crates/core/         chunks, world generation, movement, recipes, economy; no I/O
 crates/proto/        generated protocol code

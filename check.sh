@@ -30,6 +30,7 @@ start format cargo fmt --all --check
 start lint cargo clippy --workspace --all-targets --locked --target-dir target/lint -- -D warnings
 start test cargo test --workspace --locked
 start tools tools/test-secret.sh
+start commands tools/test-commands.sh
 
 failed=0
 for i in "${!names[@]}"; do

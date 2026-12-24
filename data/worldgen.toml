@@ -1,0 +1,56 @@
+# How the world is generated from its seed. Sizes are in blocks (1 m).
+# Only chunks that players changed are saved, so changing anything here also changes the
+# untouched land of existing worlds.
+
+surface = "grass"
+soil = "dirt"
+soil_depth = 3
+rock = "rock"
+
+# The ground is at `base_height` plus the hills. Each entry adds hills up to `height`
+# tall, about `size` apart. Height divided by size sets how steep they are.
+base_height = 30
+hills = [
+    { size = 256, height = 38 },
+    { size = 64, height = 16 },
+    { size = 16, height = 3 },
+]
+
+# Round pockets in the rock. The rock is divided into cubes `spacing` wide, and `percent`
+# of them hold a pocket. A later seam replaces an earlier one where they overlap.
+[[seam]]
+block = "coal_seam"
+spacing = 12
+percent = 50
+radius = 2
+
+[[seam]]
+block = "ore_vein"
+spacing = 12
+percent = 35
+radius = 2
+
+# The land is divided into squares `spacing` wide, and `percent` of them hold a tree.
+[trees]
+trunk = "log"
+leaves = "leaves"
+spacing = 8
+percent = 25
+
+# `percent` of surface blocks hold a plant.
+[plants]
+block = "fiber_plant"
+percent = 2
+
+# Surface patches where machines can work, never closer than `spawn_distance` to spawn.
+[deposits]
+width = 8
+depth = 3
+spawn_distance = 64
+kinds = [
+    { block = "wood_deposit", count = 12 },
+    { block = "stone_deposit", count = 12 },
+    { block = "ore_deposit", count = 12 },
+    { block = "fiber_deposit", count = 12 },
+    { block = "coal_deposit", count = 12 },
+]
