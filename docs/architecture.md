@@ -43,7 +43,8 @@ id = "lantern"
 name = "Lantern"
 category = "lighting"
 texture = "lantern"
-block = { solid = true, light = 12 }
+block = { solid = true }
+light = 12
 
 [[recipe]]
 output = { item = "lantern", count = 1 }
@@ -59,7 +60,8 @@ inputs = { ore = 1, coal = 1 }
   and workshops are all built from the catalog.
 - **IDs are permanent.** Items have text IDs. Each world saves its own mapping from text ID
   to the compact number stored in chunks, so adding or reordering items never corrupts a
-  save. The protocol uses these numbers, never a fixed list of items.
+  save. The protocol uses these numbers, never a fixed list of items. Every ID is listed in
+  `data/published_ids.txt`, and a test fails if one disappears.
 - **Items are retired, not deleted.** A retired item can't be crafted, but existing ones
   still work.
 - **Recipes can take any item as input,** and an item can have several recipes. The current

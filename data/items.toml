@@ -1,0 +1,227 @@
+# Every item in the game. Blocks are items with a `block` behavior.
+# IDs are permanent: add each new one to published_ids.txt, and retire an item with
+# `retired = true` instead of deleting it.
+
+# Raw resources
+
+[[item]]
+id = "wood"
+name = "Wood"
+category = "resource"
+texture = "wood"
+raw = true
+
+[[item]]
+id = "stone"
+name = "Stone"
+category = "resource"
+texture = "stone"
+raw = true
+
+[[item]]
+id = "ore"
+name = "Ore"
+category = "resource"
+texture = "ore"
+raw = true
+
+[[item]]
+id = "fiber"
+name = "Fiber"
+category = "resource"
+texture = "fiber"
+raw = true
+
+[[item]]
+id = "coal"
+name = "Coal"
+category = "resource"
+texture = "coal"
+raw = true
+
+# Terrain
+
+[[item]]
+id = "grass"
+name = "Grass"
+category = "terrain"
+texture = "grass"
+block = { solid = true }
+
+[[item]]
+id = "dirt"
+name = "Dirt"
+category = "terrain"
+texture = "dirt"
+block = { solid = true }
+
+[[item]]
+id = "rock"
+name = "Rock"
+category = "terrain"
+texture = "rock"
+block = { solid = true }
+
+[[item]]
+id = "coal_seam"
+name = "Coal seam"
+category = "terrain"
+texture = "coal_seam"
+block = { solid = true }
+
+[[item]]
+id = "ore_vein"
+name = "Ore vein"
+category = "terrain"
+texture = "ore_vein"
+block = { solid = true }
+
+[[item]]
+id = "log"
+name = "Log"
+category = "terrain"
+texture = "log"
+block = { solid = true }
+
+[[item]]
+id = "leaves"
+name = "Leaves"
+category = "terrain"
+texture = "leaves"
+block = { solid = true }
+
+[[item]]
+id = "fiber_plant"
+name = "Fiber plant"
+category = "terrain"
+texture = "fiber_plant"
+block = { solid = false }
+
+[[item]]
+id = "wood_deposit"
+name = "Wood deposit"
+category = "terrain"
+texture = "wood_deposit"
+block = { solid = true }
+
+[[item]]
+id = "stone_deposit"
+name = "Stone deposit"
+category = "terrain"
+texture = "stone_deposit"
+block = { solid = true }
+
+[[item]]
+id = "ore_deposit"
+name = "Ore deposit"
+category = "terrain"
+texture = "ore_deposit"
+block = { solid = true }
+
+[[item]]
+id = "fiber_deposit"
+name = "Fiber deposit"
+category = "terrain"
+texture = "fiber_deposit"
+block = { solid = true }
+
+[[item]]
+id = "coal_deposit"
+name = "Coal deposit"
+category = "terrain"
+texture = "coal_deposit"
+block = { solid = true }
+
+# Crafted items
+
+[[item]]
+id = "planks"
+name = "Planks"
+category = "building"
+texture = "planks"
+block = { solid = true }
+
+[[item]]
+id = "stone_brick"
+name = "Stone brick"
+category = "building"
+texture = "stone_brick"
+block = { solid = true }
+
+[[item]]
+id = "glass"
+name = "Glass"
+category = "building"
+texture = "glass"
+block = { solid = true }
+
+[[item]]
+id = "roof_tile"
+name = "Roof tile"
+category = "building"
+texture = "roof_tile"
+block = { solid = true }
+
+[[item]]
+id = "cloth_block"
+name = "Cloth block"
+category = "building"
+texture = "cloth_block"
+block = { solid = true }
+
+[[item]]
+id = "metal_block"
+name = "Metal block"
+category = "building"
+texture = "metal_block"
+block = { solid = true }
+
+[[item]]
+id = "lantern"
+name = "Lantern"
+category = "lighting"
+texture = "lantern"
+block = { solid = true }
+light = 12
+
+[[item]]
+id = "door"
+name = "Door"
+category = "building"
+texture = "door"
+
+[[item]]
+id = "ladder"
+name = "Ladder"
+category = "building"
+texture = "ladder"
+
+[[item]]
+id = "better_tools"
+name = "Better tools"
+category = "tools"
+texture = "better_tools"
+
+[[item]]
+id = "storage"
+name = "Storage"
+category = "machines"
+texture = "storage"
+
+[[item]]
+id = "extractor"
+name = "Extractor"
+category = "machines"
+texture = "extractor"
+
+[[item]]
+id = "workshop"
+name = "Workshop"
+category = "machines"
+texture = "workshop"
+
+[[item]]
+id = "trade_depot"
+name = "Trade depot"
+category = "machines"
+texture = "trade_depot"

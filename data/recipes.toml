@@ -1,0 +1,57 @@
+# Every recipe. Inputs must be raw resources.
+
+[[recipe]]
+output = { item = "planks", count = 4 }
+inputs = { wood = 1 }
+
+[[recipe]]
+output = { item = "stone_brick", count = 4 }
+inputs = { stone = 4 }
+
+[[recipe]]
+output = { item = "glass", count = 4 }
+inputs = { stone = 4, coal = 1 }
+
+[[recipe]]
+output = { item = "roof_tile", count = 4 }
+inputs = { stone = 3, coal = 1 }
+
+[[recipe]]
+output = { item = "cloth_block", count = 4 }
+inputs = { fiber = 4 }
+
+[[recipe]]
+output = { item = "metal_block", count = 4 }
+inputs = { ore = 4, coal = 2 }
+
+[[recipe]]
+output = { item = "lantern", count = 1 }
+inputs = { ore = 1, coal = 1 }
+
+[[recipe]]
+output = { item = "door", count = 1 }
+inputs = { wood = 6, ore = 1 }
+
+[[recipe]]
+output = { item = "ladder", count = 4 }
+inputs = { wood = 2, fiber = 1 }
+
+[[recipe]]
+output = { item = "better_tools", count = 1 }
+inputs = { wood = 10, ore = 20, fiber = 5, coal = 10 }
+
+[[recipe]]
+output = { item = "storage", count = 1 }
+inputs = { wood = 20, ore = 5 }
+
+[[recipe]]
+output = { item = "extractor", count = 1 }
+inputs = { wood = 40, stone = 40, ore = 60, fiber = 10, coal = 20 }
+
+[[recipe]]
+output = { item = "workshop", count = 1 }
+inputs = { wood = 60, stone = 60, ore = 40, fiber = 20, coal = 20 }
+
+[[recipe]]
+output = { item = "trade_depot", count = 1 }
+inputs = { wood = 80, stone = 80, ore = 40, fiber = 60, coal = 20 }
