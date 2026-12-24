@@ -14,7 +14,7 @@ egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
 glam = { version = "0.34.4", features = ["bytemuck"] }
-png = "0.18.1"
+png.workspace = true
 pollster = "0.4.0"
 wgpu = "30.0.2"
 winit = "0.30.13"

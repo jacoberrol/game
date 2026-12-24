@@ -149,6 +149,18 @@ Large raw AI images do not. They go to a private S3 bucket.
 3. A script shrinks it to 16 px, maps it to the shared palette and checks that it tiles.
 4. The finished PNG is committed.
 
+Steps 2 and 3 are one command. It makes every texture that has no finished file yet, and
+never spends more than the maximum given:
+
+```
+cargo run -p game-assets                      # show the plan and estimated cost
+tools/secret.sh run retro-diffusion cargo run -p game-assets -- --max-cost 0.50
+cargo run -p game-assets -- --reuse-raw       # finish the saved raw images again, free
+```
+
+It also draws every finished texture on `assets/raw/sheet.png`. Until the bucket exists, raw
+images and what each one cost stay in `assets/raw/`, which git ignores.
+
 The provider is swappable. We will compare several on the same 10 blocks before choosing.
 Until then, generated placeholder textures are used, so art never blocks code.
 

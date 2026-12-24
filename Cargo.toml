@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "tools/assets"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 game-proto = { path = "crates/proto" }
 game-server = { path = "crates/server" }
+png = "0.18.1"
 prost = "0.14.6"
 rcgen = "0.14.12"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -1,0 +1,23 @@
+[package]
+name = "game-assets"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+clap.workspace = true
+png.workspace = true
+# Used only to choose the same crypto library as the rest of the game for ureq.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json = "1.0.157"
+toml.workspace = true
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+game-core = { path = "../../crates/core" }
+tempfile.workspace = true
