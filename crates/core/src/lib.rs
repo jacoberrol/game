@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod chunk;
+pub mod movement;
 pub mod position;
 pub mod worldgen;
 
@@ -13,6 +14,8 @@ pub const WORLD_HEIGHT: u32 = 128;
 pub const CHUNK_SIZE: u32 = 32;
 /// Edge length of a land plot in blocks.
 pub const PLOT_SIZE: u32 = 32;
+/// Simulation steps per second.
+pub const TICKS_PER_SECOND: u32 = 20;
 
 #[cfg(test)]
 mod tests {

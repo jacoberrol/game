@@ -1,0 +1,12 @@
+# How players move. Sizes are in blocks (1 m) and times in seconds.
+# The client and server must use the same numbers.
+
+width = 0.6
+height = 1.8
+eye_height = 1.6
+
+walk_speed = 4.5
+gravity = 28.0
+top_fall_speed = 50.0
+# High enough for one block and too low for two.
+jump_height = 1.25
