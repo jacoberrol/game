@@ -10,7 +10,7 @@ use game_proto::{
     Welcome, client_message, server_message,
 };
 use prost::Message as _;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Error, Message};
@@ -202,10 +202,17 @@ async fn recovers_after_running_out_of_file_descriptors() {
     player.send(ping(1)).await;
     assert_eq!(player.receive().await, Ok(pong(1)));
 
-    drop(idle);
-    timeout(Duration::from_secs(5), server.join())
-        .await
-        .expect("the server accepts players again");
+    let recovered = timeout(Duration::from_secs(5), async {
+        // On macOS, an accept that runs out of descriptors also drops the waiting connection.
+        // So the new player joins only once the server has closed every idle connection.
+        for mut stream in idle {
+            // Either call may fail if the connection was dropped that way.
+            let _ = stream.shutdown().await;
+            let _ = stream.read(&mut [0]).await;
+        }
+        server.join().await
+    });
+    recovered.await.expect("the server accepts players again");
 }
 
 #[tokio::test]

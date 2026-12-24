@@ -1,0 +1,339 @@
+//! Moves a player by one tick. The client predicts with this and the server decides with it.
+//!
+//! Vectors are `[x, y, z]` as in [`position`](crate::position), in blocks and seconds.
+
+use std::f64::consts::{FRAC_PI_2, TAU};
+use std::fmt;
+
+use serde::Deserialize;
+
+use crate::catalog::{AIR, Catalog, ItemNumbers};
+use crate::position::BlockPos;
+use crate::{TICKS_PER_SECOND, WORLD_HEIGHT};
+
+const TICK: f64 = 1.0 / TICKS_PER_SECOND as f64;
+/// Just short of straight up.
+const MAX_PITCH: f64 = FRAC_PI_2 - 0.01;
+/// Space left to walls and ceilings, so that rounding never puts a player inside them.
+const GAP: f64 = 1e-6;
+
+const X: usize = 0;
+const Y: usize = 1;
+const Z: usize = 2;
+
+/// The numbers in `data/movement.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    width: f64,
+    height: f64,
+    eye_height: f64,
+    walk_speed: f64,
+    gravity: f64,
+    top_fall_speed: f64,
+    jump_height: f64,
+}
+
+impl Settings {
+    /// Parses and checks the text of `movement.toml`.
+    pub fn parse(text: &str) -> Result<Self, SettingsError> {
+        let settings: Self = toml::from_str(text).map_err(SettingsError::Syntax)?;
+        settings.check_ranges()?;
+        Ok(settings)
+    }
+
+    /// Comparisons with NaN are false, so these checks reject it too.
+    fn check_ranges(&self) -> Result<(), SettingsError> {
+        let check = |ok, rule| {
+            if ok {
+                Ok(())
+            } else {
+                Err(SettingsError::OutOfRange(rule))
+            }
+        };
+        check(
+            (0.1..=1.0).contains(&self.width),
+            "width must be from 0.1 to 1",
+        )?;
+        check(
+            (0.1..=4.0).contains(&self.height),
+            "height must be from 0.1 to 4",
+        )?;
+        check(
+            self.eye_height > 0.0 && self.eye_height < self.height,
+            "eye_height must be above 0 and below height",
+        )?;
+        check(
+            self.walk_speed > 0.0 && self.walk_speed <= 100.0,
+            "walk_speed must be above 0 and at most 100",
+        )?;
+        check(
+            (1.0..=100.0).contains(&self.gravity),
+            "gravity must be from 1 to 100",
+        )?;
+        check(
+            self.top_fall_speed > 0.0 && self.top_fall_speed <= 100.0,
+            "top_fall_speed must be above 0 and at most 100",
+        )?;
+        check(
+            self.jump_height > 1.0 && self.jump_height < 2.0,
+            "jump_height must be above 1 and below 2, to jump one block and not two",
+        )
+    }
+
+    /// Height of the eyes above the feet.
+    pub fn eye_height(&self) -> f64 {
+        self.eye_height
+    }
+
+    /// The upward speed that peaks at exactly `jump_height` when moving in ticks.
+    ///
+    /// A jump rises by `rise`, then by `slowdown` less each tick. Over `ticks` ticks that is
+    /// `ticks * rise - slowdown * ticks * (ticks - 1) / 2`, and `ticks` is the first count
+    /// after which the player no longer rises.
+    fn jump_speed(&self) -> f64 {
+        let slowdown = self.gravity * TICK * TICK;
+        let ticks = (((1.0 + 8.0 * self.jump_height / slowdown).sqrt() - 1.0) / 2.0).ceil();
+        let rise = self.jump_height / ticks + slowdown * (ticks - 1.0) / 2.0;
+        rise / TICK
+    }
+}
+
+#[derive(Debug)]
+pub enum SettingsError {
+    /// The text is not valid TOML or has wrong, missing or unknown fields.
+    Syntax(toml::de::Error),
+    /// A number is out of range. Holds the rule it breaks.
+    OutOfRange(&'static str),
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Syntax(error) => write!(f, "invalid movement settings: {error}"),
+            Self::OutOfRange(rule) => write!(f, "invalid movement settings: {rule}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+/// Which of one world's block numbers players collide with.
+#[derive(Debug, Clone)]
+pub struct SolidBlocks {
+    /// Indexed by block number.
+    solid: Vec<bool>,
+}
+
+impl SolidBlocks {
+    pub fn new(catalog: &Catalog, numbers: &ItemNumbers) -> Self {
+        let mut solid = vec![false; usize::from(AIR) + 1];
+        solid.extend(numbers.entries().map(|(_, id)| {
+            let block = catalog.item(id).and_then(|item| item.block.as_ref());
+            block.is_none_or(|block| block.solid)
+        }));
+        Self { solid }
+    }
+
+    /// `block` is `None` where the chunk is not loaded, which counts as solid. So does a
+    /// block that is not in the catalog.
+    pub fn is_solid(&self, block: Option<u16>) -> bool {
+        block
+            .and_then(|number| self.solid.get(usize::from(number)))
+            .copied()
+            .unwrap_or(true)
+    }
+}
+
+/// What a player wants to do in one tick. Any values are safe to pass to [`step`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Input {
+    /// Walking to the right, from -1 to 1.
+    pub right: f64,
+    /// Walking forward, from -1 to 1.
+    pub forward: f64,
+    pub jump: bool,
+    /// Radians, growing to the right. At 0 the player looks along negative Z.
+    pub yaw: f64,
+    /// Radians, growing upward.
+    pub pitch: f64,
+}
+
+impl Input {
+    /// The same input with everything in its allowed range: walking no faster than full
+    /// speed, pitch short of straight up and down, and 0 for values that are not finite.
+    pub fn limited(self) -> Self {
+        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        let (right, forward) = (finite(self.right), finite(self.forward));
+        let length = right.hypot(forward).max(1.0);
+        Self {
+            right: right / length,
+            forward: forward / length,
+            jump: self.jump,
+            yaw: finite(self.yaw).rem_euclid(TAU),
+            pitch: finite(self.pitch).clamp(-MAX_PITCH, MAX_PITCH),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Player {
+    /// The middle of the feet.
+    pub position: [f64; 3],
+    pub velocity: [f64; 3],
+    pub on_ground: bool,
+}
+
+/// Moves a player by one tick. `is_solid` must return true for blocks that are not loaded,
+/// as [`SolidBlocks::is_solid`] does.
+///
+/// A player who starts inside something solid does not fall and can only move out of it.
+pub fn step(
+    settings: &Settings,
+    player: Player,
+    input: Input,
+    is_solid: impl Fn(BlockPos) -> bool,
+) -> Player {
+    let input = input.limited();
+    let mut body = Body {
+        settings,
+        position: player.position,
+        is_solid,
+    };
+
+    let stuck = body.is_stuck();
+    let rise = if input.jump && (player.on_ground || stuck) {
+        settings.jump_speed()
+    } else if stuck {
+        0.0
+    } else {
+        (player.velocity[Y] - settings.gravity * TICK).max(-settings.top_fall_speed)
+    };
+    let (sin, cos) = input.yaw.sin_cos();
+    let mut velocity = [
+        (input.right * cos + input.forward * sin) * settings.walk_speed,
+        rise,
+        (input.right * sin - input.forward * cos) * settings.walk_speed,
+    ];
+
+    for axis in [Y, X, Z] {
+        if !body.slide(axis, velocity[axis] * TICK) {
+            velocity[axis] = 0.0;
+        }
+    }
+    Player {
+        position: body.position,
+        velocity,
+        on_ground: velocity[Y] == 0.0 && (stuck || rise < 0.0),
+    }
+}
+
+/// The box a player fills.
+struct Body<'a, F> {
+    settings: &'a Settings,
+    position: [f64; 3],
+    is_solid: F,
+}
+
+impl<F: Fn(BlockPos) -> bool> Body<'_, F> {
+    /// How far the box reaches from the position along an axis, down and up.
+    fn reach(&self, axis: usize) -> (f64, f64) {
+        if axis == Y {
+            (0.0, self.settings.height)
+        } else {
+            (self.settings.width / 2.0, self.settings.width / 2.0)
+        }
+    }
+
+    /// Both ends of the box along an axis.
+    fn ends(&self, axis: usize) -> (f64, f64) {
+        let (down, up) = self.reach(axis);
+        (self.position[axis] - down, self.position[axis] + up)
+    }
+
+    /// The first and last block the box is in along an axis. Touching is not being in.
+    fn blocks(&self, axis: usize) -> (i32, i32) {
+        let (low, high) = self.ends(axis);
+        (low.floor() as i32, high.ceil() as i32 - 1)
+    }
+
+    /// The sides and bottom of the world are solid, and above it is open air.
+    fn solid_at(&self, [x, y, z]: [i32; 3]) -> bool {
+        let above = y >= WORLD_HEIGHT as i32;
+        let inside = BlockPos::new(x, if above { 0 } else { y }, z);
+        inside.is_none_or(|pos| !above && (self.is_solid)(pos))
+    }
+
+    /// How much of the box, seen along `axis`, is solid in the given layer of blocks.
+    fn solid_area(&self, axis: usize, layer: i32) -> f64 {
+        let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+        let overlap = |axis, block: i32| {
+            let (low, high) = self.ends(axis);
+            high.min(f64::from(block) + 1.0) - low.max(f64::from(block))
+        };
+        let (a_blocks, b_blocks) = (self.blocks(a), self.blocks(b));
+        let mut area = 0.0;
+        for a_block in a_blocks.0..=a_blocks.1 {
+            for b_block in b_blocks.0..=b_blocks.1 {
+                let mut block = [layer; 3];
+                block[a] = a_block;
+                block[b] = b_block;
+                if self.solid_at(block) {
+                    area += overlap(a, a_block) * overlap(b, b_block);
+                }
+            }
+        }
+        area
+    }
+
+    fn is_stuck(&self) -> bool {
+        let (low, high) = self.blocks(Y);
+        (low..=high).any(|layer| self.solid_area(Y, layer) > 0.0)
+    }
+
+    /// Moves along one axis until something solid is in the way. Returns false if it was.
+    fn slide(&mut self, axis: usize, distance: f64) -> bool {
+        if distance == 0.0 {
+            return true;
+        }
+        let up = distance > 0.0;
+        let (low, high) = self.blocks(axis);
+        let (front, back, next) = if up { (high, low, 1) } else { (low, high, -1) };
+
+        // Only matters when already inside something solid. The front enters as much as the
+        // back leaves, so this stops moves that go deeper or never lead out.
+        let (entering, leaving) = (self.solid_area(axis, front), self.solid_area(axis, back));
+        if entering > leaving
+            || (entering > 0.0 && entering == leaving && self.solid_area(axis, front + next) > 0.0)
+        {
+            return false;
+        }
+
+        // Check every layer on the way, so that no speed can skip one.
+        let start = self.position[axis];
+        let target = start + distance;
+        let (reach_down, reach_up) = self.reach(axis);
+        let mut layer = front + next;
+        loop {
+            // Where the player would stand when touching this layer. Feet touch the ground
+            // exactly, which needs no rounding.
+            let stop = if up {
+                f64::from(layer) - reach_up - GAP
+            } else if axis == Y {
+                f64::from(layer) + 1.0
+            } else {
+                f64::from(layer) + 1.0 + reach_down + GAP
+            };
+            if (up && target < stop) || (!up && target > stop) {
+                self.position[axis] = target;
+                return true;
+            }
+            if self.solid_area(axis, layer) > 0.0 {
+                // Never pushed back, even if closer than the gap.
+                self.position[axis] = if up { stop.max(start) } else { stop.min(start) };
+                return false;
+            }
+            layer += next;
+        }
+    }
+}

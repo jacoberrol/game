@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+game-core = { path = "crates/core" }
 game-proto = { path = "crates/proto" }
 game-server = { path = "crates/server" }
 png = "0.18.1"
