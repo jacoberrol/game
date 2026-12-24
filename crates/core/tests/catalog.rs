@@ -1,0 +1,206 @@
+use game_core::catalog::{AIR, Catalog, CatalogError, ItemNumbers, ItemNumbersError};
+
+const ITEMS: &str = include_str!("../../../data/items.toml");
+const RECIPES: &str = include_str!("../../../data/recipes.toml");
+const PUBLISHED_IDS: &str = include_str!("../../../data/published_ids.txt");
+
+const NO_RECIPES: &str = "recipe = []";
+
+/// Items text with one entry per `(id, extra fields)`.
+fn items(entries: &[(&str, &str)]) -> String {
+    entries
+        .iter()
+        .map(|(id, extra)| {
+            format!(
+                "[[item]]\nid = \"{id}\"\nname = \"{id}\"\ncategory = \"test\"\n\
+                 texture = \"{id}\"\n{extra}\n"
+            )
+        })
+        .collect()
+}
+
+fn recipe(output: &str, count: u32, inputs: &str) -> String {
+    format!(
+        "[[recipe]]\noutput = {{ item = \"{output}\", count = {count} }}\n\
+         inputs = {{ {inputs} }}\n"
+    )
+}
+
+fn catalog(ids: &[&str]) -> Catalog {
+    let entries: Vec<_> = ids.iter().map(|id| (*id, "")).collect();
+    Catalog::parse(&items(&entries), NO_RECIPES).unwrap()
+}
+
+/// Parses recipes against a raw item `mud` and a crafted item `brick`.
+fn parse_recipes(recipes: &str) -> Result<Catalog, CatalogError> {
+    Catalog::parse(&items(&[("mud", "raw = true"), ("brick", "")]), recipes)
+}
+
+fn missing_ids<'a>(published: &'a str, catalog: &Catalog) -> Vec<&'a str> {
+    published
+        .lines()
+        .filter(|id| catalog.item(id).is_none())
+        .collect()
+}
+
+#[test]
+fn game_data_is_valid() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(catalog.items().iter().filter(|item| item.raw).count(), 5);
+}
+
+#[test]
+fn published_ids_never_disappear() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let missing = missing_ids(PUBLISHED_IDS, &catalog);
+    assert!(
+        missing.is_empty(),
+        "published IDs are gone from data/items.toml; retire items instead: {missing:?}"
+    );
+    let unlisted: Vec<_> = catalog
+        .items()
+        .iter()
+        .map(|item| item.id.as_str())
+        .filter(|id| !PUBLISHED_IDS.lines().any(|published| published == *id))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "add these IDs to data/published_ids.txt: {unlisted:?}"
+    );
+}
+
+#[test]
+fn removed_id_is_reported_missing() {
+    assert_eq!(missing_ids("a\nb\nc\n", &catalog(&["c", "a"])), ["b"]);
+}
+
+#[test]
+fn parses_behaviors_and_recipes() {
+    let catalog = Catalog::parse(
+        &items(&[
+            ("mud", "raw = true"),
+            ("lamp", "block = { solid = false }\nlight = 7"),
+        ]),
+        &(recipe("lamp", 2, "mud = 3") + &recipe("lamp", 1, "mud = 1")),
+    )
+    .unwrap();
+
+    let mud = catalog.item("mud").unwrap();
+    assert!(mud.raw && mud.block.is_none() && mud.light.is_none());
+    let lamp = catalog.item("lamp").unwrap();
+    assert!(!lamp.raw && !lamp.block.as_ref().unwrap().solid);
+    assert_eq!(lamp.light, Some(7));
+
+    assert_eq!(catalog.recipes().len(), 2);
+    let first = &catalog.recipes()[0];
+    assert_eq!(first.output.count.get(), 2);
+    assert_eq!(first.inputs["mud"].get(), 3);
+}
+
+#[test]
+fn rejects_unknown_items_in_recipes() {
+    for text in [recipe("brick", 1, "sand = 1"), recipe("sand", 1, "mud = 1")] {
+        let error = parse_recipes(&text).unwrap_err();
+        assert!(matches!(error, CatalogError::UnknownItem { item, .. } if item == "sand"));
+    }
+}
+
+#[test]
+fn rejects_duplicate_ids() {
+    let error = Catalog::parse(&items(&[("mud", ""), ("mud", "")]), NO_RECIPES).unwrap_err();
+    assert!(matches!(error, CatalogError::DuplicateItem(id) if id == "mud"));
+}
+
+#[test]
+fn rejects_zero_counts() {
+    for text in [recipe("brick", 0, "mud = 1"), recipe("brick", 1, "mud = 0")] {
+        let error = parse_recipes(&text).unwrap_err();
+        assert!(matches!(error, CatalogError::Recipes(_)));
+    }
+}
+
+#[test]
+fn rejects_inputs_that_are_not_raw() {
+    let error = parse_recipes(&recipe("brick", 1, "brick = 1")).unwrap_err();
+    assert!(matches!(error, CatalogError::InputNotRaw { input, .. } if input == "brick"));
+}
+
+#[test]
+fn rejects_unknown_fields() {
+    for extra in ["lihgt = 3", "block = { solid = true, light = 3 }"] {
+        let error = Catalog::parse(&items(&[("mud", extra)]), NO_RECIPES).unwrap_err();
+        assert!(matches!(error, CatalogError::Items(_)));
+    }
+    let text = recipe("brick", 1, "mud = 1") + "time = 3\n";
+    assert!(matches!(
+        parse_recipes(&text).unwrap_err(),
+        CatalogError::Recipes(_)
+    ));
+}
+
+#[test]
+fn retired_item_stays_valid_but_cannot_be_crafted() {
+    let catalog = Catalog::parse(
+        &items(&[
+            ("mud", "raw = true"),
+            ("old", "retired = true"),
+            ("new", ""),
+        ]),
+        &(recipe("old", 1, "mud = 1") + &recipe("new", 1, "mud = 1")),
+    )
+    .unwrap();
+    let mut numbers = ItemNumbers::default();
+    numbers.extend(&catalog).unwrap();
+
+    assert!(catalog.item("old").is_some());
+    assert!(numbers.number("old").is_some());
+    let craftable: Vec<_> = catalog
+        .craftable_recipes()
+        .map(|recipe| recipe.output.item.as_str())
+        .collect();
+    assert_eq!(craftable, ["new"]);
+}
+
+#[test]
+fn numbers_survive_saving_reordering_adding_and_removing() {
+    let mut numbers = ItemNumbers::default();
+    numbers.extend(&catalog(&["a", "b", "c"])).unwrap();
+    assert_eq!(numbers.id(AIR), None);
+    let before: Vec<_> = numbers
+        .entries()
+        .map(|(number, id)| (number, id.to_owned()))
+        .collect();
+
+    // A database may return rows in any order.
+    let mut reloaded = ItemNumbers::from_entries(before.iter().rev().cloned()).unwrap();
+    assert_eq!(reloaded, numbers);
+
+    // "b" has left the catalog, "d" and "e" are new, and the order has changed.
+    reloaded.extend(&catalog(&["d", "c", "e", "a"])).unwrap();
+    for (number, id) in &before {
+        assert_eq!(reloaded.number(id), Some(*number));
+        assert_eq!(reloaded.id(*number), Some(id.as_str()));
+    }
+    assert_eq!(reloaded.entries().count(), 5);
+    for id in ["d", "e"] {
+        let number = reloaded.number(id).unwrap();
+        assert!(number != AIR && before.iter().all(|(used, _)| *used != number));
+        assert_eq!(reloaded.id(number), Some(id));
+    }
+}
+
+#[test]
+fn rejects_corrupt_saved_numbers() {
+    for entries in [
+        vec![(0, "a")],
+        vec![(1, "a"), (1, "b")],
+        vec![(1, "a"), (2, "a")],
+        vec![(1, "a"), (3, "b")],
+    ] {
+        let entries = entries.into_iter().map(|(n, id)| (n, id.to_owned()));
+        assert!(matches!(
+            ItemNumbers::from_entries(entries),
+            Err(ItemNumbersError::Corrupt { .. })
+        ));
+    }
+}
