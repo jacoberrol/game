@@ -8,10 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-prost = "0.14.6"
-tonic.workspace = true
-tonic-prost = "0.14.11"
+prost.workspace = true
 
 [build-dependencies]
+prost-build = "0.14.6"
 protox = "0.10.0"
-tonic-prost-build = "0.14.11"

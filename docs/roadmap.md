@@ -21,8 +21,8 @@ before then.
 1. Rust workspace, pinned toolchain, `check.sh`, CI
 2. `CLAUDE.md`, agent definitions, `/work` skill, labels, issue template, branch rules
 3. Minimal protocol with a server and bot that exchange messages
-4. Test the bot against an exe.dev VM: does gRPC connect, does a stream last 2 hours, what
-   is the delay; if it fails, choose EC2 and record the decision
+4. Test the bot against an exe.dev VM: does a WebSocket connect, does it last 2 hours,
+   what is the delay; if it fails, choose EC2 and record the decision
 
 ## Milestone 1 issues
 
