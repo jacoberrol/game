@@ -4,6 +4,7 @@
 *.db-wal
 *.db-shm
 /assets/raw/
+/secrets/
 .env
 /.claude/worktrees/
 /.claude/settings.local.json
