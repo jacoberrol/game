@@ -10,7 +10,7 @@ working on, not all of them:
 
 ## Commands
 
-- `./check.sh`: format, lint and tests, the same as CI. Run it before every push.
+- `./check.sh`: format, lint, tests and tool tests, the same as CI. Run it before every push.
 - `cargo test -p game-core`: one crate, for quick iteration.
 - `tools/issue.sh <number>`: read an issue safely. Add `--comments` for the comments too.
 

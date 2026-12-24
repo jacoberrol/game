@@ -29,6 +29,7 @@ start format cargo fmt --all --check
 # Lint has its own target directory so it does not wait for the test build.
 start lint cargo clippy --workspace --all-targets --locked --target-dir target/lint -- -D warnings
 start test cargo test --workspace --locked
+start tools tools/test-secret.sh
 
 failed=0
 for i in "${!names[@]}"; do
