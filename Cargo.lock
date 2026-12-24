@@ -1004,6 +1004,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "game-core",
  "glam",
  "png",
  "pollster",

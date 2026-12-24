@@ -55,6 +55,8 @@ inputs = { ore = 1, coal = 1 }
   `block`, `light`, `door`, `tool`, `storage`, `extractor` and `workshop`. A new item using
   existing behaviors needs only data and a texture. A new kind of behavior needs code once,
   and then any item can use it.
+- **How a block is drawn is part of `block`.** `look` is `opaque` (the default), `cutout` for
+  a cube with see-through pixels, or `cross` for plants.
 - **The server sends the catalog, including any textures the client lacks, when a player
   joins.** New items therefore appear without a client update. The crafting menu, market
   and workshops are all built from the catalog.
@@ -132,8 +134,10 @@ only as a hash.
 ## Client
 
 - Chunks are 32 x 32 x 32 blocks. Meshes are built on background threads, merging
-  matching faces.
-- Textures are one array; no model files. Players are simple textured boxes built in code.
+  matching faces. A chunk needs the blocks of all neighbors that touch it first, so the
+  world is loaded in whole columns, nearest first, up to 8 chunks away.
+- Textures are one array, read from `assets/textures/`. A missing one gets a generated
+  placeholder. There are no model files. Players are simple textured boxes built in code.
 - Your own movement is immediate, using the same movement code as the server, and is
   corrected if the server disagrees.
 - `--screenshot` renders a fixed scene to a PNG without opening a window, so agents can
