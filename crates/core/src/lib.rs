@@ -1,0 +1,22 @@
+//! Game rules shared by the client and server. This crate does no I/O.
+
+/// World width and depth in blocks. One block is one meter.
+pub const WORLD_SIZE: u32 = 2048;
+/// World height in blocks.
+pub const WORLD_HEIGHT: u32 = 128;
+/// Edge length of a cubic chunk in blocks.
+pub const CHUNK_SIZE: u32 = 32;
+/// Edge length of a land plot in blocks.
+pub const PLOT_SIZE: u32 = 32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_and_plots_tile_the_world() {
+        assert_eq!(WORLD_SIZE % CHUNK_SIZE, 0);
+        assert_eq!(WORLD_HEIGHT % CHUNK_SIZE, 0);
+        assert_eq!(WORLD_SIZE % PLOT_SIZE, 0);
+    }
+}
