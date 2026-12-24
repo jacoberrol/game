@@ -7,6 +7,14 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[workspace.dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+game-proto = { path = "crates/proto" }
+game-server = { path = "crates/server" }
+tokio = "1.55.0"
+tokio-stream = "0.1.19"
+tonic = "0.14.11"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

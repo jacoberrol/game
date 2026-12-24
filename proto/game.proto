@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+package game;
+
+service Game {
+  // One stream per player carries all gameplay. The first client message must be
+  // Hello; the server answers with Welcome, or ends the stream with an error.
+  rpc Play(stream ClientMessage) returns (stream ServerMessage);
+}
+
+message ClientMessage {
+  oneof message {
+    Hello hello = 1;
+    Ping ping = 2;
+  }
+}
+
+message ServerMessage {
+  oneof message {
+    Welcome welcome = 1;
+    Pong pong = 2;
+  }
+}
+
+message Hello {
+  // Must equal the server's version.
+  uint32 protocol_version = 1;
+}
+
+message Welcome {}
+
+message Ping {
+  uint64 id = 1;
+}
+
+// Answers the ping with the same id. Pongs are sent in the order pings arrive.
+message Pong {
+  uint64 id = 1;
+}

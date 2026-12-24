@@ -8,3 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
+game-proto.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync"] }
+tokio-stream.workspace = true
+tonic.workspace = true
