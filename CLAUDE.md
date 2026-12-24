@@ -11,6 +11,7 @@ working on, not all of them:
 ## Commands
 
 - `./check.sh`: format, lint, tests and tool tests, the same as CI. Run it before every push.
+- `cargo play` and `cargo serve`: start the client or the server.
 - `cargo test -p game-core`: one crate, for quick iteration.
 - `tools/issue.sh <number>`: read an issue safely. Add `--comments` for the comments too.
 
