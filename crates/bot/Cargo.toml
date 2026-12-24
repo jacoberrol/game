@@ -9,16 +9,18 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+futures-util.workspace = true
 game-proto.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
-tokio-stream.workspace = true
-tonic = { workspace = true, features = ["tls-native-roots", "tls-ring"] }
+prost.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+# Used only to choose the crypto library for tokio-tungstenite, which has no feature for it.
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-native-roots"] }
 
 [dev-dependencies]
+# Add no TLS feature here, not even through another crate. Cargo would enable it in the bot
+# under test too, and hide a feature missing above.
 game-server.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "net"] }
-# Choose no crypto feature here. Cargo would enable it in the bot under test too, and hide
-# a missing tonic TLS feature.
-tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["io-util"] }

@@ -20,6 +20,5 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", args.listen))?;
     println!("listening on {}", listener.local_addr()?);
-    game_server::serve(listener).await?;
-    Ok(())
+    game_server::serve(listener).await
 }
