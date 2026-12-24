@@ -89,6 +89,7 @@ impl Catalog {
             index,
         };
         catalog.check_references()?;
+        catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
         Ok(catalog)
     }
@@ -105,6 +106,16 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    /// A recipe without inputs would create items from nothing.
+    fn check_inputs_exist(&self) -> Result<(), CatalogError> {
+        match self.recipes.iter().find(|recipe| recipe.inputs.is_empty()) {
+            Some(recipe) => Err(CatalogError::NoInputs {
+                output: recipe.output.item.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// A design rule, not a technical limit. Nothing else relies on it.
@@ -157,6 +168,9 @@ pub enum CatalogError {
         output: String,
         item: String,
     },
+    NoInputs {
+        output: String,
+    },
     InputNotRaw {
         output: String,
         input: String,
@@ -175,6 +189,7 @@ impl fmt::Display for CatalogError {
                     "recipe for \"{output}\" refers to unknown item \"{item}\""
                 )
             }
+            Self::NoInputs { output } => write!(f, "recipe for \"{output}\" has no inputs"),
             Self::InputNotRaw { output, input } => {
                 write!(
                     f,

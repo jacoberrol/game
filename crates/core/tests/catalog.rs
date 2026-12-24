@@ -50,6 +50,23 @@ fn game_data_is_valid() {
 }
 
 #[test]
+fn every_crafted_item_has_a_recipe() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    // Terrain blocks, including deposits, are generated with the world.
+    let missing: Vec<_> = catalog
+        .items()
+        .iter()
+        .filter(|item| !item.raw && !item.retired && item.category != "terrain")
+        .map(|item| item.id.as_str())
+        .filter(|id| !catalog.recipes().iter().any(|r| r.output.item == *id))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "these items have no recipe in data/recipes.toml: {missing:?}"
+    );
+}
+
+#[test]
 fn published_ids_never_disappear() {
     let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
     let missing = missing_ids(PUBLISHED_IDS, &catalog);
@@ -117,6 +134,12 @@ fn rejects_zero_counts() {
         let error = parse_recipes(&text).unwrap_err();
         assert!(matches!(error, CatalogError::Recipes(_)));
     }
+}
+
+#[test]
+fn rejects_recipes_without_inputs() {
+    let error = parse_recipes(&recipe("brick", 1, "")).unwrap_err();
+    assert!(matches!(error, CatalogError::NoInputs { output } if output == "brick"));
 }
 
 #[test]
