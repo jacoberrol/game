@@ -257,6 +257,16 @@ fn one_block_needs_a_jump_and_two_are_too_high() {
 }
 
 #[test]
+fn looking_up_and_down_stops_short_of_straight() {
+    let pitch = |pitch| Input { pitch, ..IDLE }.limited().pitch;
+    for ordinary in [-1.5, -0.5, 0.0, 0.5, 1.5] {
+        assert_eq!(pitch(ordinary), ordinary);
+    }
+    assert!((1.5..FRAC_PI_2).contains(&pitch(4.0)));
+    assert_eq!(pitch(-4.0), -pitch(4.0));
+}
+
+#[test]
 fn bad_input_is_harmless() {
     let settings = settings();
     let start = standing(50.5, 50.5);
