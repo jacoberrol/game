@@ -8,3 +8,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
+game-proto.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["tls-native-roots", "tls-ring"] }
+
+[dev-dependencies]
+game-server.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+# Choose no crypto feature here. Cargo would enable it in the bot under test too, and hide
+# a missing tonic TLS feature.
+tokio-rustls.workspace = true
