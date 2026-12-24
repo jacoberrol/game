@@ -1,11 +1,19 @@
 //! Runs the bot program against servers on localhost.
 
+use std::io::Write;
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 use game_proto::game_server::{Game, GameServer};
 use game_proto::{ClientMessage, ServerMessage, Welcome, server_message};
-use tokio::net::TcpListener;
+use rcgen::{CertifiedKey, KeyPair};
+use tempfile::NamedTempFile;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -64,6 +72,58 @@ async fn start_silent_server(hang_up: bool) -> String {
     url
 }
 
+/// A new self-signed certificate for localhost, with its key.
+fn new_certificate() -> CertifiedKey<KeyPair> {
+    rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap()
+}
+
+/// Runs the real server behind a TLS endpoint that presents `certificate`.
+async fn start_tls_server(certificate: &CertifiedKey<KeyPair>) -> String {
+    let (server_listener, _) = listen().await;
+    let server = server_listener.local_addr().unwrap();
+    tokio::spawn(game_server::serve(server_listener));
+
+    let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap();
+    // Deprecated for lacking post-quantum key exchange, but it is what `tls-ring` gives the bot.
+    #[expect(deprecated)]
+    let provider = ring::default_provider();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert.der().clone()], key)
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+
+    let (listener, _) = listen().await;
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            // Fails when the bot rejects the certificate.
+            let Ok(mut player) = acceptor.accept(stream).await else {
+                continue;
+            };
+            let mut upstream = TcpStream::connect(server).await.unwrap();
+            // Fails if the bot leaves without a TLS goodbye.
+            let _ = tokio::io::copy_bidirectional(&mut player, &mut upstream).await;
+        }
+    });
+    format!("https://localhost:{port}")
+}
+
+/// Runs the bot with `trusted` as the only certificate it trusts.
+fn run_bot_trusting(trusted: &CertifiedKey<KeyPair>, url: &str) -> Output {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(trusted.cert.pem().as_bytes()).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_game-bot"))
+        .args(["--url", url, "--duration", "0.1"])
+        .env("SSL_CERT_FILE", file.path())
+        .env_remove("SSL_CERT_DIR")
+        .output()
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_round_trips_with_the_real_server() {
     let (listener, url) = listen().await;
@@ -99,4 +159,30 @@ async fn fails_with_the_time_when_the_stream_ends() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(stderr.contains("failed after 0."), "{stderr}");
     assert!(stderr.contains("the server closed the stream"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plays_over_tls() {
+    let certificate = new_certificate();
+    let url = start_tls_server(&certificate).await;
+
+    let output = run_bot_trusting(&certificate, &url);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("2 pongs, round trip median "), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_an_untrusted_certificate() {
+    let url = start_tls_server(&new_certificate()).await;
+
+    let output = run_bot_trusting(&new_certificate(), &url);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr.contains("could not connect: transport error: invalid peer certificate"),
+        "{stderr}"
+    );
 }
