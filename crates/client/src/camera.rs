@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use glam::camera::rh::proj::directx::perspective;
 use glam::camera::rh::view::look_to_mat4;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 const VERTICAL_FOV: f32 = 60.0_f32.to_radians();
 const NEAR: f32 = 0.1;
@@ -27,13 +27,12 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// Where the window starts and screenshots are taken: shows the ground, the cubes and
-    /// the horizon.
-    pub fn start() -> Self {
+    /// Angles are in radians: `yaw` grows to the right and `pitch` upwards.
+    pub fn new(position: Vec3, yaw: f32, pitch: f32) -> Self {
         Self {
-            position: Vec3::new(0.0, 3.0, 9.0),
-            yaw: 0.0,
-            pitch: -0.15,
+            position,
+            yaw,
+            pitch,
         }
     }
 
@@ -63,6 +62,22 @@ impl Camera {
         perspective(VERTICAL_FOV, aspect_ratio, NEAR, FAR)
             * look_to_mat4(self.position, direction, Vec3::Y)
     }
+}
+
+/// Whether any part of a box can be in view. `view_projection` is that of the camera. May be
+/// true for a box just outside the view.
+pub fn sees_box(view_projection: &Mat4, min: Vec3, size: Vec3) -> bool {
+    let corners: [Vec4; 8] = std::array::from_fn(|index| {
+        let far = Vec3::from_array([0, 1, 2].map(|axis| (index >> axis & 1) as f32));
+        *view_projection * (min + far * size).extend(1.0)
+    });
+    // The box is out of view if all corners are beyond the same edge.
+    let beyond = |edge: fn(Vec4) -> bool| corners.iter().all(|&corner| edge(corner));
+    !(beyond(|c| c.x < -c.w)
+        || beyond(|c| c.x > c.w)
+        || beyond(|c| c.y < -c.w)
+        || beyond(|c| c.y > c.w)
+        || beyond(|c| c.z < 0.0))
 }
 
 #[cfg(test)]
@@ -119,6 +134,30 @@ mod tests {
             .project_point3(Vec3::new(1.0, 1.0, -5.0));
 
         assert!((point.x * 2.0 - point.y).abs() < 1e-5, "{point}");
+    }
+
+    #[test]
+    fn sees_boxes_in_front_and_not_elsewhere() {
+        let sees = |center: Vec3, size: f32| {
+            let size = Vec3::splat(size);
+            sees_box(&camera().view_projection(1.0), center - size / 2.0, size)
+        };
+
+        assert!(sees(Vec3::new(0.0, 0.0, -5.0), 1.0));
+        // Around the camera, and larger than the view.
+        assert!(sees(Vec3::ZERO, 1.0));
+        assert!(sees(Vec3::new(0.0, 0.0, -5.0), 1000.0));
+        // Partly in view.
+        assert!(sees(Vec3::new(3.0, 0.0, -5.0), 2.0));
+        for outside in [
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(5.0, 0.0, -5.0),
+            Vec3::new(-5.0, 0.0, -5.0),
+            Vec3::new(0.0, 5.0, -5.0),
+            Vec3::new(0.0, -5.0, -5.0),
+        ] {
+            assert!(!sees(outside, 2.0), "{outside}");
+        }
     }
 
     #[test]

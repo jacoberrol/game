@@ -13,6 +13,7 @@ clap.workspace = true
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
+game-core.workspace = true
 glam = { version = "0.34.4", features = ["bytemuck"] }
 png = "0.18.1"
 pollster = "0.4.0"

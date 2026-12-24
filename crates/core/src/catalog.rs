@@ -33,6 +33,21 @@ pub struct Item {
 pub struct Block {
     /// Whether players collide with it.
     pub solid: bool,
+    #[serde(default)]
+    pub look: Look,
+}
+
+/// How a block is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    /// A full cube that hides what is behind it.
+    #[default]
+    Opaque,
+    /// A full cube with see-through pixels.
+    Cutout,
+    /// Two crossed upright squares with see-through pixels, for plants.
+    Cross,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

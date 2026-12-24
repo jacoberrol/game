@@ -1,4 +1,4 @@
-use game_core::catalog::{AIR, Catalog, CatalogError, ItemNumbers, ItemNumbersError};
+use game_core::catalog::{AIR, Catalog, CatalogError, ItemNumbers, ItemNumbersError, Look};
 
 const ITEMS: &str = include_str!("../../../data/items.toml");
 const RECIPES: &str = include_str!("../../../data/recipes.toml");
@@ -112,6 +112,24 @@ fn parses_behaviors_and_recipes() {
     let first = &catalog.recipes()[0];
     assert_eq!(first.output.count.get(), 2);
     assert_eq!(first.inputs["mud"].get(), 3);
+}
+
+#[test]
+fn blocks_look_opaque_unless_the_data_says_otherwise() {
+    let look = |block: &str| {
+        let text = items(&[("mud", &format!("block = {{ solid = true{block} }}"))]);
+        Catalog::parse(&text, NO_RECIPES)
+            .map(|catalog| catalog.item("mud").unwrap().block.as_ref().unwrap().look)
+    };
+
+    assert_eq!(look("").unwrap(), Look::Opaque);
+    assert_eq!(look(", look = \"opaque\"").unwrap(), Look::Opaque);
+    assert_eq!(look(", look = \"cutout\"").unwrap(), Look::Cutout);
+    assert_eq!(look(", look = \"cross\"").unwrap(), Look::Cross);
+    assert!(matches!(
+        look(", look = \"shiny\"").unwrap_err(),
+        CatalogError::Items(_)
+    ));
 }
 
 #[test]

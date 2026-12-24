@@ -1,9 +1,13 @@
 //! The game client.
 
 mod camera;
+mod mesh;
 mod render;
 mod screenshot;
+mod terrain;
+mod textures;
 mod window;
+mod world;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

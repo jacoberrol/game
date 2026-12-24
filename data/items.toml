@@ -88,14 +88,14 @@ id = "leaves"
 name = "Leaves"
 category = "terrain"
 texture = "leaves"
-block = { solid = true }
+block = { solid = true, look = "cutout" }
 
 [[item]]
 id = "fiber_plant"
 name = "Fiber plant"
 category = "terrain"
 texture = "fiber_plant"
-block = { solid = false }
+block = { solid = false, look = "cross" }
 
 [[item]]
 id = "wood_deposit"
@@ -153,7 +153,7 @@ id = "glass"
 name = "Glass"
 category = "building"
 texture = "glass"
-block = { solid = true }
+block = { solid = true, look = "cutout" }
 
 [[item]]
 id = "roof_tile"

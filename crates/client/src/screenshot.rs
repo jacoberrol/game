@@ -1,10 +1,14 @@
-//! Draws the scene to a PNG file without a window.
+//! Draws the terrain around spawn to a PNG file without a window.
 
 use std::error::Error;
 use std::path::Path;
 
+use glam::Vec3;
+
 use crate::camera::Camera;
 use crate::render::{Gpu, Scene};
+use crate::terrain::{Terrain, VIEW_DISTANCE};
+use crate::world::World;
 
 const SIZE: wgpu::Extent3d = wgpu::Extent3d {
     width: 1280,
@@ -22,7 +26,7 @@ pub fn save(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Draws the scene and returns its pixels as sRGB with alpha.
+/// Draws the terrain and returns its pixels as sRGB with alpha.
 fn draw() -> Result<Vec<u8>, Box<dyn Error>> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -44,8 +48,21 @@ fn draw() -> Result<Vec<u8>, Box<dyn Error>> {
         mapped_at_creation: false,
     });
 
+    let world = World::load()?;
+    // A little above spawn, turned to show hills, trees and plants.
+    let camera = Camera::new(world.spawn() + Vec3::Y * 8.0, 2.3, -0.15);
+    let mut scene = Scene::new(&gpu, target.format(), &world.textures);
+    let mut terrain = Terrain::new(world, VIEW_DISTANCE);
+    loop {
+        scene.update(&gpu, &mut terrain, &camera, usize::MAX);
+        if terrain.is_complete() {
+            break;
+        }
+        terrain.wait();
+    }
+
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    Scene::new(&gpu.device, target.format()).draw(&gpu, &mut encoder, &target, &Camera::start());
+    scene.draw(&gpu, &mut encoder, &target, &camera);
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
