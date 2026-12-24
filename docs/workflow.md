@@ -43,7 +43,7 @@ pull request. Milestones group issues.
   from the reviewer's verdict. It prevents mistakes; it is not a security boundary.
 - Only one protocol or save-format change is in progress at a time.
 - Save-format changes need a test that loads a database from the previous version.
-- Client changes include a screenshot that the reviewer looks at.
+- For changes to what the client draws, the reviewer makes a screenshot and looks at it.
 - If `main` breaks, revert first and fix after.
 - Merging is automatic. Deploying to the shared server is not; Jake starts it.
 
