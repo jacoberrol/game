@@ -99,6 +99,35 @@ enum Problem {
     Stop(String),
 }
 
+impl Problem {
+    /// The provider delivered something that cannot be used. If it was paid for in this run,
+    /// the next one would be too.
+    fn unusable(paid_now: bool, error: String) -> Self {
+        if paid_now {
+            Self::Stop(error)
+        } else {
+            Self::Skip(error)
+        }
+    }
+}
+
+/// A raw image that is saved, and its record, which is still open.
+struct Obtained {
+    raw: Vec<u8>,
+    record: Record,
+    paid_now: bool,
+}
+
+/// Why a raw image did not become a finished texture.
+enum FinishError {
+    /// It is not an image of the right kind.
+    Unreadable(String),
+    /// It breaks a rule for this texture.
+    Rejected(String),
+    /// This computer could not save the result.
+    Write(String),
+}
+
 /// The assets folder and what its manifest and palette say.
 struct Studio {
     finished: PathBuf,
@@ -186,12 +215,39 @@ impl Studio {
     ) -> Result<(), String> {
         let mut spent = Usd::default();
         let result = self.each(textures, |texture| {
-            let (raw, mut record) = self.obtain(texture, provider, max_cost, &mut spent)?;
-            let finished = self.finish(texture, &raw);
-            // Only now, so that a crash before this never leads to paying again.
+            let Obtained {
+                raw,
+                mut record,
+                paid_now,
+            } = self.obtain(texture, provider, max_cost, &mut spent)?;
+            // The record stays open if the image can still be used or needs a person to look, so
+            // that a later run starts from the saved image instead of paying again.
+            let finished = match self.finish(texture, &raw) {
+                Err(FinishError::Write(error)) => {
+                    return Err(Problem::Stop(format!(
+                        "{error}. The raw image is saved; run again to finish it for free"
+                    )));
+                }
+                Err(FinishError::Unreadable(error)) => {
+                    let path = record.path(&self.folder());
+                    return Err(Problem::unusable(
+                        paid_now,
+                        format!(
+                            "{error}. The raw image is {}. {}",
+                            path.with_extension("png").display(),
+                            how_to_pay_again(&path)
+                        ),
+                    ));
+                }
+                Err(FinishError::Rejected(error)) => Err(Problem::Skip(format!(
+                    "{error}. The next run with --max-cost will pay for a new image, unless you \
+                     change the manifest or palette and finish this one with --reuse-raw"
+                ))),
+                Ok(()) => Ok(()),
+            };
             record.settled = true;
             record.save(&self.folder()).map_err(Problem::Stop)?;
-            finished.map_err(Problem::Skip)
+            finished
         });
         println!("Spent {spent}.");
         result
@@ -205,7 +261,7 @@ impl Studio {
         provider: &dyn Provider,
         max_cost: Usd,
         spent: &mut Usd,
-    ) -> Result<(Vec<u8>, Record), Problem> {
+    ) -> Result<Obtained, Problem> {
         let folder = self.folder();
         let within_budget = |spent: Usd, price: Usd| {
             if spent + price <= max_cost {
@@ -236,7 +292,11 @@ impl Studio {
         let path = record.path(&folder);
         if resending && let Ok(raw) = fs::read(path.with_extension("png")) {
             // The last run ended just after saving the image.
-            return Ok((raw, record));
+            return Ok(Obtained {
+                raw,
+                record,
+                paid_now: false,
+            });
         }
         let unsettled = |error: &str| format!("{error}. {}", how_to_pay_again(&path));
 
@@ -266,6 +326,10 @@ impl Studio {
                     }
                     Err(SubmitError::Refused(error) | SubmitError::Uncertain(error)) => {
                         *spent = *spent + quote;
+                        record.error = Some(error.clone());
+                        if let Err(error) = record.save(&folder) {
+                            eprintln!("warning: could not save what went wrong: {error}");
+                        }
                         return Err(Problem::Stop(unsettled(&format!(
                             "{error}; up to {quote} may have been charged. Run again within an \
                              hour of the first try to recover it"
@@ -283,7 +347,24 @@ impl Studio {
             }
         };
 
-        let image = match provider.collect(&job) {
+        let reply_path = path.with_extension("reply");
+        let mut reply_saved = false;
+        let collected = provider.collect(&job, &mut |reply| match write(
+            &reply_path,
+            reply.as_bytes(),
+        ) {
+            Ok(()) => reply_saved = true,
+            Err(error) => eprintln!("warning: could not save the reply: {error}"),
+        });
+        let where_reply_is = if reply_saved {
+            format!(
+                ". The complete reply is in {}; the provider deletes results after 24 hours",
+                reply_path.display()
+            )
+        } else {
+            String::new()
+        };
+        let image = match collected {
             Ok(image) => image,
             Err(CollectError::Failed(error)) => {
                 if let Some(quote) = paid_now {
@@ -294,10 +375,15 @@ impl Studio {
                 record.save(&folder).map_err(Problem::Stop)?;
                 return Err(Problem::Stop(format!("{error}; it was refunded")));
             }
-            Err(CollectError::Lost(error)) => return Err(Problem::Skip(unsettled(&error))),
+            Err(CollectError::Lost(error)) => {
+                return Err(Problem::unusable(
+                    paid_now.is_some(),
+                    unsettled(&format!("{error}{where_reply_is}")),
+                ));
+            }
             Err(CollectError::NotYet(error)) => {
                 return Err(Problem::Stop(unsettled(&format!(
-                    "{error}. Run again within a day to collect it for free"
+                    "{error}{where_reply_is}. Run again within a day to collect it for free"
                 ))));
             }
         };
@@ -310,7 +396,12 @@ impl Studio {
         }
         write(&path.with_extension("png"), &image.png).map_err(Problem::Stop)?;
         record.actual_dollars = image.cost.map(Usd::dollars);
-        Ok((image.png, record))
+        record.save(&folder).map_err(Problem::Stop)?;
+        Ok(Obtained {
+            raw: image.png,
+            record,
+            paid_now: paid_now.is_some(),
+        })
     }
 
     /// Finishes textures from raw images that were paid for earlier.
@@ -324,7 +415,13 @@ impl Studio {
         })?;
         self.each(&chosen, |texture| {
             self.newest_raw(&texture.name)
-                .and_then(|raw| self.finish(texture, &raw))
+                .and_then(|raw| {
+                    self.finish(texture, &raw).map_err(|error| match error {
+                        FinishError::Unreadable(error)
+                        | FinishError::Rejected(error)
+                        | FinishError::Write(error) => error,
+                    })
+                })
                 .map_err(Problem::Skip)
         })
     }
@@ -373,13 +470,19 @@ impl Studio {
         }
     }
 
-    fn finish(&self, texture: &Texture, raw: &[u8]) -> Result<(), String> {
-        let small = picture::shrink(&Picture::decode(raw)?)?;
-        let matched = picture::match_palette(&small, &self.palette, texture.transparent)?;
+    fn finish(&self, texture: &Texture, raw: &[u8]) -> Result<(), FinishError> {
+        let small = Picture::decode(raw)
+            .and_then(|picture| picture::shrink(&picture))
+            .map_err(FinishError::Unreadable)?;
+        let matched = picture::match_palette(&small, &self.palette, texture.transparent)
+            .map_err(FinishError::Rejected)?;
         if texture.tiles {
-            picture::check_tiling(&matched)?;
+            picture::check_tiling(&matched).map_err(FinishError::Rejected)?;
         }
-        write(&self.finished_path(&texture.name), &matched.encode()?)
+        matched
+            .encode()
+            .and_then(|png| write(&self.finished_path(&texture.name), &png))
+            .map_err(FinishError::Write)
     }
 
     /// Draws all finished textures on one sheet, in manifest order.
@@ -616,11 +719,11 @@ mod tests {
             image(&checkers(), 0.03),
         ];
         let (result, _) = make(&assets, replies, 100);
-        assert!(
-            result
-                .unwrap_err()
-                .contains("moss: not written: it does not tile")
-        );
+        let error = result.unwrap_err();
+        assert!(error.contains("moss: not written: it does not tile"));
+        assert!(error.contains("will pay for a new image"), "{error}");
+        assert!(error.contains("--reuse-raw"), "{error}");
+        assert!(open_record(&assets).is_none());
         assert!(!assets.path().join("textures/moss.png").exists());
         assert!(assets.path().join("textures/sand.png").exists());
 
@@ -898,5 +1001,129 @@ mod tests {
         drop(lock);
         let error = run(&args, assets.path()).unwrap_err();
         assert!(error.contains("maximum"), "{error}");
+    }
+
+    /// A finished job with these entries in its result.
+    fn result(entries: &str) -> (u16, String) {
+        let body = format!(r#"{{"status": "succeeded", "result": {{{entries}}}}}"#);
+        (200, body)
+    }
+
+    #[test]
+    fn an_unusable_result_ends_the_run_and_is_kept() {
+        for entries in [
+            r#""base64_images": []"#,
+            r#""base64_images": ["aGk=", "aGk="]"#,
+            r#""base64_images": ["%%%"]"#,
+            r#""base64_images": [], "output_urls": ["https://example.com/a.png"]"#,
+            // Never understood, so the run waits for a better answer until time runs out.
+            r#""base64_images": 5"#,
+        ] {
+            let assets = assets();
+            let reply = result(entries);
+            let replies = vec![quote(0.03), accepted(), reply.clone()];
+            let more = vec![quote(0.03), accepted(), reply.clone()];
+            let (first, count) = make(&assets, [replies, more].concat(), 100);
+            assert_eq!(count, 1, "{entries}");
+
+            let record = open_record(&assets).unwrap();
+            let saved = record.path(&folder(&assets)).with_extension("reply");
+            assert_eq!(fs::read_to_string(&saved).unwrap(), reply.1);
+            let error = first.unwrap_err();
+            assert!(error.contains(&saved.display().to_string()), "{error}");
+            assert!(error.contains("24 hours"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_odd_reply_to_an_order_is_kept() {
+        let assets = assets();
+        for reply in [r#"{"task": "t-1"}"#, r#"{"task_id": "t/1"}"#] {
+            let replies = vec![quote(0.03), (202, reply.into()), quote(0.03), accepted()];
+            // The second time, the open request is sent again, without a quote.
+            let replies = if open_record(&assets).is_some() {
+                replies[1..].to_vec()
+            } else {
+                replies
+            };
+            let (result, count) = make(&assets, replies, 100);
+            assert!(result.is_err());
+            assert_eq!(count, 1);
+            let error = open_record(&assets).unwrap().error.unwrap();
+            assert!(error.contains(reply), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_old_unusable_job_does_not_hold_up_other_textures() {
+        let assets = assets();
+        let unusable = || result(r#""base64_images": []"#);
+        let (_, first) = make(&assets, vec![quote(0.03), accepted(), unusable()], 100);
+        let replies = vec![
+            unusable(),
+            quote(0.03),
+            accepted(),
+            image(&checkers(), 0.03),
+        ];
+        let (result, second) = make(&assets, replies, 100);
+        assert!(result.unwrap_err().contains("moss: not written"));
+        assert_eq!((first, second), (1, 1));
+        assert!(assets.path().join("textures/sand.png").exists());
+        assert!(open_record(&assets).is_some());
+    }
+
+    #[test]
+    fn an_unusable_resent_request_ends_the_run() {
+        let assets = assets();
+        make(&assets, vec![quote(0.03), lost()], 100).0.unwrap_err();
+        let unusable = result(r#""base64_images": []"#);
+        let replies = vec![accepted(), unusable, quote(0.03), accepted()];
+        let (result, count) = make(&assets, replies, 100);
+        assert!(result.is_err());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_image_ends_the_run() {
+        let assets = assets();
+        let not_an_image = result(r#""base64_images": ["aGk="], "balance_cost": 0.03"#);
+        let replies = vec![
+            quote(0.03),
+            accepted(),
+            not_an_image,
+            quote(0.03),
+            accepted(),
+        ];
+        let (first, count) = make(&assets, replies, 100);
+        assert!(first.unwrap_err().contains("unless you delete"));
+        assert_eq!(count, 1);
+
+        // The next run does not buy it again, and goes on to the other one.
+        let replies = vec![quote(0.03), accepted(), image(&checkers(), 0.03)];
+        let (second, requests) = make_all(&assets, replies, 100);
+        assert!(second.unwrap_err().contains("moss: not written"));
+        assert!(requests[0].contains("fine sand"));
+        assert!(assets.path().join("textures/sand.png").exists());
+    }
+
+    #[test]
+    fn an_image_that_could_not_be_written_is_finished_later_for_free() {
+        let assets = assets();
+        // A file where the folder should be.
+        let finished = assets.path().join("textures");
+        fs::write(&finished, "").unwrap();
+        let one = || [quote(0.03), accepted(), image(&checkers(), 0.03)];
+        let (first, count) = make(&assets, [one(), one()].concat(), 100);
+        assert!(first.unwrap_err().contains("finish it for free"));
+        assert_eq!(count, 1);
+        assert_eq!(open_record(&assets).unwrap().actual_dollars, Some(0.03));
+
+        fs::remove_file(&finished).unwrap();
+        let (second, requests) = make_all(&assets, one().to_vec(), 100);
+        second.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| !request.contains("moss")));
+        assert!(finished.join("moss.png").exists());
+        assert!(finished.join("sand.png").exists());
     }
 }

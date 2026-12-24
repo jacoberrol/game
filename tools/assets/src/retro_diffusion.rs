@@ -129,7 +129,11 @@ impl RetroDiffusion {
     }
 
     /// Asks about a job once. `Ok(None)` means it is still running.
-    fn poll(&self, job: &str) -> Result<Option<TaskResult>, CollectError> {
+    fn poll(
+        &self,
+        job: &str,
+        on_reply: &mut dyn FnMut(&str),
+    ) -> Result<Option<TaskResult>, CollectError> {
         let url = format!("{}/inferences/tasks/{job}", self.address);
         let reply = self
             .agent
@@ -139,12 +143,17 @@ impl RetroDiffusion {
             .map_err(|error| CollectError::NotYet(error.to_string()))?;
         let status = reply.status().as_u16();
         // A reply that is cut off or garbled says nothing about the job.
-        let task = read(reply).map_err(|error| match status {
+        let text = read_text(reply).map_err(|error| match status {
             404 | 410 => {
                 CollectError::Lost(format!("the provider does not know job {job}: {error}"))
             }
             _ => CollectError::NotYet(error),
         })?;
+        let task = parse(&text);
+        if !matches!(task, Ok(Task::Pending | Task::Running)) {
+            on_reply(&text);
+        }
+        let task = task.map_err(CollectError::NotYet)?;
         match task {
             Task::Pending | Task::Running => Ok(None),
             Task::Succeeded { result } => Ok(Some(result)),
@@ -180,17 +189,20 @@ impl Provider for RetroDiffusion {
             .send(request)
             .map_err(|error| SubmitError::Uncertain(error.to_string()))?;
         let status = reply.status().as_u16();
-        let Accepted { task_id } = read(reply).map_err(|error| match status {
+        let text = read_text(reply).map_err(|error| match status {
             // Bad input, key, balance or permission.
             400 | 401 | 402 | 403 | 413 | 422 => SubmitError::Refused(error),
             _ => SubmitError::Uncertain(error),
         })?;
+        // An accepted job must stay findable, so an odd reply is quoted in full.
+        let Accepted { task_id } =
+            parse(&text).map_err(|error| SubmitError::Uncertain(format!("{error}: {text}")))?;
         // It becomes part of an address, so it must not be able to change which one.
         let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
         if task_id.is_empty() || !task_id.bytes().all(valid) {
-            return Err(SubmitError::Uncertain(
-                "unexpected reply: strange task ID".into(),
-            ));
+            return Err(SubmitError::Uncertain(format!(
+                "unexpected reply: strange task ID: {text}"
+            )));
         }
         Ok(task_id)
     }
@@ -199,10 +211,14 @@ impl Provider for RetroDiffusion {
         RESEND_WITHIN
     }
 
-    fn collect(&self, job: &str) -> Result<GeneratedImage, CollectError> {
+    fn collect(
+        &self,
+        job: &str,
+        on_reply: &mut dyn FnMut(&str),
+    ) -> Result<GeneratedImage, CollectError> {
         let deadline = Instant::now() + self.give_up_after;
         let result = loop {
-            let problem = match self.poll(job) {
+            let problem = match self.poll(job, on_reply) {
                 Ok(Some(result)) => break result,
                 Ok(None) => "it is still running".into(),
                 Err(CollectError::NotYet(problem)) => problem,
@@ -229,7 +245,8 @@ impl Provider for RetroDiffusion {
     }
 }
 
-fn read<T: serde::de::DeserializeOwned>(mut reply: Response<Body>) -> Result<T, String> {
+/// The body of a successful reply.
+fn read_text(mut reply: Response<Body>) -> Result<String, String> {
     let status = reply.status();
     let body = reply.body_mut().read_to_string();
     if !status.is_success() {
@@ -239,8 +256,15 @@ fn read<T: serde::de::DeserializeOwned>(mut reply: Response<Body>) -> Result<T, 
             None => status.to_string(),
         });
     }
-    let body = body.map_err(|error| error.to_string())?;
-    serde_json::from_str(&body).map_err(|error| format!("unexpected reply: {error}"))
+    body.map_err(|error| error.to_string())
+}
+
+fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+    serde_json::from_str(text).map_err(|error| format!("unexpected reply: {error}"))
+}
+
+fn read<T: serde::de::DeserializeOwned>(reply: Response<Body>) -> Result<T, String> {
+    parse(&read_text(reply)?)
 }
 
 #[cfg(test)]
@@ -331,7 +355,11 @@ mod tests {
         let result = provider
             .submit(&provider.request(&REQUEST), "moss-1")
             .map_err(|error| format!("{error:?}"))
-            .and_then(|job| provider.collect(&job).map_err(|error| format!("{error:?}")));
+            .and_then(|job| {
+                provider
+                    .collect(&job, &mut |_| {})
+                    .map_err(|error| format!("{error:?}"))
+            });
         let requests = requests.lock().unwrap().clone();
         (result, requests)
     }
@@ -370,7 +398,7 @@ mod tests {
         let job = provider
             .submit(&provider.request(&REQUEST), "moss-1")
             .unwrap();
-        provider.collect(&job).unwrap();
+        provider.collect(&job, &mut |_| {}).unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         for request in requests.iter() {
@@ -427,7 +455,7 @@ mod tests {
     fn a_failed_generation_gives_the_reason() {
         let failed = r#"{"status": "failed", "error": {"status_code": 502, "code": "inference_failed", "message": "Try again"}}"#;
         let (provider, _) = stand_in::start(vec![(200, failed.into())]);
-        let error = provider.collect("t-1").unwrap_err();
+        let error = provider.collect("t-1", &mut |_| {}).unwrap_err();
         assert!(
             matches!(&error, CollectError::Failed(why) if why.contains("inference_failed: Try again")),
             "{error:?}"
@@ -442,7 +470,7 @@ mod tests {
             succeeded(r#"["%%%"]"#),
         ] {
             let (provider, _) = stand_in::start(vec![reply]);
-            let error = provider.collect("t-1").unwrap_err();
+            let error = provider.collect("t-1", &mut |_| {}).unwrap_err();
             assert!(matches!(error, CollectError::Lost(_)), "{error:?}");
         }
     }
@@ -451,7 +479,7 @@ mod tests {
     fn an_image_without_a_price_is_still_delivered() {
         let reply = r#"{"status": "succeeded", "result": {"base64_images": ["aGk="]}}"#;
         let (provider, _) = stand_in::start(vec![(200, reply.into())]);
-        let image = provider.collect("t-1").unwrap();
+        let image = provider.collect("t-1", &mut |_| {}).unwrap();
         assert_eq!((image.png.as_slice(), image.cost), (&b"hi"[..], None));
     }
 

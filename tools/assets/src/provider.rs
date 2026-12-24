@@ -104,6 +104,11 @@ pub trait Provider {
 
     fn resend_within(&self) -> Duration;
 
-    /// Waits for the image of a job. Free, however often it is asked.
-    fn collect(&self, job: &str) -> Result<GeneratedImage, CollectError>;
+    /// Waits for the image of a job. Free, however often it is asked. Gives every complete reply
+    /// to `on_reply` before using it, except those that only say the job is still running.
+    fn collect(
+        &self,
+        job: &str,
+        on_reply: &mut dyn FnMut(&str),
+    ) -> Result<GeneratedImage, CollectError>;
 }

@@ -169,6 +169,10 @@ does that for up to an hour and counts it toward the maximum. If it cannot tell 
 happened, it does not pay for that texture, and names the file to delete to allow it. Only one
 copy can pay at a time in a checkout.
 
+A run stops when an image it paid for cannot be used. The provider's reply is kept in
+`assets/raw/`. An image that only breaks a rule, such as tiling, is skipped, and the next paid
+run buys a new one.
+
 It also draws every finished texture on `assets/raw/sheet.png`. Until the bucket exists, raw
 images and what each one cost stay in `assets/raw/`, which git ignores.
 
