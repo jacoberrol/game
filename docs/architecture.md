@@ -158,6 +158,13 @@ tools/secret.sh run retro-diffusion cargo run -p game-assets -- --max-cost 0.50
 cargo run -p game-assets -- --reuse-raw       # redo every texture that has a raw image, free
 ```
 
+Each paid request is saved in `assets/raw/` before it is sent, so an interrupted run does not
+pay twice. The next run collects an image that was already ordered, for free, or sends a
+request that got no answer again with the same ID, which the provider charges only once. It
+does that for up to an hour and counts it toward the maximum. If it cannot tell what
+happened, it does not pay for that texture, and names the file to delete to allow it. Only one
+copy can pay at a time in a checkout.
+
 It also draws every finished texture on `assets/raw/sheet.png`. Until the bucket exists, raw
 images and what each one cost stay in `assets/raw/`, which git ignores.
 

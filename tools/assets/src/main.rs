@@ -5,19 +5,20 @@
 mod manifest;
 mod picture;
 mod provider;
+mod record;
 mod retro_diffusion;
 
-use std::fs;
+use std::fs::{self, File, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use serde::Serialize;
 
 use manifest::Texture;
 use picture::Picture;
-use provider::{ImageRequest, Provider, Usd};
+use provider::{CollectError, ImageRequest, Provider, SubmitError, Usd};
+use record::{Record, how_to_pay_again};
 use retro_diffusion::{KEY_VARIABLE, LISTED_PRICE, NAME, RetroDiffusion};
 
 /// Makes the textures listed in assets/manifest.toml. Run it from the top of the repo.
@@ -49,6 +50,9 @@ fn run(args: &Args, assets: &Path) -> Result<(), String> {
     if args.reuse_raw {
         return studio.reuse_raw(&args.names);
     }
+    // Taken before choosing, so that textures another copy just finished are not chosen again.
+    // Held until the end of the run.
+    let _lock = args.max_cost.map(|_| studio.lock()).transpose()?;
     let chosen = studio.choose(&args.names, |texture| {
         !studio.finished_path(&texture.name).exists()
     })?;
@@ -56,12 +60,21 @@ fn run(args: &Args, assets: &Path) -> Result<(), String> {
         println!("Every texture is finished. Name one to make it again.");
         return studio.write_sheet();
     }
-    let estimate = LISTED_PRICE.times(chosen.len());
-    let names: Vec<_> = chosen.iter().map(|t| t.name.as_str()).collect();
+    let (ordered, new): (Vec<&Texture>, Vec<_>) = chosen
+        .iter()
+        .partition(|texture| studio.is_ordered(texture));
+    let names = |textures: &[&Texture]| {
+        let names: Vec<_> = textures.iter().map(|t| t.name.as_str()).collect();
+        names.join(", ")
+    };
+    if !ordered.is_empty() {
+        println!("Ordered earlier, free to collect: {}", names(&ordered));
+    }
+    let estimate = LISTED_PRICE.times(new.len());
     println!(
         "{} images from {NAME}, about {estimate}: {}",
-        chosen.len(),
-        names.join(", ")
+        new.len(),
+        names(&new)
     );
     let Some(max_cost) = args.max_cost else {
         println!("Nothing was made. Add --max-cost <dollars> to make them.");
@@ -78,24 +91,12 @@ fn run(args: &Args, assets: &Path) -> Result<(), String> {
     studio.make(&chosen, &RetroDiffusion::new(&key)?, max_cost)
 }
 
-/// Saved next to each raw image, starting before the request is sent.
-#[derive(Serialize)]
-struct Record<'a> {
-    provider: &'a str,
-    texture: &'a str,
-    prompt: &'a str,
-    request_id: &'a str,
-    quoted_dollars: f64,
-    job: Option<String>,
-    actual_dollars: Option<f64>,
-    error: Option<String>,
-}
-
-/// What to do when there is no raw image to finish.
-enum OnMissing {
-    /// When paying: the next request would likely fail too, and may cost money.
-    Stop,
-    Continue,
+/// Why a texture was not made.
+enum Problem {
+    /// Only this one is affected.
+    Skip(String),
+    /// The next one would likely fail too, and may cost money.
+    Stop(String),
 }
 
 /// The assets folder and what its manifest and palette say.
@@ -148,6 +149,33 @@ impl Studio {
         Ok(self.textures.iter().filter(wanted).collect())
     }
 
+    /// Where raw images and the records of paying for them are.
+    fn folder(&self) -> PathBuf {
+        self.raw.join(NAME)
+    }
+
+    /// Makes sure that only one copy of the tool pays at a time. The lock ends with the
+    /// returned file, even if the program crashes.
+    fn lock(&self) -> Result<File, String> {
+        let path = self.raw.join("lock");
+        let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+        fs::create_dir_all(&self.raw).map_err(failed)?;
+        let file = File::create(&path).map_err(failed)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                Err("another copy of this tool is making textures; nothing was made".into())
+            }
+            Err(TryLockError::Error(error)) => Err(failed(error)),
+        }
+    }
+
+    /// Whether the provider already accepted an order that was not collected yet.
+    fn is_ordered(&self, texture: &Texture) -> bool {
+        Record::find_open(&self.folder(), &texture.name)
+            .is_ok_and(|record| record.is_some_and(|record| record.job.is_some()))
+    }
+
     /// Pays for and finishes each texture. Stops at the first one the provider fails to
     /// deliver; running again continues from there.
     fn make(
@@ -157,80 +185,132 @@ impl Studio {
         max_cost: Usd,
     ) -> Result<(), String> {
         let mut spent = Usd::default();
-        let result = self.finish_all(textures, OnMissing::Stop, |texture| {
-            self.generate(texture, provider, max_cost, &mut spent)
+        let result = self.each(textures, |texture| {
+            let (raw, mut record) = self.obtain(texture, provider, max_cost, &mut spent)?;
+            let finished = self.finish(texture, &raw);
+            // Only now, so that a crash before this never leads to paying again.
+            record.settled = true;
+            record.save(&self.folder()).map_err(Problem::Stop)?;
+            finished.map_err(Problem::Skip)
         });
         println!("Spent {spent}.");
         result
     }
 
-    /// Saves a new raw image and adds its cost to `spent`.
-    fn generate(
+    /// Collects the image ordered earlier, or orders one. Saves the raw image and adds what this
+    /// run paid to `spent`.
+    fn obtain(
         &self,
         texture: &Texture,
         provider: &dyn Provider,
         max_cost: Usd,
         spent: &mut Usd,
-    ) -> Result<Vec<u8>, String> {
-        let request = ImageRequest {
-            prompt: &texture.prompt,
-            transparent: texture.transparent,
+    ) -> Result<(Vec<u8>, Record), Problem> {
+        let folder = self.folder();
+        let within_budget = |spent: Usd, price: Usd| {
+            if spent + price <= max_cost {
+                return Ok(());
+            }
+            Err(Problem::Stop(format!(
+                "it costs {price}, which would pass the maximum of {max_cost}"
+            )))
         };
-        let quote = provider.quote(&request)?;
-        if *spent + quote > max_cost {
-            return Err(format!(
-                "it costs {quote}, which would pass the maximum of {max_cost}"
-            ));
-        }
 
-        let folder = self.raw.join(NAME);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?;
-        let request_id = format!("{}-{}", texture.name, now.as_millis());
-        let details = folder.join(format!("{request_id}.json"));
-        let save = |record: &Record| {
-            let text = serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
-            write(&details, text.as_bytes())
+        let open = Record::find_open(&folder, &texture.name).map_err(Problem::Skip)?;
+        let resending = open.is_some();
+        let mut record = match open {
+            Some(record) => record,
+            None => {
+                let image = ImageRequest {
+                    prompt: &texture.prompt,
+                    transparent: texture.transparent,
+                };
+                let quote = provider.quote(&image).map_err(Problem::Stop)?;
+                within_budget(*spent, quote)?;
+                let record = Record::new(&texture.name, provider.request(&image), quote)
+                    .map_err(Problem::Stop)?;
+                record.save(&folder).map_err(Problem::Stop)?;
+                record
+            }
         };
-        let mut record = Record {
-            provider: NAME,
-            texture: &texture.name,
-            prompt: &texture.prompt,
-            request_id: &request_id,
-            quoted_dollars: quote.dollars(),
-            job: None,
-            actual_dollars: None,
-            error: None,
-        };
-        save(&record)?;
-        let result = provider.generate(&request, &request_id, &mut |job| {
-            record.job = Some(job.into());
-            // The image is already being paid for, so keep going to receive it.
-            if let Err(error) = save(&record) {
-                eprintln!("warning: could not save job {job}: {error}");
-            }
-        });
-        match result {
-            Ok(image) => {
-                *spent = *spent + image.cost;
-                println!("{}: made for {}", texture.name, image.cost);
-                write(&folder.join(format!("{request_id}.png")), &image.png)?;
-                record.actual_dollars = Some(image.cost.dollars());
-                save(&record)?;
-                Ok(image.png)
-            }
-            Err(error) => {
-                // It may have been charged, so count it.
-                *spent = *spent + quote;
-                record.error = Some(error.clone());
-                save(&record)?;
-                Err(format!(
-                    "{error} (up to {quote} may have been charged; see {})",
-                    details.display()
-                ))
-            }
+        let path = record.path(&folder);
+        if resending && let Ok(raw) = fs::read(path.with_extension("png")) {
+            // The last run ended just after saving the image.
+            return Ok((raw, record));
         }
+        let unsettled = |error: &str| format!("{error}. {}", how_to_pay_again(&path));
+
+        let mut paid_now = None;
+        let job = match record.job.clone() {
+            Some(job) => job,
+            None => {
+                let quote = Usd::from_dollars(record.quoted_dollars)
+                    .ok_or_else(|| Problem::Skip(unsettled("its record has a bad price")))?;
+                if resending {
+                    if !record.is_newer_than(provider.resend_within()) {
+                        return Err(Problem::Skip(unsettled(
+                            "an earlier request got no answer, and is too old to send again safely",
+                        )));
+                    }
+                    within_budget(*spent, quote)?;
+                    println!("{}: sending the earlier request again", texture.name);
+                }
+                let job = match provider.submit(&record.request, &record.request_id) {
+                    Ok(job) => job,
+                    // After a resend, the first request may still have been charged.
+                    Err(SubmitError::Refused(error)) if !resending => {
+                        record.error = Some(error.clone());
+                        record.settled = true;
+                        record.save(&folder).map_err(Problem::Stop)?;
+                        return Err(Problem::Stop(format!("{error}; it was not charged")));
+                    }
+                    Err(SubmitError::Refused(error) | SubmitError::Uncertain(error)) => {
+                        *spent = *spent + quote;
+                        return Err(Problem::Stop(unsettled(&format!(
+                            "{error}; up to {quote} may have been charged. Run again within an \
+                             hour of the first try to recover it"
+                        ))));
+                    }
+                };
+                *spent = *spent + quote;
+                paid_now = Some(quote);
+                record.job = Some(job.clone());
+                // Already paid for, so keep going to receive the image.
+                if let Err(error) = record.save(&folder) {
+                    eprintln!("warning: could not save job {job}: {error}");
+                }
+                job
+            }
+        };
+
+        let image = match provider.collect(&job) {
+            Ok(image) => image,
+            Err(CollectError::Failed(error)) => {
+                if let Some(quote) = paid_now {
+                    *spent = *spent - quote;
+                }
+                record.error = Some(error.clone());
+                record.settled = true;
+                record.save(&folder).map_err(Problem::Stop)?;
+                return Err(Problem::Stop(format!("{error}; it was refunded")));
+            }
+            Err(CollectError::Lost(error)) => return Err(Problem::Skip(unsettled(&error))),
+            Err(CollectError::NotYet(error)) => {
+                return Err(Problem::Stop(unsettled(&format!(
+                    "{error}. Run again within a day to collect it for free"
+                ))));
+            }
+        };
+        if let (Some(quote), Some(cost)) = (paid_now, image.cost) {
+            *spent = *spent - quote + cost;
+        }
+        match image.cost {
+            Some(cost) => println!("{}: made for {cost}", texture.name),
+            None => println!("{}: made, but the price is unknown", texture.name),
+        }
+        write(&path.with_extension("png"), &image.png).map_err(Problem::Stop)?;
+        record.actual_dollars = image.cost.map(Usd::dollars);
+        Ok((image.png, record))
     }
 
     /// Finishes textures from raw images that were paid for earlier.
@@ -242,14 +322,16 @@ impl Studio {
             }
             raw.is_ok()
         })?;
-        self.finish_all(&chosen, OnMissing::Continue, |texture| {
+        self.each(&chosen, |texture| {
             self.newest_raw(&texture.name)
+                .and_then(|raw| self.finish(texture, &raw))
+                .map_err(Problem::Skip)
         })
     }
 
     /// The last raw image made for a texture.
     fn newest_raw(&self, name: &str) -> Result<Vec<u8>, String> {
-        let folder = self.raw.join(NAME);
+        let folder = self.folder();
         let newest = fs::read_dir(&folder)
             .map_err(|error| format!("{}: {error}", folder.display()))?
             .filter_map(|entry| {
@@ -263,33 +345,22 @@ impl Studio {
         fs::read(&newest.1).map_err(|error| error.to_string())
     }
 
-    /// Finishes each texture from the raw image `source` gives, then draws the sheet. An image
-    /// that cannot be finished is reported and skipped.
-    fn finish_all(
+    /// Runs `make_one` for each texture, then draws the sheet and reports all problems.
+    fn each(
         &self,
         textures: &[&Texture],
-        on_missing: OnMissing,
-        mut source: impl FnMut(&Texture) -> Result<Vec<u8>, String>,
+        mut make_one: impl FnMut(&Texture) -> Result<(), Problem>,
     ) -> Result<(), String> {
         let mut problems = Vec::new();
         for texture in textures {
             let name = &texture.name;
-            let raw = match source(texture) {
-                Ok(raw) => raw,
-                Err(error) => match on_missing {
-                    OnMissing::Stop => {
-                        problems.push(format!("{name}: {error}; stopped here"));
-                        break;
-                    }
-                    OnMissing::Continue => {
-                        problems.push(format!("{name}: {error}"));
-                        continue;
-                    }
-                },
-            };
-            match self.finish(texture, &raw) {
+            match make_one(texture) {
                 Ok(()) => println!("{name}: finished"),
-                Err(error) => problems.push(format!("{name}: not written: {error}")),
+                Err(Problem::Skip(error)) => problems.push(format!("{name}: not written: {error}")),
+                Err(Problem::Stop(error)) => {
+                    problems.push(format!("{name}: {error}; stopped here"));
+                    break;
+                }
             }
         }
         if let Err(error) = self.write_sheet() {
@@ -340,11 +411,19 @@ impl Studio {
     }
 }
 
+/// Writes a file so that a crash leaves either the old content or the new, never a part.
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    path.parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| fs::write(path, bytes))
-        .map_err(|error| format!("{}: {error}", path.display()))
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let partial = path.with_extension("partial");
+    let write = || {
+        fs::create_dir_all(folder)?;
+        let mut file = File::create(&partial)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&partial, path)?;
+        File::open(folder)?.sync_all()
+    };
+    write().map_err(|error| format!("{}: {error}", path.display()))
 }
 
 #[cfg(test)]
@@ -412,19 +491,27 @@ mod tests {
         })
     }
 
+    /// Makes every texture from the given replies. Returns all requests sent.
+    fn make_all(
+        assets: &TempDir,
+        replies: Vec<(u16, String)>,
+        max: u64,
+    ) -> (Result<(), String>, Vec<String>) {
+        let studio = Studio::open(assets.path()).unwrap();
+        let (provider, requests) = stand_in::start(replies);
+        let textures = studio.choose(&[], |_| true).unwrap();
+        let result = studio.make(&textures, &provider, Usd::from_cents(max));
+        let requests = requests.lock().unwrap().clone();
+        (result, requests)
+    }
+
+    /// Like `make_all`, but only counts the paid requests.
     fn make(
         assets: &TempDir,
         replies: Vec<(u16, String)>,
         max: u64,
     ) -> (Result<(), String>, usize) {
-        let studio = Studio::open(assets.path()).unwrap();
-        let (provider, requests) = stand_in::start(replies);
-        let result = studio.make(
-            &studio.choose(&[], |_| true).unwrap(),
-            &provider,
-            Usd::from_cents(max),
-        );
-        let requests = requests.lock().unwrap();
+        let (result, requests) = make_all(assets, replies, max);
         let paid = requests
             .iter()
             .filter(|r| r.starts_with("POST") && !r.contains("check_cost"))
@@ -512,7 +599,7 @@ mod tests {
         assert!(run(&args, assets.path()).unwrap_err().contains("maximum"));
         let args = Args::parse_from(["game-assets"]);
         run(&args, assets.path()).unwrap();
-        assert!(!assets.path().join("raw").exists());
+        assert!(!folder(&assets).exists());
         assert!(Args::try_parse_from(["game-assets", "--max-cost", "-1"]).is_err());
         assert!(Args::try_parse_from(["game-assets", "--max-cost", "NaN"]).is_err());
     }
@@ -560,7 +647,10 @@ mod tests {
 
         let named = Args::parse_from(["game-assets", "--reuse-raw", "moss", "sand"]);
         let error = run(&named, assets.path()).unwrap_err();
-        assert!(error.contains("moss: it has no raw image"), "{error}");
+        assert!(
+            error.contains("moss: not written: it has no raw image"),
+            "{error}"
+        );
         assert!(sand.exists());
 
         fs::remove_file(&sand).unwrap();
@@ -615,5 +705,198 @@ mod tests {
                 "{post}"
             );
         }
+    }
+
+    /// Assets with a single texture.
+    fn moss_only() -> TempDir {
+        let assets = assets();
+        let end = MANIFEST.rfind("[[texture]]").unwrap();
+        fs::write(assets.path().join("manifest.toml"), &MANIFEST[..end]).unwrap();
+        assets
+    }
+
+    fn folder(assets: &TempDir) -> PathBuf {
+        assets.path().join("raw").join(NAME)
+    }
+
+    fn open_record(assets: &TempDir) -> Option<Record> {
+        Record::find_open(&folder(assets), "moss").unwrap()
+    }
+
+    fn lost() -> (u16, String) {
+        (stand_in::LOST, String::new())
+    }
+
+    #[test]
+    fn a_later_run_collects_a_job_without_paying() {
+        let assets = moss_only();
+        // The job is accepted, then nothing answers until time runs out.
+        let (result, count) = make(&assets, vec![quote(0.03), accepted()], 3);
+        assert!(result.unwrap_err().contains("gave up waiting"));
+        assert_eq!(count, 1);
+
+        let (result, requests) = make_all(&assets, vec![image(&checkers(), 0.03)], 0);
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /inferences/tasks/t-1 "));
+        assert!(assets.path().join("textures/moss.png").exists());
+        assert!(open_record(&assets).is_none());
+    }
+
+    #[test]
+    fn a_saved_image_is_used_after_a_crash() {
+        let assets = moss_only();
+        make(&assets, vec![quote(0.03), accepted()], 3)
+            .0
+            .unwrap_err();
+        let id = open_record(&assets).unwrap().request_id;
+        let raw = checkers().encode().unwrap();
+        fs::write(folder(&assets).join(format!("{id}.png")), raw).unwrap();
+        let (result, requests) = make_all(&assets, vec![], 0);
+        result.unwrap();
+        assert!(requests.is_empty());
+        assert!(open_record(&assets).is_none());
+    }
+
+    #[test]
+    fn a_request_without_a_reply_is_sent_again_unchanged() {
+        let assets = moss_only();
+        let (result, first) = make_all(&assets, vec![quote(0.03), lost()], 3);
+        assert!(result.is_err());
+
+        // It may be charged now, so it must fit the maximum.
+        let (result, requests) = make_all(&assets, vec![accepted()], 2);
+        assert!(result.unwrap_err().contains("maximum"));
+        assert!(requests.is_empty());
+
+        // A changed prompt must not change what is sent.
+        let path = assets.path().join("manifest.toml");
+        let manifest = fs::read_to_string(&path).unwrap();
+        fs::write(&path, manifest.replace("soft moss", "other moss")).unwrap();
+        let (result, second) = make_all(&assets, vec![accepted(), image(&checkers(), 0.03)], 3);
+        result.unwrap();
+        assert_eq!(second.len(), 2);
+        // The host has the port of each stand-in server.
+        let without_host = |request: &String| -> Vec<String> {
+            let lines = request.lines().map(str::to_lowercase);
+            lines.filter(|line| !line.starts_with("host:")).collect()
+        };
+        assert!(first[1].contains(r#""prompt":"soft moss""#));
+        assert!(first[1].to_lowercase().contains("idempotency-key: moss-"));
+        assert_eq!(without_host(&first[1]), without_host(&second[0]));
+    }
+
+    #[test]
+    fn a_resent_request_counts_as_spent() {
+        let assets = assets();
+        make(&assets, vec![quote(0.03), lost()], 6).0.unwrap_err();
+        // Without a price in the reply, the quote counts.
+        let (status, body) = image(&checkers(), 0.03);
+        let unpriced = (status, body.replace("balance_cost", "other"));
+        let replies = vec![accepted(), unpriced, quote(0.03), accepted()];
+        let (result, count) = make(&assets, replies, 5);
+        assert!(result.unwrap_err().contains("sand: it costs"));
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_request_that_is_too_old_is_not_sent_again() {
+        let assets = moss_only();
+        make(&assets, vec![quote(0.03), lost()], 3).0.unwrap_err();
+        let mut record = open_record(&assets).unwrap();
+        record.created -= 61 * 60 * 1000;
+        // The name stays the same: it holds the ID, which has the old time.
+        record.save(&folder(&assets)).unwrap();
+
+        let (result, requests) = make_all(&assets, vec![accepted()], 100);
+        let error = result.unwrap_err();
+        let path = record.path(&folder(&assets));
+        assert!(error.contains("too old"), "{error}");
+        assert!(error.contains(&format!("delete {}", path.display())));
+        assert!(requests.is_empty());
+
+        // Deleting the file allows a new payment.
+        fs::remove_file(path).unwrap();
+        let replies = vec![quote(0.03), accepted(), image(&checkers(), 0.03)];
+        make(&assets, replies, 3).0.unwrap();
+    }
+
+    #[test]
+    fn a_job_the_provider_does_not_know_is_not_paid_for_again() {
+        let assets = moss_only();
+        make(&assets, vec![quote(0.03), accepted()], 3)
+            .0
+            .unwrap_err();
+        for _ in 0..2 {
+            let replies = vec![(404, String::new()), quote(0.03), accepted()];
+            let (result, requests) = make_all(&assets, replies, 100);
+            let error = result.unwrap_err();
+            assert!(error.contains("does not know job t-1"), "{error}");
+            assert!(error.contains("unless you delete"), "{error}");
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_refusal_only_settles_a_request_sent_once() {
+        let refused = || (402, String::new());
+        let assets = moss_only();
+        make(&assets, vec![quote(0.03), refused()], 3)
+            .0
+            .unwrap_err();
+        assert!(open_record(&assets).is_none());
+
+        // The lost request may have been charged, and used up the balance.
+        make(&assets, vec![quote(0.03), lost()], 3).0.unwrap_err();
+        make(&assets, vec![refused()], 3).0.unwrap_err();
+        assert!(open_record(&assets).is_some());
+    }
+
+    #[test]
+    fn a_refunded_job_may_be_bought_again() {
+        let assets = moss_only();
+        let failed = r#"{"status": "failed", "error": {"code": "x", "message": "y"}}"#;
+        let replies = vec![quote(0.03), accepted(), (200, failed.into())];
+        make(&assets, replies, 3).0.unwrap_err();
+        let replies = vec![quote(0.03), accepted(), image(&checkers(), 0.03)];
+        let (result, count) = make(&assets, replies, 3);
+        result.unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn nothing_is_paid_if_the_record_cannot_be_saved() {
+        let assets = moss_only();
+        fs::create_dir_all(folder(&assets)).unwrap();
+        let mut permissions = fs::metadata(folder(&assets)).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(folder(&assets), permissions).unwrap();
+        let (result, requests) = make_all(&assets, vec![quote(0.03), accepted()], 3);
+        assert!(result.is_err());
+        // Only the free quote.
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_record_is_not_ignored() {
+        let assets = moss_only();
+        fs::create_dir_all(folder(&assets)).unwrap();
+        fs::write(folder(&assets).join("moss-1.json"), "{").unwrap();
+        let (result, requests) = make_all(&assets, vec![quote(0.03), accepted()], 3);
+        assert!(result.unwrap_err().contains("moss-1.json"));
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn only_one_copy_makes_textures_at_a_time() {
+        let assets = assets();
+        let lock = Studio::open(assets.path()).unwrap().lock().unwrap();
+        // The maximum is too low for anything, so this never gets as far as paying.
+        let args = Args::parse_from(["game-assets", "--max-cost", "0"]);
+        let error = run(&args, assets.path()).unwrap_err();
+        assert!(error.contains("another copy"), "{error}");
+        drop(lock);
+        let error = run(&args, assets.path()).unwrap_err();
+        assert!(error.contains("maximum"), "{error}");
     }
 }
