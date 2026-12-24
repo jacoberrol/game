@@ -2,12 +2,11 @@ syntax = "proto3";
 
 package game;
 
-service Game {
-  // One stream per player carries all gameplay. The first client message must be
-  // Hello; the server answers with Welcome, or ends the stream with an error.
-  rpc Play(stream ClientMessage) returns (stream ServerMessage);
-}
+// One WebSocket per player, at /play, carries all gameplay. Each binary frame holds
+// exactly one ClientMessage (to the server) or ServerMessage (to the client).
 
+// The first message must be Hello, and Hello is sent only once. The server answers it
+// with Welcome, or closes the connection with a reason.
 message ClientMessage {
   oneof message {
     Hello hello = 1;

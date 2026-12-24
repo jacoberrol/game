@@ -9,7 +9,7 @@ One Rust server process, one SQLite file, one native Rust client. No game engine
 | Language | Rust for client and server | Game rules are written once and shared |
 | Graphics | `wgpu` + `winit` | Uses Metal on macOS; also runs on Windows and Linux |
 | UI | `egui` | Menus and market screens in plain code |
-| Network | Protobuf over gRPC (`tonic`) | Typed, efficient, standard |
+| Network | Protobuf (`prost`) over a WebSocket (`tokio-tungstenite`) | Typed, efficient, and passes through exe.dev's HTTP/1.1 proxy |
 | Storage | SQLite (`rusqlite`), WAL mode | No database server to run |
 | Config | TOML files in `data/` | Balance changes need no code |
 
@@ -91,15 +91,33 @@ Catalog changes take effect when the server restarts.
 
 ## Network
 
-One two-way stream per player carries all gameplay:
+One WebSocket per player, at `/play`, carries all gameplay. Each binary frame holds exactly
+one protobuf message: `ClientMessage` to the server, `ServerMessage` to the client.
 
-`rpc Play(stream ClientMessage) returns (stream ServerMessage)`
+- The first client message must be `Hello` with the server's protocol version. The server
+  answers with `Welcome`.
+- A client message can be at most 64 KiB and a server message at most 4 MiB. Larger ones are
+  rejected before they are buffered.
+- The server closes a connection that breaks the protocol and gives a short reason. Other
+  players are not affected.
 
-**Main technical risk: exe.dev.** VMs there have no public IP, and traffic arrives through
-an HTTPS proxy. Its docs do not say whether gRPC works through it or whether long
-connections are cut. The first milestone tests this with a real client. If it fails, the
-server moves to an AWS EC2 instance in Jake's account. EC2 has a public address, so clients
-connect directly and the game code stays the same.
+| Close code | Meaning |
+|---|---|
+| 1003 | Text instead of binary |
+| 1007 | Message cannot be decoded |
+| 1008 | Broken protocol rule, such as a missing hello or a version mismatch |
+| 1009 | Message too large |
+
+- Neither side sends keepalives yet, so tests can show whether a host cuts idle connections.
+
+**Why not gRPC:** VMs on exe.dev have no public IP, and traffic arrives through an HTTPS
+proxy. That proxy forwards HTTP/1.1 only, and gRPC needs HTTP/2. A WebSocket through the
+proxy worked, with a median round trip of 73 ms, and survived 45 seconds idle.
+
+**Main technical risk: long connections on exe.dev.** Connections lasting 2 hours are still
+untested; issue #4 will record the result. If they fail, the server moves to an AWS EC2
+instance in Jake's account. EC2 has a public address, so clients connect directly and the
+game code stays the same.
 
 The client must reconnect and resume cleanly on either host.
 

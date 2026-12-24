@@ -6,23 +6,25 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use game_proto::game_client::GameClient;
+use futures_util::{SinkExt, StreamExt};
 use game_proto::{
-    ClientMessage, Hello, PROTOCOL_VERSION, Ping, ServerMessage, client_message, server_message,
+    ClientMessage, Hello, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, ServerMessage,
+    client_message, server_message,
 };
-use tokio::sync::mpsc;
+use prost::Message as _;
+use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until, timeout};
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::Streaming;
-use tonic::transport::Channel;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
-/// Pings a game server and reports round-trip delay. Exits non-zero if the stream fails or
+/// Pings a game server and reports round-trip delay. Exits non-zero if the connection fails or
 /// a pong is missing.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Server to connect to; use https:// for TLS
-    #[arg(long, default_value = "http://127.0.0.1:7000")]
+    /// Server to connect to; use wss:// for TLS
+    #[arg(long, default_value = "ws://127.0.0.1:7000/play")]
     url: String,
     /// Seconds between pings
     #[arg(long, default_value = "1", value_name = "SECONDS", value_parser = positive_seconds)]
@@ -43,12 +45,7 @@ fn positive_seconds(text: &str) -> Result<Duration, String> {
     }
 }
 
-struct Connection {
-    outbound: mpsc::UnboundedSender<ClientMessage>,
-    inbound: Streaming<ServerMessage>,
-    // Keeps the connection open.
-    _client: GameClient<Channel>,
-}
+type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -57,7 +54,7 @@ async fn main() -> ExitCode {
     let connection = match timeout(args.pong_timeout, connect(&args.url)).await {
         Ok(Ok(connection)) => connection,
         Ok(Err(error)) => {
-            eprintln!("could not connect: {}", describe(error.as_ref()));
+            eprintln!("could not connect: {error}");
             return ExitCode::FAILURE;
         }
         Err(_) => {
@@ -91,7 +88,7 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("failed after {elapsed:.1} s: {}", describe(error.as_ref()));
+            eprintln!("failed after {elapsed:.1} s: {error}");
             ExitCode::FAILURE
         }
     }
@@ -99,22 +96,19 @@ async fn main() -> ExitCode {
 
 /// Connects, says hello and waits for the welcome.
 async fn connect(url: &str) -> Result<Connection, Box<dyn Error>> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
+        .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE));
     // No keepalive: it would hide whether a host cuts idle connections.
-    let mut client = GameClient::connect(url.to_string()).await?;
-    let (outbound, receiver) = mpsc::unbounded_channel();
-    outbound.send(client_message(client_message::Message::Hello(Hello {
-        protocol_version: PROTOCOL_VERSION,
-    })))?;
-    let mut inbound = client
-        .play(UnboundedReceiverStream::new(receiver))
-        .await?
-        .into_inner();
-    match next_message(&mut inbound).await? {
-        server_message::Message::Welcome(_) => Ok(Connection {
-            outbound,
-            inbound,
-            _client: client,
-        }),
+    let disable_nagle = true;
+    let (mut connection, _) = connect_async_with_config(url, Some(config), disable_nagle).await?;
+    connection
+        .send(client_frame(client_message::Message::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })))
+        .await?;
+    match next_message(&mut connection).await? {
+        server_message::Message::Welcome(_) => Ok(connection),
         other => Err(format!("expected welcome, got {other:?}").into()),
     }
 }
@@ -137,7 +131,7 @@ async fn ping(
         tokio::select! {
             // Read first, so a pong that has arrived is never counted as late.
             biased;
-            message = next_message(&mut connection.inbound) => match (message?, waiting.pop_front()) {
+            message = next_message(&mut connection) => match (message?, waiting.pop_front()) {
                 (server_message::Message::Pong(pong), Some((id, sent))) if pong.id == id => {
                     round_trips.push(sent.elapsed());
                 }
@@ -151,9 +145,8 @@ async fn ping(
             }
             () = sleep_until(next_ping.unwrap_or(end)), if next_ping.is_some() => {
                 waiting.push_back((next_id, Instant::now()));
-                connection.outbound.send(client_message(client_message::Message::Ping(Ping {
-                    id: next_id,
-                })))?;
+                let ping = client_message::Message::Ping(Ping { id: next_id });
+                connection.send(client_frame(ping)).await?;
                 next_id += 1;
                 next_ping = next_ping
                     .filter(|at| *at < end)
@@ -165,30 +158,34 @@ async fn ping(
 }
 
 async fn next_message(
-    inbound: &mut Streaming<ServerMessage>,
+    connection: &mut Connection,
 ) -> Result<server_message::Message, Box<dyn Error>> {
-    let message = inbound
-        .message()
-        .await?
-        .ok_or("the server closed the stream")?;
-    Ok(message.message.ok_or("empty or unknown message")?)
+    while let Some(frame) = connection.next().await {
+        match frame? {
+            Message::Binary(bytes) => {
+                let message = ServerMessage::decode(bytes)?.message;
+                return Ok(message.ok_or("empty or unknown message")?);
+            }
+            Message::Text(_) => return Err("got text instead of a binary message".into()),
+            Message::Close(Some(close)) => {
+                let code = u16::from(close.code);
+                return Err(
+                    format!("the server closed the stream: {code} {}", close.reason).into(),
+                );
+            }
+            Message::Close(None) => break,
+            // The library answers these while reading on.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+        }
+    }
+    Err("the server closed the stream".into())
 }
 
-fn client_message(message: client_message::Message) -> ClientMessage {
-    ClientMessage {
+fn client_frame(message: client_message::Message) -> Message {
+    let message = ClientMessage {
         message: Some(message),
-    }
-}
-
-/// The error and its causes. Network errors keep the useful part in the cause.
-fn describe(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(&format!(": {cause}"));
-        source = cause.source();
-    }
-    text
+    };
+    Message::Binary(message.encode_to_vec().into())
 }
 
 /// Nearest-rank percentile of sorted times.
