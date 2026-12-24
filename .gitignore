@@ -6,4 +6,6 @@
 /assets/raw/
 .env
 /.claude/worktrees/
+/.claude/warm-target*
+/target.partial.*
 /.claude/settings.local.json

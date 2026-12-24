@@ -13,6 +13,9 @@ if command -v rustup >/dev/null; then
   rustup toolchain install || exit 1
 fi
 
+# Reuse libraries that another worktree already compiled.
+tools/warm-build.sh || true
+
 # Covers Cargo's own warnings too, which clippy's "-D warnings" does not.
 export CARGO_BUILD_WARNINGS=deny
 

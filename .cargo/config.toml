@@ -1,0 +1,4 @@
+# Several agents build at the same time, and each check.sh runs two builds.
+# Override with CARGO_BUILD_JOBS.
+[build]
+jobs = 4

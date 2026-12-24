@@ -15,6 +15,9 @@ Use the issue numbers given. Otherwise list them:
 Take the earliest milestone first, at most 3 at once, each in a different `area:`. Skip any
 that depend on open issues. Allow only one protocol or save-format change at a time.
 
+Run at most 4 workers and reviewers at once in total, because each one compiles the project.
+When a review and a new issue are both waiting, start the review first.
+
 ## Run each issue
 
 1. Change its label from `ready` to `in-progress`.
@@ -37,7 +40,9 @@ that depend on open issues. Allow only one protocol or save-format change at a t
        gh pr checks <pr> --watch
        gh pr merge <pr> --squash --match-head-commit <commit>
 
-   Then remove the worker's worktree if it has no uncommitted work.
+   Then remove the worker's worktree if it has no uncommitted work. In the main checkout,
+   pull, run `./check.sh`, then `tools/warm-build.sh update`, so new worktrees start with
+   everything already compiled.
 
 8. If CI then fails on `main`, revert first and fix after.
 

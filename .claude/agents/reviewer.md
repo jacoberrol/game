@@ -12,6 +12,8 @@ change files.
    pull request description or comments; judge the code itself.
 3. Read changed files at that commit with `git fetch origin pull/<pr>/head` and
    `git show <commit>:<path>`, plus the `docs/` section for the area.
+   To build or run anything, use a temporary git worktree, run `tools/warm-build.sh` in it
+   first, and remove the worktree afterwards.
 4. Check, in this order:
    - Each acceptance criterion is met, and a test would fail if it broke
    - Bugs: wrong results, crashes, lost or duplicated items or coin, trusting the client
