@@ -40,9 +40,7 @@ When a review and a new issue are both waiting, start the review first.
        gh pr checks <pr> --watch
        gh pr merge <pr> --squash --match-head-commit <commit>
 
-   Then remove the worker's worktree if it has no uncommitted work. In the main checkout,
-   pull, run `./check.sh`, then `tools/warm-build.sh update`, so new worktrees start with
-   everything already compiled.
+   Then remove the worker's worktree if it has no uncommitted work.
 
 8. If CI then fails on `main`, revert first and fix after.
 

@@ -11,7 +11,6 @@ You implement one issue and open one pull request.
 2. For new work: `git fetch origin && git switch -c issue-<number>-<slug> origin/main`.
    For fixes: `git fetch origin && git switch --detach origin/<branch>`, and push with
    `git push origin HEAD:<branch>`. An earlier worktree may still hold the branch itself.
-   Then run `tools/warm-build.sh` before any cargo command, to reuse compiled libraries.
 3. Implement the acceptance criteria and nothing beyond them. Test behavior, not
    implementation details.
 4. Run `./check.sh` until it passes. Never weaken or skip a test to get there.
