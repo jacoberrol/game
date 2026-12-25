@@ -38,7 +38,7 @@ mkdir -p target/server/release
 cat >target/server/release/game-server <<GAME
 #!/usr/bin/env bash
 [ "\$1" != --version ] || exit 0
-sqlite3 "$HOST/var/lib/game/world.db" "CREATE TABLE IF NOT EXISTS world (seen); 
+sqlite3 "$HOST/var/lib/game/world.db" "CREATE TABLE IF NOT EXISTS world (seen);
   INSERT INTO world SELECT 'new' WHERE NOT EXISTS (SELECT 1 FROM world);
   UPDATE world SET seen = seen || ' $VERSION'"
 [ $VERSION = crashing ] || echo $VERSION >"$HOST/running"
@@ -66,7 +66,8 @@ if [[ $* == *VACUUM* ]]; then
   case ${BACKUP:-} in
     fails) exit 1 ;;
     damaged)
-      file=${*##*VACUUM INTO \'}
+      all=$*
+      file=${all##*VACUUM INTO \'}
       echo damaged >"${file%\'}"
       exit
       ;;
