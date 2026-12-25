@@ -166,9 +166,10 @@ Catalog changes take effect when the server restarts.
 - **In a solo game, the player can ask to be moved** to any place at once. The server decides: the
   place must be in the world or at most 512 blocks high, on loaded land, and not inside a block.
   Being in a block by less than a thousandth is rounding, and the server undoes it. A moved player
-  stands still, starts digging again, and is saved there like anywhere else. Only `Config::solo`
-  allows this, and only the client sets it, for the server it runs itself. A shared server ignores
-  such requests.
+  stands still until their next input or for half a second, so that the client can predict the
+  fall. They start digging again and are saved there like anywhere else. Only `Config::solo` allows
+  this, and only the client sets it, for the server it runs itself. A shared server ignores such
+  requests.
 - The server checks every action: reach, speed, inventory. Later also plot permission.
 - Machines and upkeep run on a slow timer, not every tick.
 
@@ -398,7 +399,9 @@ The second F asks the server to [move the player](#server) so that their eyes ar
 Until the answer, the camera stays there and the player does nothing. Then the player goes on from
 the new place and looks where the camera did. If the server refuses, the client itself lacks the
 land there, or no answer comes within 2 seconds, the view goes back to the player and their old
-look direction, and the status in the corner says why for 3 seconds. A new connection also ends the
+look direction, and the status in the corner says why for 3 seconds. An answer that comes later
+than that does not undo the move: the server has moved the player, and its next position update
+takes the view there. A new connection also ends the
 flight at the player.
 
 ### Playing on one Mac

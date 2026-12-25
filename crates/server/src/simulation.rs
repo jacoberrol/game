@@ -750,6 +750,9 @@ impl Player {
             self.last_input = last.number;
         }
         self.waiting.clear();
+        // The player sends nothing until the answer arrives. With steps left over from before,
+        // the server would let them fall in that time, and their prediction would be wrong.
+        self.allowance = 0;
     }
 
     /// Takes in new requests, up to the next move. Returns false if the player left.
@@ -2260,6 +2263,115 @@ mod tests {
         assert_eq!(client.move_answers.len(), 2);
         assert!(game.player(&client).last_input > 20);
         assert_ne!(game.player(&client).body.position, there);
+    }
+
+    /// Moves a player with this allowance high into the air, and returns the state there.
+    fn move_into_the_air(game: &mut Game, client: &mut Client, allowance: u32) -> movement::Player {
+        let ([x, y, z], _) = elsewhere(game);
+        let above = [x, y + 40.0, z];
+        game.player(client).allowance = allowance;
+        client.ask_to_move(1, Some(vector(above)));
+        game.simulation.step();
+        client.read();
+        assert_eq!(client.move_answers.pop(), Some(moved_to(1, above)));
+        movement::Player {
+            position: above,
+            velocity: [0.0; 3],
+            on_ground: false,
+        }
+    }
+
+    /// The state after some more inputs like `NORTH_EAST`, as the client predicts it.
+    fn predict(game: &Game, body: movement::Player, inputs: u32) -> movement::Player {
+        let input = movement::Input {
+            right: NORTH_EAST.right,
+            forward: NORTH_EAST.forward,
+            jump: NORTH_EAST.jump,
+            yaw: NORTH_EAST.yaw,
+            pitch: NORTH_EAST.pitch,
+        };
+        let Simulation {
+            movement,
+            solid,
+            world,
+            ..
+        } = &game.simulation;
+        (0..inputs).fold(body, |body, _| {
+            movement::step(movement, body, input, |pos| {
+                solid.is_solid(world.block(pos))
+            })
+        })
+    }
+
+    #[test]
+    fn a_player_moved_into_the_air_falls_only_after_a_while_without_inputs() {
+        let mut game = Game::solo();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        for allowance in 0..=MAX_ALLOWANCE {
+            let start = move_into_the_air(&mut game, &mut client, allowance);
+            assert_eq!(game.player(&client).body, start, "{allowance}");
+            // The answer and the first input are on the way for up to half a second.
+            for _ in 1..MAX_ALLOWANCE {
+                game.simulation.step();
+                assert_eq!(game.player(&client).body, start, "{allowance}");
+            }
+            // Nobody stays up there by sending nothing.
+            for steps in 1..=20 {
+                game.simulation.step();
+                let fallen = start.position[1] - game.player(&client).body.position[1];
+                assert!(fallen > 0.02 * f64::from(steps), "{fallen} in {steps}");
+            }
+            // Makes room for the next answer.
+            client.read();
+        }
+    }
+
+    #[test]
+    fn a_move_gives_no_extra_steps() {
+        let mut game = Game::solo();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let start = move_into_the_air(&mut game, &mut client, MAX_ALLOWANCE);
+
+        for steps in 1..=10 {
+            (0..5).for_each(|_| client.send(NORTH_EAST));
+            game.simulation.step();
+            // The step of the move counts too.
+            let expected = predict(&game, start, steps + 1);
+            assert_eq!(game.player(&client).body, expected, "{steps}");
+        }
+    }
+
+    #[test]
+    fn uneven_inputs_after_a_move_all_run_at_once() {
+        let mut game = Game::solo();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        // How many arrive in each step after the move. In total, never more than there were steps
+        // since the answer, plus one.
+        for arrivals in [
+            vec![1; 15],
+            vec![2, 0, 1, 2, 0, 1, 1],
+            vec![0, 0, 3, 0, 0, 0, 4, 1, 0, 2, 1],
+            vec![0, 1, 0, 0, 0, 0, 5, 1, 1, 0, 2, 1],
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 9, 1, 1],
+        ] {
+            for allowance in 0..=MAX_ALLOWANCE {
+                let start = move_into_the_air(&mut game, &mut client, allowance);
+                let mut sent = 0;
+                for &count in &arrivals {
+                    (0..count).for_each(|_| client.send(NORTH_EAST));
+                    sent += count;
+                    game.simulation.step();
+                    let expected = predict(&game, start, sent);
+                    let player = game.player(&client);
+                    assert_eq!(player.last_input, client.last_number, "{arrivals:?}");
+                    assert_eq!(player.body, expected, "{allowance} {arrivals:?}");
+                    client.read();
+                }
+            }
+        }
     }
 
     #[test]

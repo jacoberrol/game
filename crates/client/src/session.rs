@@ -1382,6 +1382,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_moved_into_the_air_falls_exactly_as_predicted() {
+        let (_solo, mut session) = join_solo().await;
+        let (_, on_top) = top_to_the_east(&session, 40);
+        let input = Input {
+            forward: 1.0,
+            yaw: 0.4,
+            ..Input::default()
+        };
+        // Whether the server ever let the player fall too early depended on the moment.
+        for round in 0..12 {
+            session.move_to(on_top + Vec3::Y * 20.0, Instant::now());
+            let moved = wait_for_move(&mut session, input, Hands::default()).await;
+            assert_eq!(moved, Ok(()));
+
+            let mut walk = Walk::default();
+            (walk.go(&mut session, input, Duration::from_millis(400))).await;
+
+            assert!(walk.ticks_in_air > 5, "{walk:?}");
+            assert!(walk.corrections.len() > 2, "{walk:?}");
+            assert_eq!(walk.largest_correction(), 0.0, "{round}: {walk:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_player_who_did_not_fly_anywhere_is_not_inside_the_ground() {
         let (_solo, mut session) = join_solo().await;
         let eyes = session.eyes(Instant::now()).unwrap();
