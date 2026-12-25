@@ -1,0 +1,84 @@
+//! The list of textures to make, read from `assets/manifest.toml`.
+
+use std::collections::HashSet;
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Texture {
+    /// Matches `texture` in the item catalog, and names the finished file.
+    pub name: String,
+    pub prompt: String,
+    /// Whether pixels may be fully see-through.
+    #[serde(default)]
+    pub transparent: bool,
+    /// Whether opposite edges must meet without a seam.
+    #[serde(default = "yes")]
+    pub tiles: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestFile {
+    texture: Vec<Texture>,
+}
+
+pub fn parse(text: &str) -> Result<Vec<Texture>, String> {
+    let ManifestFile { texture: textures } =
+        toml::from_str(text).map_err(|error| error.to_string())?;
+    let mut names = HashSet::new();
+    for texture in &textures {
+        let name = &texture.name;
+        // Names become file names, so they must not be able to leave the folder.
+        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+        if name.is_empty() || !name.chars().all(valid) {
+            return Err(format!(
+                "texture name {name:?} may only use a-z, 0-9 and underscores"
+            ));
+        }
+        if !names.insert(name) {
+            return Err(format!("texture {name} is listed twice"));
+        }
+    }
+    Ok(textures)
+}
+
+#[cfg(test)]
+mod tests {
+    use game_core::catalog::Catalog;
+
+    use super::*;
+
+    #[test]
+    fn every_texture_in_the_manifest_is_used_by_an_item() {
+        let catalog = Catalog::parse(
+            include_str!("../../../data/items.toml"),
+            include_str!("../../../data/recipes.toml"),
+        )
+        .unwrap();
+        for texture in parse(include_str!("../../../assets/manifest.toml")).unwrap() {
+            assert!(
+                catalog
+                    .items()
+                    .iter()
+                    .any(|item| item.texture == texture.name),
+                "no item uses {}",
+                texture.name
+            );
+        }
+    }
+
+    #[test]
+    fn bad_names_are_rejected() {
+        let entry = |name: &str| format!("[[texture]]\nname = \"{name}\"\nprompt = \"x\"\n");
+        assert!(parse(&entry("moss_2")).is_ok());
+        assert!(parse(&entry("../moss")).is_err());
+        assert!(parse(&entry("")).is_err());
+        assert!(parse(&(entry("moss") + &entry("moss"))).is_err());
+    }
+}

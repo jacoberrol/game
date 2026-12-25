@@ -1,0 +1,48 @@
+# Every generated texture and the prompt that makes it.
+#
+# name         matches `texture` in data/items.toml
+# prompt       what the block face shows; the provider's style already makes it pixel art
+# transparent  pixels may be fully see-through (default false)
+# tiles        opposite edges must meet without a seam (default true)
+
+[[texture]]
+name = "grass"
+prompt = "lush short meadow grass seen from above, warm muted greens, soft even tufts"
+
+[[texture]]
+name = "dirt"
+prompt = "warm brown packed soil with a few small pebbles and crumbs"
+
+[[texture]]
+name = "rock"
+prompt = "natural warm gray stone, worn smooth, with a few soft cracks"
+
+[[texture]]
+name = "log"
+prompt = "brown oak tree bark with vertical ridges"
+
+[[texture]]
+name = "leaves"
+prompt = "dense leafy tree foliage in warm muted greens with small gaps between the leaves"
+transparent = true
+
+[[texture]]
+name = "planks"
+prompt = "horizontal honey-brown wooden floor planks with faint grain"
+
+[[texture]]
+name = "stone_brick"
+prompt = "neat warm gray stone bricks in staggered rows with thin darker mortar"
+
+[[texture]]
+name = "glass"
+prompt = "clear window glass pane, empty see-through middle, thin pale blue frame and a small diagonal glint"
+transparent = true
+
+[[texture]]
+name = "coal_seam"
+prompt = "warm gray stone with chunky dark black coal lumps embedded in it"
+
+[[texture]]
+name = "ore_deposit"
+prompt = "warm gray stone packed with large glowing copper-orange ore nuggets"
