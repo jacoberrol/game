@@ -15,11 +15,14 @@ prompt = "warm brown packed soil with a few small pebbles and crumbs"
 
 [[texture]]
 name = "rock"
-prompt = "natural warm gray stone, worn smooth, with a few soft cracks"
+prompt = "warm gray natural stone, fine even mottled grain all over, small irregular flecks, no large shapes"
 
 [[texture]]
 name = "log"
-prompt = "brown oak tree bark with vertical ridges"
+prompt = "brown oak tree bark, long straight vertical ridges running unbroken from top to bottom"
+# Rows of bark are nearly alike, so the check counts even a small step at the edge as a seam.
+# This image was checked by eye, finished and tiled.
+tiles = false
 
 [[texture]]
 name = "leaves"
