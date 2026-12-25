@@ -27,6 +27,8 @@ const SUNRISE_HEIGHT: f64 = -0.833;
 
 /// How long days and years can be, in seconds. Shorter days would flash.
 const LENGTHS: RangeInclusive<f64> = 5.0..=REAL_YEAR;
+/// The part of a day that is a minute, where a day has 24 hours.
+const MINUTE: f64 = 1.0 / (24.0 * 60.0);
 const LATITUDES: RangeInclusive<f64> = -89.0..=89.0;
 
 const MONTHS: [(&str, u16); 12] = [
@@ -105,6 +107,21 @@ pub struct Clock {
     pub latitude: f64,
 }
 
+/// A moment that every day has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    Sunrise,
+    Midday,
+    Sunset,
+    Midnight,
+}
+
+impl fmt::Display for Moment {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
 impl Clock {
     /// Returns the clock if all its numbers make sense, and otherwise the rule they break.
     pub fn check(self) -> Result<Self, &'static str> {
@@ -173,6 +190,31 @@ impl Clock {
         let turn = (SUNRISE_HEIGHT.to_radians().sin() - latitude.sin() * tilt.sin())
             / (latitude.cos() * tilt.cos());
         24.0 * turn.clamp(-1.0, 1.0).acos() / PI
+    }
+
+    /// The next moment on this date, and which part of a day is left until then. One that is
+    /// less than a minute of the world away counts as reached, because the light is the same.
+    pub fn next_moment(&self) -> (Moment, f64) {
+        let half = self.hours_of_daylight() / 48.0;
+        let moments = [
+            (Moment::Sunrise, 0.5 - half),
+            (Moment::Midday, 0.5),
+            (Moment::Sunset, 0.5 + half),
+            (Moment::Midnight, 1.0),
+        ];
+        (moments.into_iter())
+            .map(|(moment, time)| (moment, (time - self.time).rem_euclid(1.0)))
+            .filter(|(_, left)| *left >= MINUTE)
+            .min_by(|(_, left), (_, other)| left.total_cmp(other))
+            .expect("midday and midnight are never both this close")
+    }
+
+    /// The same date at a later time of day, by some part of a day.
+    pub fn later_in_day(self, part: f64) -> Self {
+        Self {
+            time: (self.time + part).fract(),
+            ..self
+        }
     }
 
     /// How far north of the equator the sun is, in radians.

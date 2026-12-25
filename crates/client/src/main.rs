@@ -34,6 +34,7 @@ mod solo;
 mod sound;
 mod strollers;
 mod terrain;
+mod time_skip;
 mod window;
 mod world;
 

@@ -31,6 +31,7 @@ use crate::render::{Gpu, Highlight, Scene};
 use crate::session::{Hands, Session};
 use crate::solo::Solo;
 use crate::sound::Sound;
+use crate::time_skip::TimeSkip;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
 /// hidden.
@@ -151,6 +152,12 @@ impl ApplicationHandler for App {
                                 game.session.move_to(place, Instant::now());
                             }
                         }
+                        KeyUse::SkipTime => {
+                            let now = Instant::now();
+                            if let Some(world) = game.session.game_mut() {
+                                game.time_skip.go_on(world.clock(now), now);
+                            }
+                        }
                         KeyUse::Choose(place) => {
                             if game.bar.choose(place) {
                                 game.hear(vec![Noise::own(Sound::Choose)]);
@@ -191,6 +198,7 @@ struct GameWindow {
     camera: Camera,
     controls: Controls,
     flight: Flight,
+    time_skip: TimeSkip,
     bar: Bar,
     audio: Audio,
     /// While it is open. Then the mouse is free.
@@ -253,6 +261,7 @@ impl GameWindow {
             camera: Camera::new(Vec3::ZERO, 0.0, 0.0),
             controls: Controls::default(),
             flight: Flight::new(solo, Instant::now()),
+            time_skip: TimeSkip::new(solo),
             bar: Bar::default(),
             audio: Audio::start(),
             menu: None,
@@ -425,8 +434,9 @@ impl GameWindow {
         let mut names = Vec::new();
         let mut daylight = Daylight::default();
         if let Some(game) = self.session.game_mut() {
-            let clock = game.clock(now);
+            let clock = self.time_skip.apply(game.clock(now));
             daylight = Daylight::at(&clock);
+            status.extend(self.time_skip.notice(now));
             status.extend(overlay::clock_lines(&clock));
             (self.scene).update(&self.gpu, &mut game.terrain, &self.camera, UPLOAD_LIMIT);
             game.walk_others(now);
@@ -514,6 +524,7 @@ enum KeyUse {
     FreeMouse,
     Sound,
     Fly,
+    SkipTime,
     /// A place in the bar.
     Choose(usize),
     /// For [`Controls::key`].
@@ -538,6 +549,7 @@ fn use_of(key: KeyCode, pressed: bool, typing: Option<bool>, captured: bool) -> 
         KeyCode::Escape => KeyUse::FreeMouse,
         KeyCode::KeyM => KeyUse::Sound,
         KeyCode::KeyF => KeyUse::Fly,
+        KeyCode::KeyT => KeyUse::SkipTime,
         _ => (place_of(key).filter(|_| captured)).map_or(KeyUse::Move, KeyUse::Choose),
     }
 }
