@@ -1,20 +1,22 @@
-//! Draws the terrain around spawn and a sample player, or a small house from close up, to a
-//! PNG file without a window.
+//! Draws a fixed scene to PNG files without a window: the terrain around spawn with a sample
+//! player, or a small house from close up. A series of files shows what flickers.
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
-use glam::{IVec2, IVec3, Vec2, Vec3};
+use glam::{IVec2, IVec3, Quat, Vec2, Vec3};
 use serde::Deserialize;
 
 use crate::camera::Camera;
+use crate::figure::Figure;
+use crate::light::Daylight;
 use crate::overlay::{self, Contents, Name};
-use crate::render::{Gpu, PlayerBox, Scene};
+use crate::render::{Gpu, Scene};
 use crate::terrain::{Terrain, VIEW_DISTANCE, chunk_positions, columns_in_view};
 use crate::world::World;
 
@@ -26,144 +28,289 @@ const SEED: u64 = 1;
 const CLOSE_SCENE: &str = include_str!("close_scene.toml");
 
 const SIZE: wgpu::Extent3d = wgpu::Extent3d {
-    width: 1280,
-    height: 720,
+    width: 1920,
+    height: 1080,
     depth_or_array_layers: 1,
 };
 const BYTES_PER_ROW: u32 = SIZE.width * 4;
 // Otherwise rows need padding when copied out of the texture.
 const _: () = assert!(BYTES_PER_ROW.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
 
-pub fn save(path: &Path, close: bool) -> Result<(), Box<dyn Error>> {
-    let png = encode_png(&draw(close)?)?;
-    std::fs::write(path, png)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+/// How many pictures are in a series, and how many show one second of walking or turning.
+const SERIES: u32 = 60;
+const SERIES_RATE: f32 = 60.0;
+/// How fast the camera moves, in blocks a second. Players walk this fast.
+const WALK_SPEED: f32 = 4.5;
+/// How fast the camera and the sun turn, in degrees a second.
+const TURN_SPEED: f32 = 20.0;
+const SUN_SPEED: f32 = 3.0 / 60.0;
+/// Seconds between the pictures of a turning sun, because it is so slow.
+const SUN_TIME: f32 = 0.2;
+/// How far north the world is, in degrees, which says what the sun turns around.
+const LATITUDE: f32 = 55.0;
+
+/// What to draw.
+#[derive(clap::Args)]
+pub struct Options {
+    /// Draw a small house from close up instead
+    #[arg(long, requires = "screenshot")]
+    close: bool,
+    /// Draw what a player sees who stands on the ground
+    #[arg(long, requires = "screenshot", conflicts_with = "close")]
+    eye: bool,
+    /// How high the sun is, in degrees
+    #[arg(long, value_name = "DEGREES", requires = "screenshot", value_parser = parse_height)]
+    sun: Option<f32>,
+    /// Draw a series of 60 files, with their number in the name
+    #[arg(long, requires = "screenshot")]
+    motion: Option<Motion>,
+}
+
+fn parse_height(text: &str) -> Result<f32, String> {
+    let height = text.parse().map_err(|_| "not a number")?;
+    if height > 0.0 && height <= 90.0 {
+        Ok(height)
+    } else {
+        Err("must be above 0 and at most 90".into())
+    }
+}
+
+/// What changes in a series. All but the last are at 60 pictures a second.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Motion {
+    /// Walk forward
+    Forward,
+    /// Walk to the right
+    Sideways,
+    /// Turn to the right
+    Turn,
+    /// Keep still while the sun moves, at 5 pictures a second
+    Sun,
+}
+
+pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
+    let mut studio = Studio::new(options)?;
+    let Some(motion) = options.motion else {
+        return write(path, &studio.draw()?);
+    };
+    for number in 0..SERIES {
+        write(&numbered(path, number), &studio.draw()?)?;
+        let Studio {
+            camera, daylight, ..
+        } = &mut studio;
+        let (sin, cos) = camera.yaw.sin_cos();
+        let step = WALK_SPEED / SERIES_RATE;
+        match motion {
+            Motion::Forward => camera.position += Vec3::new(sin, 0.0, -cos) * step,
+            Motion::Sideways => camera.position += Vec3::new(cos, 0.0, sin) * step,
+            Motion::Turn => camera.yaw += (TURN_SPEED / SERIES_RATE).to_radians(),
+            Motion::Sun => {
+                let (up, north) = LATITUDE.to_radians().sin_cos();
+                let turn = -(SUN_SPEED * SUN_TIME).to_radians();
+                let turn = Quat::from_axis_angle(Vec3::new(0.0, up, -north), turn);
+                daylight.direction = (turn * daylight.direction).normalize();
+            }
+        }
+    }
     Ok(())
 }
 
-/// Draws the scene and returns its pixels as sRGB with alpha.
-fn draw(close: bool) -> Result<Vec<u8>, Box<dyn Error>> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let gpu = Gpu::open(&instance, None)?;
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("screenshot"),
-        size: SIZE,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let pixels = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("screenshot pixels"),
-        size: u64::from(BYTES_PER_ROW * SIZE.height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+/// `picture.png` becomes `picture-07.png`.
+fn numbered(path: &Path, number: u32) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(format!("-{number:02}"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
 
-    let catalog = Catalog::parse(ITEMS, RECIPES)?;
-    let mut numbers = ItemNumbers::default();
-    numbers.extend(&catalog)?;
-    let settings = worldgen::Settings::parse(WORLDGEN, &catalog)?;
-    let generator = WorldGenerator::new(SEED, &settings, &numbers)?;
-    let entries = numbers
-        .entries()
-        .map(|(number, id)| (number, id.to_owned()));
-    let world = World::parse(ITEMS, RECIPES, MOVEMENT, entries)?;
+fn write(path: &Path, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
+    std::fs::write(path, encode_png(pixels)?)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()).into())
+}
 
-    let spawn = generator.spawn();
-    let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
-    let (camera, edits) = if close {
-        let scene = CloseScene::parse(CLOSE_SCENE)?;
-        (scene.camera(), scene.blocks(&numbers)?)
-    } else {
-        // A little above spawn, turned to show hills, trees and plants.
-        let camera = Camera::new(spawn + Vec3::Y * 7.5, 2.3, -0.15);
-        (camera, HashMap::new())
-    };
-    let mut scene = Scene::new(&gpu, target.format(), &world.materials);
-    let mut terrain = Terrain::new(world.looks, VIEW_DISTANCE);
-    // Includes the neighbors of everything in view.
-    let reach = VIEW_DISTANCE + 1.5 * CHUNK_SIZE as f32;
-    for column in columns_in_view(camera.position, reach) {
-        let chunks = chunk_positions(column).map(|pos| generator.chunk(pos));
-        let mut chunks: Vec<_> = chunks.collect();
-        for (pos, block) in &edits {
-            let chunk = pos.chunk();
-            if IVec2::new(chunk.x() as i32, chunk.z() as i32) == column {
-                chunks[chunk.y() as usize].set(pos.local(), *block);
+/// Everything that is needed to draw a picture.
+struct Studio {
+    gpu: Gpu,
+    target: wgpu::Texture,
+    pixels: wgpu::Buffer,
+    terrain: Terrain,
+    scene: Scene,
+    context: egui::Context,
+    overlay: egui_wgpu::Renderer,
+    camera: Camera,
+    daylight: Daylight,
+    player: Option<Figure>,
+}
+
+impl Studio {
+    fn new(options: &Options) -> Result<Self, Box<dyn Error>> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let gpu = Gpu::open(&instance, None)?;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screenshot"),
+            size: SIZE,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let pixels = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot pixels"),
+            size: u64::from(BYTES_PER_ROW * SIZE.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let catalog = Catalog::parse(ITEMS, RECIPES)?;
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog)?;
+        let settings = worldgen::Settings::parse(WORLDGEN, &catalog)?;
+        let generator = WorldGenerator::new(SEED, &settings, &numbers)?;
+        let entries = numbers
+            .entries()
+            .map(|(number, id)| (number, id.to_owned()));
+        let world = World::parse(ITEMS, RECIPES, MOVEMENT, entries)?;
+
+        let spawn = generator.spawn();
+        let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
+        let (mut camera, edits) = if options.close {
+            let scene = CloseScene::parse(CLOSE_SCENE)?;
+            (scene.camera(), scene.blocks(&numbers)?)
+        } else {
+            // A little above spawn, turned to show hills, trees and plants.
+            let camera = Camera::new(spawn + Vec3::Y * 7.5, 2.3, -0.15);
+            (camera, HashMap::new())
+        };
+        let mut terrain = Terrain::new(world.looks, VIEW_DISTANCE);
+        // Includes the neighbors of everything in view, also a few steps from here.
+        let reach = VIEW_DISTANCE + 2.0 * CHUNK_SIZE as f32;
+        for column in columns_in_view(camera.position, reach) {
+            let chunks = chunk_positions(column).map(|pos| generator.chunk(pos));
+            let mut chunks: Vec<_> = chunks.collect();
+            for (pos, block) in &edits {
+                let chunk = pos.chunk();
+                if IVec2::new(chunk.x() as i32, chunk.z() as i32) == column {
+                    chunks[chunk.y() as usize].set(pos.local(), *block);
+                }
             }
+            terrain.insert(column, chunks);
         }
-        terrain.insert(column, chunks);
+
+        let on_ground = |x: f32, z: f32| {
+            let is_ground = |y: &i32| {
+                let block =
+                    BlockPos::new(x as i32, *y, z as i32).and_then(|pos| terrain.block(pos));
+                world.solid.is_solid(block)
+            };
+            let ground = (0..WORLD_HEIGHT as i32).rev().find(is_ground);
+            Vec3::new(x, ground.map_or(0, |y| y + 1) as f32, z)
+        };
+        let size = Vec2::new(
+            world.movement.width() as f32,
+            world.movement.height() as f32,
+        );
+        let mut player = Some(Figure::new(
+            1,
+            on_ground(spawn.x + 9.0, spawn.z + 10.0),
+            0.5,
+            size,
+        ));
+        if options.eye {
+            camera.position = on_ground(spawn.x + 5.0, spawn.z + 5.0) + Vec3::Y * 1.7;
+            (camera.yaw, camera.pitch) = (2.2, 0.0);
+        } else if options.close {
+            player = None;
+        }
+
+        let mut daylight = Daylight::default();
+        if let Some(height) = options.sun {
+            let along = daylight.direction.with_y(0.0).normalize();
+            let (sin, cos) = height.to_radians().sin_cos();
+            daylight.direction = along * cos + Vec3::Y * sin;
+        }
+        Ok(Self {
+            scene: Scene::new(&gpu, target.format(), &world.materials),
+            context: egui::Context::default(),
+            overlay: egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default()),
+            gpu,
+            target,
+            pixels,
+            terrain,
+            camera,
+            daylight,
+            player,
+        })
     }
 
-    // On the ground, in front of the camera.
-    let (x, z) = (spawn.x + 9.0, spawn.z + 10.0);
-    let is_ground = |y: &i32| {
-        let block = BlockPos::new(x as i32, *y, z as i32).and_then(|pos| terrain.block(pos));
-        world.solid.is_solid(block)
-    };
-    let ground = (0..WORLD_HEIGHT as i32).rev().find(is_ground);
-    let feet = Vec3::new(x, ground.map_or(0, |y| y + 1) as f32, z);
-    let size = Vec2::new(
-        world.movement.width() as f32,
-        world.movement.height() as f32,
-    );
-    let player = PlayerBox::new(1, feet, 0.5, size);
-    let (players, names) = if close {
-        (vec![], vec![])
-    } else {
-        (vec![player], vec![Name::above(&player, "Player")])
-    };
-
-    loop {
-        scene.update(&gpu, &mut terrain, &camera, u64::MAX);
-        if terrain.is_complete() {
-            break;
+    /// Draws the scene and returns its pixels as sRGB with alpha.
+    fn draw(&mut self) -> Result<Vec<u8>, Box<dyn Error>> {
+        let Self {
+            gpu,
+            target,
+            pixels,
+            terrain,
+            scene,
+            camera,
+            ..
+        } = self;
+        loop {
+            scene.update(gpu, terrain, camera, u64::MAX);
+            if terrain.is_complete() {
+                break;
+            }
+            terrain.wait();
         }
-        terrain.wait();
-    }
 
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    scene.draw(&gpu, &mut encoder, &target, &camera, &players);
-    let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32);
-    overlay::draw(
-        &egui::Context::default(),
-        &mut egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default()),
-        &gpu,
-        &mut encoder,
-        &target,
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
-            ..Default::default()
-        },
-        &Contents {
-            camera: &camera,
-            status: Vec::new(),
-            message: None,
-            names: &names,
-        },
-    );
-    encoder.copy_texture_to_buffer(
-        target.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &pixels,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(BYTES_PER_ROW),
-                rows_per_image: None,
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let players = self.player.as_slice();
+        let names =
+            (players.iter()).filter_map(|player| Name::above(player, "Player", camera, terrain));
+        scene.draw(gpu, &mut encoder, target, camera, &self.daylight, players);
+        let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32);
+        overlay::draw(
+            &self.context,
+            &mut self.overlay,
+            gpu,
+            &mut encoder,
+            target,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                ..Default::default()
             },
-        },
-        SIZE,
-    );
-    gpu.queue.submit([encoder.finish()]);
+            &Contents {
+                camera,
+                status: Vec::new(),
+                message: None,
+                names: &names.collect::<Vec<_>>(),
+            },
+        );
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: pixels,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(BYTES_PER_ROW),
+                    rows_per_image: None,
+                },
+            },
+            SIZE,
+        );
+        gpu.queue.submit([encoder.finish()]);
 
-    // If mapping fails, so does `get_mapped_range`.
-    pixels.map_async(wgpu::MapMode::Read, .., |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
-    Ok(pixels.get_mapped_range(..)?.to_vec())
+        // If mapping fails, so does `get_mapped_range`.
+        pixels.map_async(wgpu::MapMode::Read, .., |_| {});
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let image = pixels.get_mapped_range(..)?.to_vec();
+        pixels.unmap();
+        Ok(image)
+    }
 }
 
 /// Where the camera is and which blocks are placed by hand, from `close_scene.toml`.

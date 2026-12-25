@@ -36,6 +36,8 @@ enum Status {
 }
 
 pub struct Game {
+    /// The player's own ID.
+    pub player_id: u32,
     pub terrain: Terrain,
     pub movement: Settings,
     solid: SolidBlocks,
@@ -187,6 +189,7 @@ impl Game {
     fn new(joined: Joined) -> (Self, Vec<Material>) {
         let world = joined.world;
         let game = Self {
+            player_id: joined.player_id,
             terrain: Terrain::new(world.looks, VIEW_DISTANCE),
             movement: world.movement,
             solid: world.solid,

@@ -57,6 +57,11 @@ impl Camera {
         perspective(VERTICAL_FOV, aspect_ratio, NEAR, FAR)
             * look_to_mat4(self.position, self.direction(), Vec3::Y)
     }
+
+    /// The size of a pixel in blocks for each block of distance, in an image of this height.
+    pub fn pixel_size(height: u32) -> f32 {
+        2.0 * (VERTICAL_FOV / 2.0).tan() / height as f32
+    }
 }
 
 /// Whether any part of a box can be in view. `view_projection` is that of the camera. May be

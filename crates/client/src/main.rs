@@ -2,7 +2,9 @@
 
 mod camera;
 mod decorations;
+mod figure;
 mod flight;
+mod light;
 mod mesh;
 mod network;
 mod overlay;
@@ -47,15 +49,14 @@ struct Args {
     /// Draw a fixed scene to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
-    /// Draw a small house from close up instead
-    #[arg(long, requires = "screenshot")]
-    close: bool,
+    #[command(flatten)]
+    options: screenshot::Options,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
     let result = match &args.screenshot {
-        Some(path) => screenshot::save(path, args.close),
+        Some(path) => screenshot::save(path, &args.options),
         None => play(args),
     };
     match result {

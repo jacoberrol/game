@@ -3,11 +3,12 @@
 
 use std::time::{Duration, Instant};
 
-use game_core::movement::Input;
-use glam::Vec3;
+use game_core::movement::{Input, Settings};
+use glam::{Vec2, Vec3};
 use winit::keyboard::KeyCode;
 
 use crate::camera::Camera;
+use crate::figure::Figure;
 use crate::window::Controls;
 
 /// Blocks per second.
@@ -55,6 +56,15 @@ impl Flight {
             Some(player) => Controls::default().input(player),
             None => controls.input(camera),
         }
+    }
+
+    /// The player's own body, which only the flying camera sees.
+    pub fn body(&self, id: u32, eyes: Vec3, movement: &Settings) -> Option<Figure> {
+        self.player.map(|player| {
+            let feet = eyes - Vec3::Y * movement.eye_height() as f32;
+            let size = Vec2::new(movement.width() as f32, movement.height() as f32);
+            Figure::new(id, feet, player.yaw, size)
+        })
     }
 
     /// Moves the camera for a new frame: to the player's eyes, or through the air.
@@ -144,6 +154,20 @@ mod tests {
             actual.abs_diff_eq(expected, 1e-3),
             "{actual} is not {expected}"
         );
+    }
+
+    #[test]
+    fn only_the_flying_camera_sees_the_player() {
+        let movement = Settings::parse(crate::world::tests::MOVEMENT).unwrap();
+        let mut game = Game::new(true);
+        let body = |game: &Game| game.flight.body(1, EYES, &movement);
+
+        assert!(body(&game).is_none());
+        game.toggle();
+        let feet = body(&game).unwrap().feet;
+        assert!((EYES.y - feet.y - movement.eye_height() as f32).abs() < 1e-3);
+        game.toggle();
+        assert!(body(&game).is_none());
     }
 
     #[test]

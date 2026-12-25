@@ -1,29 +1,36 @@
 //! Text over the scene: the status in a corner, messages, and the names of players.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind};
 use glam::Vec3;
 
 use crate::camera::Camera;
-use crate::render::{Gpu, PlayerBox};
+use crate::figure::Figure;
+use crate::render::Gpu;
 use crate::session::Message;
+use crate::terrain::Terrain;
 
 /// How far away names can be read, in blocks.
 const NAME_DISTANCE: f32 = 32.0;
 /// Space between a player and the name, in blocks.
 const NAME_GAP: f32 = 0.25;
 
-/// A name and the top of the player it belongs to.
+const INK: Color32 = Color32::from_rgb(66, 48, 56);
+const PAPER: Color32 = Color32::from_rgb(250, 241, 222);
+
+/// A name and where to show it.
 pub struct Name {
     pub text: String,
     position: Vec3,
 }
 
 impl Name {
-    pub fn above(player: &PlayerBox, text: &str) -> Self {
-        Self {
+    /// The name to show over a player, unless they are too far away or hidden by blocks.
+    pub fn above(player: &Figure, text: &str, camera: &Camera, terrain: &Terrain) -> Option<Self> {
+        let is_near = camera.position.distance(player.head()) <= NAME_DISTANCE;
+        (is_near && terrain.can_see(camera.position, player.head())).then(|| Self {
             text: text.to_owned(),
-            position: player.feet + Vec3::Y * (player.size.y + NAME_GAP),
-        }
+            position: player.top() + Vec3::Y * NAME_GAP,
+        })
     }
 }
 
@@ -120,23 +127,17 @@ fn draw_names(context: &egui::Context, camera: &Camera, names: &[Name]) {
         let Some(position) = on_screen(camera, name.position, screen) else {
             continue;
         };
-        let text = painter.layout_no_wrap(
-            name.text.clone(),
-            FontId::proportional(15.0),
-            Color32::WHITE,
-        );
+        let text = painter.layout_no_wrap(name.text.clone(), FontId::proportional(15.0), INK);
         let place = Align2::CENTER_BOTTOM.anchor_size(position, text.size());
-        painter.rect_filled(place.expand(3.0), 3.0, Color32::from_black_alpha(140));
-        painter.galley(place.min, text, Color32::WHITE);
+        let label = place.expand2(egui::vec2(7.0, 3.0));
+        let border = Stroke::new(1.5, INK);
+        painter.rect(label, 6.0, PAPER, border, StrokeKind::Middle);
+        painter.galley(place.min, text, INK);
     }
 }
 
-/// Where a point is on the screen, or `None` if it is behind the camera or too far away for
-/// a name.
+/// Where a point is on the screen, or `None` if it is behind the camera.
 fn on_screen(camera: &Camera, point: Vec3, screen: Rect) -> Option<Pos2> {
-    if camera.position.distance(point) > NAME_DISTANCE {
-        return None;
-    }
     let clip = camera.view_projection(screen.aspect_ratio()) * point.extend(1.0);
     if clip.w <= 0.0 {
         return None;
@@ -148,10 +149,64 @@ fn on_screen(camera: &Camera, point: Vec3, screen: Rect) -> Option<Pos2> {
 
 #[cfg(test)]
 mod tests {
+    use game_core::chunk::Chunk;
+    use game_core::position::LocalPos;
+    use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+    use glam::{IVec2, Vec2};
+
     use super::*;
+    use crate::mesh::{BlockLook, Chance, Looks, Shape};
+
+    /// Land with a wall of one kind of block, 1 thick and 3 high, at z = 10.
+    fn wall_of(shape: Shape) -> Terrain {
+        let look = BlockLook {
+            shape,
+            rounding: 0.0,
+            lumps: 0,
+            tufts: 0.0,
+            flowers: Chance::default(),
+            autumn: Chance::default(),
+        };
+        let mut chunks = vec![Chunk::default(); (WORLD_HEIGHT / CHUNK_SIZE) as usize];
+        for x in 0..CHUNK_SIZE as i32 {
+            for y in 0..3 {
+                chunks[0].set(LocalPos::new(x, y, 10).unwrap(), 1);
+            }
+        }
+        let mut terrain = Terrain::new(Looks(vec![look]), 32.0);
+        terrain.insert(IVec2::ZERO, chunks);
+        terrain
+    }
 
     #[test]
-    fn names_are_placed_over_points_ahead_and_near() {
+    fn names_are_hidden_with_the_player() {
+        let is_shown = |terrain: &Terrain, eyes: Vec3, feet: Vec3| {
+            let player = Figure::new(1, feet, 0.0, Vec2::new(0.6, 1.8));
+            Name::above(&player, "Ann", &Camera::new(eyes, 0.0, 0.0), terrain).is_some()
+        };
+        let eyes = Vec3::new(16.5, 1.7, 5.5);
+        let behind_wall = Vec3::new(16.5, 0.0, 15.5);
+        for (shape, hides) in [
+            (Shape::Cube, true),
+            (Shape::Clump, true),
+            (Shape::Pane, false),
+            (Shape::Plant, false),
+        ] {
+            let terrain = wall_of(shape);
+            assert_eq!(is_shown(&terrain, eyes, behind_wall), !hides, "{shape:?}");
+        }
+
+        let terrain = wall_of(Shape::Cube);
+        assert!(is_shown(&terrain, eyes, Vec3::new(16.5, 0.0, 8.5)));
+        // Over the wall.
+        assert!(is_shown(&terrain, eyes.with_y(6.0), behind_wall));
+        // Too far away, on land that is not here.
+        assert!(is_shown(&terrain, eyes, eyes - Vec3::Z * 31.0));
+        assert!(!is_shown(&terrain, eyes, eyes - Vec3::Z * 33.0));
+    }
+
+    #[test]
+    fn names_are_placed_over_points_ahead() {
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
         let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
         let place = |x, y, z| on_screen(&camera, Vec3::new(x, y, z), screen);
@@ -161,6 +216,5 @@ mod tests {
         let right_and_up = place(1.0, 1.0, -10.0).unwrap();
         assert!(right_and_up.x > 100.0 && right_and_up.y < 50.0);
         assert_eq!(place(0.0, 0.0, 10.0), None);
-        assert_eq!(place(0.0, 0.0, -33.0), None);
     }
 }
