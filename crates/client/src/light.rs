@@ -5,6 +5,7 @@ use game_core::clock::Clock;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{DVec3, Mat4, Vec3, Vec3Swizzles, Vec4};
 
+use crate::region::Region;
 use crate::terrain::VIEW_DISTANCE;
 
 /// Width and height of a shadow map in texels.
@@ -17,6 +18,8 @@ const SHADOW_DEPTH: f32 = 1.5 * (VIEW_DISTANCE + 3.0 * CHUNK_SIZE as f32) + WORL
 /// How far the direction of shadows moves at a time, in radians, for a sun straight above.
 /// The shadow of something 10 blocks high then moves by about a third of a block.
 const SHADOW_STEP: f32 = 0.03;
+/// The shader blurs the edges of shadows, and looks at most this far beside each place.
+const SHADOW_BLUR: f32 = 1.0;
 
 /// The light at one time of the day.
 #[derive(Clone, Copy, Debug)]
@@ -301,11 +304,24 @@ pub fn shadow_projection(center: Vec3, sun: Vec3, reach: f32) -> Mat4 {
     Mat4::from_cols(row(right, reach), row(up, high), depth, Vec4::W).transpose()
 }
 
+/// Where something can throw a shadow that is seen. `lit` is what is seen, and `projection`
+/// that of the shadow map.
+pub fn shadow_region(lit: &Region, projection: &Mat4) -> Region {
+    let shown = Region::of_image(projection);
+    let to_sun = -projection.row(2).truncate();
+    shown.and(lit).grown(SHADOW_BLUR).stretched(to_sun)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::TAU;
     use std::time::Duration;
 
+    use glam::IVec3;
+
     use super::*;
+    use crate::camera::Camera;
+    use crate::mesh::hash;
 
     /// Suns from just above the horizon to straight up, all around.
     fn suns() -> impl Iterator<Item = Vec3> {
@@ -485,5 +501,56 @@ mod tests {
         for (dark, light) in [(-59.0, -12.0), (-12.0, -6.0), (-6.0, 0.0), (0.0, 47.0)] {
             assert!(shade(dark) < shade(light));
         }
+    }
+
+    #[test]
+    fn what_throws_a_shadow_into_the_view_is_never_left_out() {
+        let mut state = 0;
+        let mut random = |low: f32, high: f32| {
+            state += 1;
+            low + (high - low) * hash(IVec3::splat(state), 0)
+        };
+        let (mut from_outside, mut left_out) = (0, 0);
+        for _ in 0..20_000 {
+            let position = Vec3::new(1000.0, random(20.0, 90.0), -3000.0);
+            let camera = Camera::new(position, random(0.0, TAU), random(-1.5, 1.5));
+            let image = camera.view_projection(16.0 / 9.0);
+            let sun = sun(random(1.0, 90.0), random(0.0, 360.0));
+            let map = shadow_projection(position, sun, SHADOW_REACH[random(0.0, 2.0) as usize]);
+            let mut place = |reach: f32| {
+                let level = Vec3::new(random(-reach, reach), 0.0, random(-reach, reach));
+                (position + level).with_y(random(0.0, 80.0))
+            };
+            let (a, b, low) = (place(128.0), place(128.0), place(90.0));
+            let land = [a.min(b), a.max(b)];
+            let size = Vec3::from_array([0; 3].map(|_| random(1.0, 17.0)));
+            let view = Region::of_image(&image);
+            let lit = Region::around([land].into_iter()).unwrap().and(&view);
+            let is_kept = shadow_region(&lit, &map).touches([low, low + size]);
+
+            // Follow the light in small steps from many places in the box.
+            let is_shown = |projection: &Mat4, at: Vec3| {
+                let at = *projection * at.extend(1.0);
+                at.x.abs() <= at.w && at.y.abs() <= at.w && at.z >= 0.0
+            };
+            let is_seen = (0..30).any(|_| {
+                let from = low + size * Vec3::from_array([0; 3].map(|_| random(0.0, 1.0)));
+                let beside = Vec3::from_array([0; 3].map(|_| random(-0.57, 0.57))) * SHADOW_BLUR;
+                (0..300).any(|step| {
+                    let at = from + beside - sun * step as f32;
+                    at.clamp(land[0], land[1]) == at && is_shown(&image, at) && is_shown(&map, at)
+                })
+            });
+            assert!(
+                is_kept || !is_seen,
+                "{camera:?} {sun} {land:?} {low} {size}"
+            );
+            from_outside += u32::from(is_seen && !view.touches([low, low + size]));
+            left_out += u32::from(!is_kept);
+        }
+        assert!(
+            from_outside > 100 && left_out > 10_000,
+            "{from_outside} {left_out}"
+        );
     }
 }

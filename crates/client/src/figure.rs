@@ -8,7 +8,7 @@ use crate::people::Look;
 use crate::pose::{BONES, Bones, Stance, Walk};
 
 /// How far hands, feet and long coats reach from the middle at most, in blocks.
-pub const REACH: f32 = 0.7;
+const REACH: f32 = 0.7;
 
 pub struct Figure {
     /// The middle of the feet.
@@ -46,6 +46,12 @@ impl Figure {
 
     pub fn top(&self) -> Vec3 {
         self.feet + Vec3::Y * HEIGHT
+    }
+
+    /// The lowest and the highest corner of a box around it, in any pose.
+    pub fn bounds(&self) -> [Vec3; 2] {
+        let reach = Vec3::new(REACH, 0.2, REACH);
+        [self.feet - reach, self.top() + reach]
     }
 
     pub fn placed(&self) -> Placed {

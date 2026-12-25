@@ -7,7 +7,7 @@
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
 use game_core::catalog::AIR;
-use glam::{BVec3, IVec3, Vec3};
+use glam::{BVec3, I16Vec3, IVec3, Vec3};
 
 const SIZE: i32 = CHUNK_SIZE as i32;
 /// How many blocks around a chunk have a say in its mesh. Leaves look this far for the shape
@@ -161,6 +161,16 @@ impl Mesh {
         size_of_val(&self.vertices[..])
             + size_of_val(&self.indices[..])
             + size_of_val(&self.glass[..])
+    }
+
+    /// The lowest and the highest corner of the box around all vertices, from the lowest corner
+    /// of the chunk.
+    pub fn bounds(&self) -> [Vec3; 2] {
+        let places = (self.vertices.iter()).map(|vertex| I16Vec3::from(vertex.position));
+        let (low, high) = places.fold((I16Vec3::MAX, I16Vec3::MIN), |(low, high), at| {
+            (low.min(at), high.max(at))
+        });
+        [low, high].map(|corner| corner.as_vec3() / Vertex::STEPS)
     }
 }
 
@@ -1062,6 +1072,31 @@ mod tests {
             colors.extend(tree_colors);
         }
         assert!(colors.len() > 2, "{colors:?}");
+    }
+
+    #[test]
+    fn bounds_fit_exactly_around_a_mesh() {
+        let blocks = [BRICK, STONE, LOG, GLASS, LEAVES];
+        // From a single block to so many that the chunk comes in several pieces.
+        for part in [0.0, 0.4] {
+            let block = |pos: IVec3| {
+                let is_filled = pos == IVec3::new(0, 9, 4) || hash(pos, 0) < part;
+                let kind = (hash(pos, 1) * blocks.len() as f32) as usize;
+                Some(if is_filled { blocks[kind] } else { AIR })
+            };
+            let meshes = build(&looks(), IVec3::ZERO, 1, block);
+            assert_eq!(meshes.len() > 1, part > 0.0);
+            for mesh in meshes {
+                let [low, high] = mesh.bounds();
+                let places: Vec<_> = mesh.vertices.iter().map(position).collect();
+                assert!(places.iter().all(|at| at.clamp(low, high) == *at));
+                // Each side of the box has a vertex on it.
+                for axis in 0..3 {
+                    assert!(places.iter().any(|at| at[axis] == low[axis]));
+                    assert!(places.iter().any(|at| at[axis] == high[axis]));
+                }
+            }
+        }
     }
 
     #[test]

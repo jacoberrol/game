@@ -1,4 +1,4 @@
-// Light, sky and noise. Comes before each of the other shaders.
+// Light, sky and noise. Comes before each of the other shaders. `OUTLINE_END` is from `render.rs`.
 
 // The same as `View` in `render.rs`.
 struct View {
@@ -150,7 +150,7 @@ fn in_air(color: vec3f, world: vec3f) -> vec3f {
 // darker at night, because it must stay darker than all that it surrounds.
 fn outline_in_air(color: vec3f, world: vec3f) -> vec4f {
     let away = distance(world, view.camera.xyz);
-    let fade = smoothstep(0.1 * view.sun.w, 0.95 * view.sun.w, away);
+    let fade = smoothstep(0.1 * view.sun.w, OUTLINE_END * view.sun.w, away);
     return vec4f(in_air(color * view.haze.w, world), 1.0 - fade);
 }
 
