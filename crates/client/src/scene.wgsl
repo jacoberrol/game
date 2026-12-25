@@ -108,11 +108,19 @@ fn outline_vertex(input: Input) -> OutlineOutput {
     }
     let part = select(1.0, 0.42, side == SPROUT);
     let world = on_surface + normalize(outwards) * outline_width(on_surface) * part;
-    // From inside a ball of leaves, its outline would cover everything.
+    // From inside leaves, their outline would cover everything.
     let from_block = view.camera.xyz - block_of(input) - 0.5;
     let is_leaf = side == BALL && materials[look_of(input)].pattern.x == LEAVES;
     let is_inside = is_leaf && all(abs(from_block) < vec3f(1.0));
-    return OutlineOutput(outline_position(world, !is_inside), world, look_of(input));
+    var position = outline_position(world, !is_inside);
+    if is_leaf && !is_inside {
+        // Behind the rest of the tree top, so that it shows only around the whole, with a few
+        // loose strokes inside.
+        let push = 1.0 + 1.6 * noise3(world * 0.8 + 40.0);
+        let behind = on_screen(world + normalize(world - view.camera.xyz) * push);
+        position.z = behind.z / behind.w * position.w;
+    }
+    return OutlineOutput(position, world, look_of(input));
 }
 
 @fragment
@@ -133,6 +141,13 @@ fn grown_position(input: Input) -> vec3f {
     let world = input.chunk + vec3f(input.position.xyz) / 512.0;
     let side = side_of(input.packed);
     if side >= BALL {
+        // Single leaves sink into the tree top before a lower level of detail leaves them out.
+        let flags = outer_edges(input.packed);
+        if side == BALL && flags.x > 0.0 {
+            let away = distance(world, view.camera.xyz);
+            let sunk = max(flags.y * smoothstep(12.0, 16.0, away), flags.z * smoothstep(50.0, 72.0, away));
+            return world - input.normal.xyz * 0.45 * sunk;
+        }
         return world;
     }
     // The corner of one side can be in the middle of the edge of another, and rounding
@@ -157,7 +172,8 @@ fn paint_of(packed: u32) -> u32 {
 }
 
 // 1 for each edge where nothing goes on, which is rounded unless the block is sharp: at the
-// start and end of the two directions.
+// start and end of the two directions. For a single leaf, the first is 1, and the next two say
+// which level of detail is the last that has it.
 fn outer_edges(packed: u32) -> vec4f {
     return vec4f((vec4u(packed) >> vec4u(18, 19, 20, 21)) & vec4u(1));
 }
@@ -199,9 +215,8 @@ fn seen_color(input: VertexOutput) -> vec4f {
     if side < BALL {
         color = cube_color(input, side, p, pixel);
         strokes = 1.0;
-    } else if materials[input.look].pattern.x == LEAVES && (paint == 0 || paint >= AUTUMN) {
-        color = vec4f(leaf_color(input, paint, normal, pixel), 1.0);
-        soft = 0.25;
+    } else if materials[input.look].pattern.x == LEAVES {
+        return vec4f(foliage_color(input, paint, normal, pixel), 1.0);
     } else {
         color = vec4f(small_color(input, paint, normal), 1.0);
         if side == SPROUT {
@@ -393,31 +408,65 @@ fn tufts(xz: vec2f, height: f32, pixel: f32) -> f32 {
     return (0.012 * swell + long * wave * (1.4 - 0.4 * wave)) * near;
 }
 
-fn leaf_color(input: VertexOutput, paint: u32, normal: vec3f, pixel: f32) -> vec3f {
-    let random = input.place.z;
-    let up = input.place.w + 0.22 * normal.y + 0.1 * (random - 0.5);
-    let blur = fwidth(up);
-    let at_wash = normal.xz * 1.6 + random * 20.0;
-    let uneven = wash(at_wash, length(fwidth(at_wash)));
+// Leaves with light on them. `facing` is away from the middle of the tree top.
+fn foliage_color(input: VertexOutput, paint: u32, facing: vec3f, pixel: f32) -> vec3f {
+    // Light and shade end along uneven borders.
+    let q = input.world * 3.2;
+    let fine = 1.0 - smoothstep(0.08, 0.2, pixel);
+    let wave = (vec3f(noise3(q), noise3(q + 31.7), noise3(q + 67.1)) - 0.5) * fine;
+    let normal = normalize(facing + 0.7 * wave);
+    let up = input.place.w + 0.22 * wave.x;
+    let blur = clamp(0.8 * fwidth(up), 0.004, 0.2);
     var color: vec3f;
     if paint >= AUTUMN {
         let light = color_of(input, paint);
-        color = mix(light * vec3f(0.72, 0.54, 0.59), light, soft_step(0.6, up, max(0.04, blur)));
+        color = mix(light * vec3f(0.72, 0.54, 0.59), light, soft_step(0.45, up, blur));
+        color = mix(color, light * vec3f(1.08, 1.12, 1.15), soft_step(0.78, up, blur));
     } else {
-        color = mix(color_of(input, 2), color_of(input, 0), soft_step(0.30, up, max(0.03, blur)));
-        color = mix(color, color_of(input, 1), soft_step(0.80, up, max(0.03, blur)));
+        color = mix(color_of(input, 2), color_of(input, 0), soft_step(0.32, up, blur));
+        color = mix(color, color_of(input, 1), soft_step(0.62, up, blur));
     }
-    color *= 1.0 + 0.9 * uneven;
-    // The round ends of leaves.
-    let p = normal.xz * 3.2 + random * 23.0;
-    let row = floor(p.y);
-    let at = vec2f(fract(p.x + 0.5 * row) - 0.5, fract(p.y));
-    let arc = abs(length(at - vec2f(0.0, 0.05)) - 0.38);
-    let some = step(0.68, hash2(vec2f(floor(p.x + 0.5 * row), row)));
-    let ink = smoothstep(0.035 + pixel * 3.0, 0.03, arc) * step(0.12, at.y) * some
-        * smoothstep(0.1, 0.4, normal.y);
+    var ink = leaf_strokes(input.world, facing, pixel);
+
+    // From close by, blocks can be told apart: each has a tint that fades out towards its
+    // edges, with a faint line there in some places.
+    let close = 1.0 - smoothstep(4.5, 8.0, distance(input.world, view.camera.xyz));
+    if close > 0.0 {
+        var inside = 1.0;
+        if outer_edges(input.packed).x == 0.0 {
+            let at = input.place.xy + 0.30 * wave.yz;
+            let to_edge = min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y));
+            inside = smoothstep(-0.02, 0.10, to_edge);
+            let some = smoothstep(0.50, 0.62, noise3(input.world * 1.9 + 13.0));
+            ink = max(ink, pen_line(to_edge, input.world.xz + input.world.y, 0.008, pixel) * 0.16 * some * close);
+        }
+        color *= 1.0 + 0.20 * (hash3(input.block) - 0.5) * inside * close;
+    }
+
+    // The tree top throws no shadows on itself. How it faces decides instead.
+    let open = max(input.light, 0.5);
+    let lit = lit_color(color, input.world + facing * 0.6, normal, 0.2, open, input.world.xz, pixel, 0.0);
     let near = 1.0 - smoothstep(0.02, 0.07, pixel);
-    return mix(color, INK, ink * near * 0.42);
+    return in_air(mix(lit, INK * view.haze.w, ink * near), input.world);
+}
+
+// The round ends of three leaves here and there, as an ink line on a surface.
+fn leaf_strokes(world: vec3f, facing: vec3f, pixel: f32) -> f32 {
+    let cell = floor(world * 1.15);
+    if hash3(cell + 3.0) > 0.6 {
+        return 0.0;
+    }
+    let offset = (fract(world * 1.15) - 0.5) / 1.15
+        - 0.12 * (vec3f(hash3(cell + 11.0), hash3(cell + 23.0), hash3(cell + 37.0)) - 0.5);
+    let right = normalize(cross(vec3f(0.05, 1.0, 0.03), facing));
+    let at = vec2f(dot(offset, right), dot(offset, cross(facing, right)));
+    var ink = 0.0;
+    for (var i = -1.0; i <= 1.0; i += 1.0) {
+        let there = at - vec2f(i * 0.155, 0.05 * abs(i));
+        let arc = abs(length(there) - 0.085);
+        ink = max(ink, smoothstep(0.011 + pixel, 0.008, arc) * smoothstep(0.03, 0.0, there.y));
+    }
+    return ink * 0.6 * smoothstep(0.36, 0.28, abs(dot(offset, facing)));
 }
 
 // Lumps, plants and flowers.

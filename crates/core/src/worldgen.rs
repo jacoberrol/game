@@ -14,8 +14,32 @@ use crate::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT, WORLD_SIZE};
 
 /// Trunk heights, shortest and tallest.
 const TRUNK_HEIGHT: (u32, u32) = (4, 6);
-/// How far leaves reach sideways from the trunk.
-const LEAF_REACH: u32 = 2;
+/// How far leaves reach sideways from the trunk, and up from its top.
+const LEAF_REACH: u32 = 3;
+const LEAF_TOP: u32 = 2;
+
+/// The shape of a tree top, in layers of leaves: how far above the top of the trunk, where the
+/// middle is from the trunk along x and z, and the square of the radius.
+type Crown = &'static [(i32, [i32; 2], i32)];
+
+/// Each tree has one of these, turned and mirrored at random.
+const CROWNS: [Crown; 5] = [ROUND, TALL, BROAD, LEANING, SMALL];
+const ROUND: Crown = &[(-1, [0, 0], 5), (0, [0, 0], 5), (1, [1, 0], 2)];
+const TALL: Crown = &[
+    (-1, [0, 0], 2),
+    (0, [0, 0], 5),
+    (1, [0, 0], 4),
+    (2, [1, 0], 1),
+];
+const BROAD: Crown = &[(-1, [0, 0], 2), (0, [0, 0], 10), (1, [1, 0], 4)];
+const LEANING: Crown = &[
+    (-1, [1, 0], 4),
+    (0, [1, 0], 5),
+    (1, [1, 0], 2),
+    (1, [0, 1], 1),
+];
+const SMALL: Crown = &[(-1, [0, 0], 2), (0, [0, 0], 4), (1, [0, 0], 1)];
+
 /// No trees or plants grow this close to spawn.
 const SPAWN_CLEARING: u32 = 8;
 /// How far from the center of the world spawn can be, along each axis.
@@ -143,8 +167,7 @@ impl Settings {
             + (self.hills.iter())
                 .map(|hills| u32::from(hills.height))
                 .sum::<u32>();
-        // Leaves reach one block above the trunk.
-        let highest_block = highest_ground + TRUNK_HEIGHT.1 + 1;
+        let highest_block = highest_ground + TRUNK_HEIGHT.1 + LEAF_TOP;
 
         check(
             self.base_height > self.soil_depth.max(deposits.depth),
@@ -320,6 +343,18 @@ struct Tree {
     /// Height of the ground below the trunk.
     ground: u32,
     trunk: u32,
+    crown: Crown,
+    /// Whether x and z of the crown are swapped, and whether each is mirrored after that.
+    turn: [bool; 3],
+}
+
+impl Tree {
+    /// The middle of a layer of the crown, from the trunk.
+    fn turned(&self, [x, z]: [i32; 2]) -> [i32; 2] {
+        let [swap, mirror_x, mirror_z] = self.turn;
+        let [x, z] = if swap { [z, x] } else { [x, z] };
+        [if mirror_x { -x } else { x }, if mirror_z { -z } else { z }]
+    }
 }
 
 /// Generates the chunks of one world.
@@ -455,11 +490,15 @@ impl WorldGenerator {
         // All leaves come before all trunks, so trees that touch keep their trunks.
         for tree in &trees {
             let top = tree.ground + tree.trunk;
-            for (y, reach) in [(top - 1, LEAF_REACH), (top, LEAF_REACH), (top + 1, 1)] {
-                for z in overlap(area.z, tree.z, reach) {
-                    for x in overlap(area.x, tree.x, reach) {
-                        let corner = x.abs_diff(tree.x) == reach && z.abs_diff(tree.z) == reach;
-                        if !corner && y > area.ground(x, z) {
+            for &(up, middle, radius_squared) in tree.crown {
+                let y = top.saturating_add_signed(up);
+                let [middle_x, middle_z] = tree.turned(middle);
+                for z in overlap(area.z, tree.z, LEAF_REACH) {
+                    for x in overlap(area.x, tree.x, LEAF_REACH) {
+                        let from_x = x as i32 - tree.x as i32 - middle_x;
+                        let from_z = z as i32 - tree.z as i32 - middle_z;
+                        let inside = from_x.pow(2) + from_z.pow(2) <= radius_squared;
+                        if inside && y > area.ground(x, z) {
                             area.set(x, y, z, self.settings.trees.leaves);
                         }
                     }
@@ -483,6 +522,8 @@ impl WorldGenerator {
         let x = cell_x * spacing + random.below(spacing);
         let z = cell_z * spacing + random.below(spacing);
         let trunk = TRUNK_HEIGHT.0 + random.below(TRUNK_HEIGHT.1 - TRUNK_HEIGHT.0 + 1);
+        let crown = CROWNS[random.below(CROWNS.len() as u32) as usize];
+        let turn = [0; 3].map(|_| random.below(2) == 1);
 
         // Whole trees only, and none that hide a deposit.
         let inside = LEAF_REACH..WORLD_SIZE - LEAF_REACH;
@@ -495,6 +536,8 @@ impl WorldGenerator {
             z,
             ground: ground_height(self.seed, &self.settings, x, z),
             trunk,
+            crown,
+            turn,
         })
     }
 

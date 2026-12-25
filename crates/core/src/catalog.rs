@@ -86,8 +86,8 @@ pub enum Pattern {
     Rock = 3,
     /// Two colors of bark, and the wood at the ends.
     Log = 4,
-    /// Rounded clumps: the middle, the top and the bottom. The clumps can stick out of the
-    /// block by up to half a block.
+    /// One soft mass with the leaves next to it: the middle, the top and the bottom. It can
+    /// stick out of the block by up to half a block.
     Leaves = 5,
     /// A small plant: two colors of leaves, and the heads.
     Plant = 6,

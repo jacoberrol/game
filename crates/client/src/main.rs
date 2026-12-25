@@ -4,6 +4,7 @@ mod camera;
 mod decorations;
 mod figure;
 mod flight;
+mod foliage;
 mod light;
 mod mesh;
 mod network;

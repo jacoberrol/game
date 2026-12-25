@@ -22,7 +22,7 @@ proposed default. All numbers are first guesses, live in `data/*.toml`, and will
 | Offline | Estate keeps running; production stops when storage is full **(chosen by Jake)** |
 | Economy | Player market, with NPCs setting a price floor and ceiling **(chosen by Jake)** |
 | Resources | Wood, stone, ore, fiber, coal **(chosen by Jake)** |
-| Art | Storybook: softly rounded blocks, round tree tops, small 3D plants, and warm, uneven paint with pen lines **(chosen by Jake)**. The first 16 px pixel art set is kept as a saved option |
+| Art | Storybook: softly rounded blocks, soft and leafy tree tops in several shapes, small 3D plants, and warm, uneven paint with pen lines **(chosen by Jake)**. The first 16 px pixel art set is kept as a saved option |
 
 Not in the first version: combat, monsters, hunger, death, farming, sound, mobile clients.
 

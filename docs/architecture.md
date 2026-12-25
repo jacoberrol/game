@@ -68,13 +68,14 @@ inputs = { ore = 1, coal = 1 }
   item can use it.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
   - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick` or
-    `glass`. `leaves` also makes round clumps, `plant` a small plant, and `glass` a frame with
-    holes.
+    `glass`. `leaves` also makes one soft surface around leaves that touch, `plant` a small
+    plant, and `glass` a frame with holes.
   - `colors`: up to 3. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
   - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
   - `lumps`: how many stick out of each side, and their color, as for coal and ore.
   - `tufts` and `flowers`: the part of the blocks that have one on top.
-  - `autumn`: the part of the trees whose leaves have turned, and to which colors.
+  - `autumn`: the part of the trees whose leaves have turned, and to which colors. Leaves
+    without a trunk, such as hedges, keep their own.
 - **A block without `look`** is plain, in colors worked out from its ID.
 - **`texture`** names the item's picture in the saved pixel art set. The client does not use it
   now.
@@ -214,6 +215,10 @@ only as a hash.
 - Blocks are cubes of 1 m for building and collision, and only look rounded. The mesh rounds
   the edges where no other block follows. Leaves can stick out of their block by half a metre.
   Random details depend on the place in the world, never on the chunk or the loading order.
+- Leaves that touch are drawn as one mass. The outer sides of their blocks bend towards a smooth
+  shape, which depends only on the blocks up to 3 away and the place in the world. A few single
+  leaves stick out, and the outline is pushed back so that it mostly shows around the whole.
+  Within about 6 m, a slight tint and faint lines show the blocks.
 - There are no textures or model files. The shader paints each pattern from the position in
   the world and the item's colors.
 - Columns have three levels of detail, by distance from the player: nearer than 24 m, nearer
