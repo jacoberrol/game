@@ -92,13 +92,14 @@ message Input {
   // In radians. Yaw grows to the right and is 0 along negative z. Pitch grows upward.
   double yaw = 5;
   double pitch = 6;
-  // What the player does before moving, at the block that the server finds in this look
-  // direction from its own position of the player. If that is not the block named here, or
-  // the action is not allowed, nothing happens.
+  // What the player does before moving. Digging and placing are at the block that the server
+  // finds in this look direction from its own position of the player. If that is not the block
+  // named here, or the action is not allowed, nothing happens.
   oneof action {
     // Digs the block looked at. It is gone after enough inputs in a row that dig it.
     BlockPosition dig = 7;
     Place place = 8;
+    Craft craft = 9;
   }
 }
 
@@ -107,6 +108,14 @@ message Place {
   uint32 item = 1;
   // The empty place in front of the side looked at.
   BlockPosition position = 2;
+}
+
+// Makes items from what the player carries: all of it or nothing.
+message Craft {
+  // The place of the recipe in the recipes of Welcome, from 0.
+  uint32 recipe = 1;
+  // How many times to craft it at once. Never 0.
+  uint32 times = 2;
 }
 
 message BlockPosition {

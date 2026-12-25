@@ -110,6 +110,10 @@ are worth competing for.
 Every item is made directly from the five raw resources. There are no intermediate parts.
 Better items need more of the same materials.
 
+E opens the crafting menu. It shows what you carry, all recipes by category, and what is missing
+for each. You craft anywhere, once or as often as possible with one click, but never more than
+you can carry. The player stands still meanwhile.
+
 The menu is meant to grow **(chosen by Jake)**. The table below is only the starting set.
 Adding an item or recipe should be a data change, as described in
 [architecture.md](architecture.md#items-and-recipes).

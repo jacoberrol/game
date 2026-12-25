@@ -7,6 +7,7 @@ use glam::Vec3;
 use crate::camera::Camera;
 use crate::figure::Figure;
 use crate::hud::{self, Hud};
+use crate::menu::{self, Menu};
 use crate::render::Gpu;
 use crate::session::Message;
 use crate::terrain::Terrain;
@@ -56,6 +57,8 @@ pub struct Contents<'a> {
     pub names: &'a [Name],
     /// Only for players who can build.
     pub hud: Option<&'a Hud>,
+    /// Shown instead of what is needed for building.
+    pub menu: Option<&'a mut Menu>,
 }
 
 /// Draws over `target` and returns what egui asks of the window.
@@ -66,13 +69,15 @@ pub fn draw(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::Texture,
     input: egui::RawInput,
-    contents: &Contents,
+    contents: &mut Contents,
 ) -> egui::PlatformOutput {
     let Gpu { device, queue, .. } = gpu;
     let mut output = context.run_ui(input, |ui| {
-        let context = ui.ctx();
+        let context = &ui.ctx().clone();
         draw_names(context, contents.camera, contents.names);
-        if let Some(hud) = contents.hud {
+        if let Some(menu) = &mut contents.menu {
+            menu::draw(ui, context.content_rect(), menu);
+        } else if let Some(hud) = contents.hud {
             let painter = context.layer_painter(egui::LayerId::background());
             hud::draw(&painter, context.content_rect(), hud);
         }

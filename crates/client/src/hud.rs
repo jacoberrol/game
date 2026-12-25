@@ -2,6 +2,7 @@
 //! and the bar of items.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::time::Instant;
 
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -12,11 +13,12 @@ use game_core::inventory::Inventory;
 
 use crate::bar::Bar;
 use crate::icons::Icons;
+use crate::notices::{Notice, Notices};
 use crate::overlay::{INK, PAPER};
 
 /// Paper in the shade, for places of the bar that are not chosen.
-const WORN: Color32 = Color32::from_rgb(236, 219, 188);
-const CHOSEN: Color32 = Color32::from_rgb(250, 208, 122);
+pub const WORN: Color32 = Color32::from_rgb(236, 219, 188);
+pub const CHOSEN: Color32 = Color32::from_rgb(250, 208, 122);
 
 /// Sizes in points, if the window has room for them.
 const SLOT: Vec2 = vec2(62.0, 65.0);
@@ -38,6 +40,17 @@ pub struct Hud {
     pub chosen: usize,
     /// From 0 to 1, while something is dug.
     pub progress: Option<f32>,
+    /// Short messages over the bar.
+    pub notes: Vec<Note>,
+}
+
+/// A few words about what just happened.
+pub struct Note {
+    /// The part of the texture with a picture of the item it is about.
+    pub picture: Option<Rect>,
+    pub text: String,
+    /// From 0 to 1, while it fades.
+    pub strength: f32,
 }
 
 /// Some items of one kind.
@@ -55,6 +68,8 @@ impl Hud {
         catalog: &Catalog,
         inventory: &Inventory,
         progress: Option<f32>,
+        notices: &Notices,
+        now: Instant,
     ) -> Self {
         let (items, chosen) = bar.shown();
         let slot = |id| {
@@ -64,11 +79,26 @@ impl Hud {
                 picture: icons.part(id)?,
             })
         };
+        let note = |(notice, strength)| {
+            let (picture, text) = match notice {
+                Notice::Gained { item, count } => {
+                    let name = &catalog.item(item)?.name;
+                    (icons.part(item), format!("+{count} {name}"))
+                }
+                Notice::Full => (None, "Inventory full".to_owned()),
+            };
+            Some(Note {
+                picture,
+                text,
+                strength,
+            })
+        };
         Self {
             texture: icons.texture,
             places: items.map(|id| id.and_then(slot)).into(),
             chosen,
             progress,
+            notes: notices.shown(now).filter_map(note).collect(),
         }
     }
 }
@@ -167,18 +197,90 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
         paper(painter, place.expand2(vec2(10.0, 4.0)), 9.0, PAPER, 1.8, 80);
         painter.galley(place.min, text, INK);
     }
+    // Over the name, whether there is one or not, so that they do not jump.
+    draw_notes(
+        painter,
+        pos2(screen.center().x, bar.top() - 46.0),
+        screen.width() - 2.0 * BELOW,
+        hud,
+        scale,
+    );
+}
+
+/// Draws the messages next to each other.
+fn draw_notes(painter: &Painter, bottom: Pos2, room: f32, hud: &Hud, scale: f32) {
+    // Words get smaller with the bar, but stay easy to read.
+    let scale = scale.max(0.75);
+    let [height, picture_size, apart, space] = [36.0, 26.0, 8.0, 12.0].map(|size| size * scale);
+    let texts: Vec<_> = (hud.notes.iter())
+        .map(|note| {
+            let font = FontId::proportional(18.0 * scale);
+            let text = painter.layout_no_wrap(note.text.clone(), font, INK);
+            let picture = note.picture.map_or(0.0, |_| picture_size + 0.6 * space);
+            let width = 2.0 * space + picture + text.size().x;
+            (note, text, width)
+        })
+        .collect();
+    // In a narrow window, they are in several lines, and the oldest stay at the bottom.
+    let widths: Vec<_> = texts.iter().map(|(.., width)| *width).collect();
+    let mut texts = (90..).zip(texts);
+    let mut line_bottom = bottom;
+    for line in lines(&widths, room, apart) {
+        let mut left = line_bottom.x - line.1 / 2.0;
+        for (seed, (note, text, width)) in texts.by_ref().take(line.0) {
+            let mut painter = painter.clone();
+            painter.multiply_opacity(note.strength);
+            let corner = pos2(left, line_bottom.y - height);
+            let place = Rect::from_min_size(corner, vec2(width, height));
+            paper(&painter, place, space, PAPER, 2.0, seed);
+            let mut at = place.left_center() + vec2(space, 0.0);
+            if let Some(part) = note.picture {
+                let picture = Align2::LEFT_CENTER.anchor_size(at, Vec2::splat(picture_size));
+                painter.image(hud.texture, picture, part, Color32::WHITE);
+                at.x = picture.right() + 0.6 * space;
+            }
+            let at = Align2::LEFT_CENTER.anchor_size(at, text.size()).min;
+            for away in [0.0, bold_width(&painter, 18.0 * scale)] {
+                painter.galley(at + vec2(away, 0.0), text.clone(), INK);
+            }
+            left += width + apart;
+        }
+        line_bottom.y -= height + apart;
+    }
+}
+
+/// How many of these widths go into each line, and how wide it gets.
+fn lines(widths: &[f32], room: f32, apart: f32) -> Vec<(usize, f32)> {
+    let mut lines: Vec<(usize, f32)> = Vec::new();
+    for width in widths {
+        match lines.last_mut() {
+            Some((count, all)) if *all + apart + width <= room => {
+                *count += 1;
+                *all += apart + width;
+            }
+            _ => lines.push((1, *width)),
+        }
+    }
+    lines
+}
+
+/// How far apart to draw text twice to make it bold. Text starts at whole pixels, so anything
+/// else would make some words bolder than others.
+pub fn bold_width(painter: &Painter, size: f32) -> f32 {
+    let pixels = painter.pixels_per_point();
+    (0.04 * size * pixels).round().max(1.0) / pixels
 }
 
 /// Text in ink. It is drawn twice, a little apart, because the font has only thin letters.
 fn bold(painter: &Painter, at: Pos2, align: Align2, text: &str, size: f32) {
-    for away in [0.0, 0.04 * size] {
+    for away in [0.0, bold_width(painter, size)] {
         let font = FontId::proportional(size);
         painter.text(at + vec2(away, 0.0), align, text, font, INK);
     }
 }
 
 /// A piece of paper with soft corners and a line around it, both not quite even.
-fn paper(painter: &Painter, rect: Rect, radius: f32, fill: Color32, line: f32, seed: u32) {
+pub fn paper(painter: &Painter, rect: Rect, radius: f32, fill: Color32, line: f32, seed: u32) {
     let mut points = Vec::new();
     let mut add = |at: Pos2, outwards: Vec2| {
         // Slow waves along the edge.
@@ -206,13 +308,25 @@ fn paper(painter: &Painter, rect: Rect, radius: f32, fill: Color32, line: f32, s
             add(from.lerp(to, step as f32 / steps), outwards);
         }
     }
-    painter.add(Shape::convex_polygon(points, fill, Stroke::new(line, INK)));
+    // The line is a shape of its own, because the waves are not convex and would thin it.
+    painter.add(Shape::convex_polygon(points.clone(), fill, Stroke::NONE));
+    painter.add(Shape::closed_line(points, Stroke::new(line, INK)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bar::PLACES;
+
+    #[test]
+    fn messages_wrap_where_the_window_is_too_narrow() {
+        let widths = [50.0, 40.0, 30.0, 200.0, 20.0];
+        assert_eq!(lines(&widths, 1000.0, 10.0), [(5, 380.0)]);
+        // The third just fits, and the fourth has a line of its own.
+        let narrow = [(3, 140.0), (1, 200.0), (1, 20.0)];
+        assert_eq!(lines(&widths, 140.0, 10.0), narrow);
+        assert_eq!(lines(&[], 140.0, 10.0), []);
+    }
 
     #[test]
     fn the_bar_fits_into_any_window() {

@@ -89,7 +89,8 @@ inputs = { ore = 1, coal = 1 }
 - **`texture`** names the item's picture in the saved pixel art set. The client does not use it
   now.
 - **The server sends the catalog when a player joins.** New items therefore appear without a
-  client update. The crafting menu, market and workshops are all built from the catalog.
+  client update, also in an existing world. A test in `crates/client/src/session.rs` does this.
+  The crafting menu, market and workshops are all built from the catalog.
 - **IDs are permanent.** Items have text IDs. Each world saves its own mapping from text ID
   to the compact number stored in chunks, so adding or reordering items never corrupts a
   save. The protocol uses these numbers, never a fixed list of items. Every ID is listed in
@@ -252,6 +253,9 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
   so that the client can predict its movement. Everything that this input changed was sent before,
   so a client knows by then whether an action worked.
 - An inventory is always sent as a whole, after each change.
+- An input can dig, place or craft. `Craft` names a recipe by its place in the catalog that the
+  server sent, and how many times to make it. The server makes all of them or, if the recipe does
+  not exist, something is missing or they do not fit, nothing.
 - `MoveTo` asks to move the player in a solo game, and `MoveAnswer` says where they are now or why
   they stay. It is a message of its own, because inputs can be skipped. After a move, all inputs
   sent before it count as handled. The answer comes before the first position at the new place.
@@ -358,6 +362,13 @@ only as a hash.
   is, but only the server changes blocks and items. If the server refuses, digging starts again.
 - The pictures of items in the bar are the blocks themselves, drawn once for each game into one
   texture. An item without a block looks like pieces of a block that gives it.
+- The crafting menu (`menu.rs`) is built with `egui` only from the catalog and the inventory that
+  the server sent. It offers what `crates/core` says is possible. While it is open, the mouse is
+  free, and keys do nothing in the game.
+- `notices.rs` compares each inventory with the one before to tell what was picked up. The same
+  item adds up in one message until 2 seconds after the last. What the player crafts is not told.
+  If a dig is refused and what the block gives does not fit, a message says that the inventory is
+  full.
 - Your own movement is immediate, using the same movement code as the server. Each position
   update starts again from the server's state and repeats the inputs it has not handled yet.
   If the result differs, the view moves there within 100 ms, or at once beyond 4 blocks.
@@ -388,6 +399,10 @@ only as a hash.
 - `--building 0.6` adds the outline of the block looked at, digging that is 60 percent done, and
   a full bar. `--from x,y,z` and `--pitch` move the camera. `--scale 2` draws the overlay as on
   a screen with small pixels, or in a window of half the size.
+- With `--building`, `--menu` shows the crafting menu, and `--menu coal` searches in it.
+  `--recipes 200` adds made-up recipes, `--scroll 900` scrolls down and `--pointer 1005,220` puts
+  the pointer there. `--full` fills the inventory. Without the menu, `--pickups 3` and `--full`
+  show the messages over the bar.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
 

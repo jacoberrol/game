@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU32;
 
 use crate::TICKS_PER_SECOND;
 use crate::catalog::{Catalog, Dig, ItemCounts, Recipe};
@@ -61,13 +62,54 @@ impl Inventory {
         self.exchange(items, &ItemCounts::new())
     }
 
-    /// Takes the inputs of a recipe and adds its output. The inputs make room for it.
-    pub fn craft(&mut self, catalog: &Catalog, recipe: &Recipe) -> Result<(), InventoryError> {
+    /// The most items it can hold, unless it was loaded with more.
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// Takes the inputs of a recipe this many times and adds as much of its output. The inputs
+    /// make room for it.
+    pub fn craft(
+        &mut self,
+        catalog: &Catalog,
+        recipe: &Recipe,
+        times: NonZeroU32,
+    ) -> Result<(), InventoryError> {
         if !catalog.is_craftable(recipe) {
             return Err(InventoryError::NotCraftable);
         }
-        let output = ItemCounts::from([(recipe.output.item.clone(), recipe.output.count)]);
-        self.exchange(&recipe.inputs, &output)
+        let mut inputs = ItemCounts::new();
+        for (item, count) in &recipe.inputs {
+            // Nobody has more than a `u32` can count.
+            let count = (count.checked_mul(times))
+                .ok_or_else(|| InventoryError::Missing { item: item.clone() })?;
+            inputs.insert(item.clone(), count);
+        }
+        let count = (recipe.output.count.checked_mul(times)).ok_or(InventoryError::Full)?;
+        let output = ItemCounts::from([(recipe.output.item.clone(), count)]);
+        self.exchange(&inputs, &output)
+    }
+
+    /// The most times that a recipe can be crafted at once, or `None` if it cannot.
+    pub fn most_crafts(&self, catalog: &Catalog, recipe: &Recipe) -> Option<NonZeroU32> {
+        if !catalog.is_craftable(recipe) {
+            return None;
+        }
+        let inputs = || recipe.inputs.iter();
+        let by_inputs = inputs().map(|(item, count)| self.count(item) / count.get());
+        let by_inputs = i64::from(by_inputs.min()?);
+        // How many more items there are after each time, and how many more there can be.
+        let taken: i64 = inputs().map(|(_, count)| i64::from(count.get())).sum();
+        let more = i64::from(recipe.output.count.get()) - taken;
+        let room = i64::from(self.limit) - i64::from(self.total);
+        let times = if more > 0 {
+            by_inputs.min(room / more)
+        } else if more * by_inputs <= room {
+            by_inputs
+        } else {
+            0
+        };
+        NonZeroU32::new(times.max(0) as u32)
     }
 
     /// How long digging takes with the fastest tool in here, or by hand without one.

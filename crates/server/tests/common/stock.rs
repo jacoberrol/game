@@ -9,9 +9,9 @@ use game_core::position::LocalPos;
 
 /// How many there are of each item, carried or still in blocks that give it when dug. Digging
 /// never changes this. Neither does placing, because no block that players can get gives anything
-/// but itself.
+/// but itself. Only crafting does.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Stock(BTreeMap<String, i64>);
+pub struct Stock(pub BTreeMap<String, i64>);
 
 impl Stock {
     pub fn add_carried<'a>(&mut self, items: impl IntoIterator<Item = (&'a str, u32)>) {

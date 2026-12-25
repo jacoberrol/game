@@ -17,9 +17,9 @@ use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
 use game_proto::{
-    BlockPosition, ChangedBlock, ChangedBlocks, ColumnPosition, DropColumns, Input, ListedPlayer,
-    MAX_CHANGED_BLOCKS, MoveAnswer, MoveRefusal, MoveTo, OtherPlayer, Place, PlayerList, Positions,
-    Vector, Welcome, move_answer, server_message,
+    BlockPosition, ChangedBlock, ChangedBlocks, ColumnPosition, Craft, DropColumns, Input,
+    ListedPlayer, MAX_CHANGED_BLOCKS, MoveAnswer, MoveRefusal, MoveTo, OtherPlayer, Place,
+    PlayerList, Positions, Vector, Welcome, move_answer, server_message,
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -27,10 +27,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::clock::WorldClock;
 use crate::saving::{self, Changes, PlayerState, Saver, Unsaved};
 use crate::world::{ColumnPos, World};
-use crate::{Config, encode, log};
+use crate::{CatalogText, Config, encode, log};
 
-const ITEMS: &str = include_str!("../../../data/items.toml");
-const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
 const BUILDING: &str = include_str!("../../../data/building.toml");
@@ -82,15 +80,6 @@ pub struct Accepted {
 pub enum PlayerRequest {
     Input(Input),
     MoveTo(MoveTo),
-}
-
-/// The built-in catalog.
-///
-/// # Panics
-///
-/// If the files in `data/`, which are built in, are invalid.
-pub fn catalog() -> Catalog {
-    Catalog::parse(ITEMS, RECIPES).expect("the catalog is valid")
 }
 
 /// The built-in rules for building.
@@ -179,26 +168,31 @@ struct Simulation {
 impl Simulation {
     /// # Panics
     ///
-    /// If the files in `data/`, which are built in, are invalid.
+    /// If the catalog or another file in `data/`, which is built in, is invalid.
     fn new(config: Config, joins: Receiver<Join>) -> Self {
-        let catalog = catalog();
-        let (seed, numbers, known, readers, saver) = match config.world {
+        let (text, seed, numbers, known, readers, saver) = match config.world {
             Some(file) => {
                 let saver = Saver::start(file.writer);
                 (
+                    file.catalog,
                     file.seed,
-                    file.numbers,
+                    Some(file.numbers),
                     file.players,
                     file.readers,
                     Some(saver),
                 )
             }
             None => {
-                let mut numbers = ItemNumbers::default();
-                (numbers.extend(&catalog)).expect("the catalog fits the numbers");
-                (config.seed, numbers, HashMap::new(), Vec::new(), None)
+                let text = config.catalog;
+                (text, config.seed, None, HashMap::new(), Vec::new(), None)
             }
         };
+        let catalog = text.parse().expect("the catalog is valid");
+        let numbers = numbers.unwrap_or_else(|| {
+            let mut numbers = ItemNumbers::default();
+            (numbers.extend(&catalog)).expect("the catalog fits the numbers");
+            numbers
+        });
         let worldgen =
             worldgen::Settings::parse(WORLDGEN, &catalog).expect("the world settings are valid");
         let generator = WorldGenerator::new(seed, &worldgen, &numbers)
@@ -216,11 +210,12 @@ impl Simulation {
             velocity: [0.0; 3],
             on_ground: true,
         };
+        let CatalogText { items, recipes } = text;
         let welcome = Welcome {
             player_id: 0,
             spawn: Some(vector(spawn.position)),
-            items: ITEMS.to_owned(),
-            recipes: RECIPES.to_owned(),
+            items,
+            recipes,
             movement: MOVEMENT.to_owned(),
             item_numbers: (numbers.entries())
                 .map(|(number, id)| (number.into(), id.to_owned()))
@@ -375,13 +370,14 @@ impl Simulation {
         self.players[index].skip_inputs();
     }
 
-    /// Digs or places a block, if that is allowed. Otherwise nothing changes.
+    /// Digs or places a block or crafts, if that is allowed. Otherwise nothing changes.
     fn act(&mut self, index: usize, action: Option<Action>) {
         // Only an input that goes on with it brings this back.
         let digging = self.players[index].digging.take();
         match action {
             Some(Action::Dig(block)) => self.dig(index, block, digging),
             Some(Action::Place(place)) => self.place(index, place),
+            Some(Action::Craft(craft)) => self.craft(index, craft),
             None => {}
         }
     }
@@ -444,6 +440,19 @@ impl Simulation {
         if player.inventory.take(&one).is_ok() {
             player.needs_inventory = true;
             self.change_block(place, block);
+        }
+    }
+
+    fn craft(&mut self, index: usize, Craft { recipe, times }: Craft) {
+        let recipe = usize::try_from(recipe)
+            .ok()
+            .and_then(|recipe| self.catalog.recipes().get(recipe));
+        let (Some(recipe), Some(times)) = (recipe, NonZeroU32::new(times)) else {
+            return;
+        };
+        let player = &mut self.players[index];
+        if (player.inventory.craft(&self.catalog, recipe, times)).is_ok() {
+            player.needs_inventory = true;
         }
     }
 
@@ -1703,6 +1712,14 @@ mod tests {
             self.simulation.numbers.number(id).unwrap()
         }
 
+        /// Crafts the first recipe for an item.
+        fn craft(&self, output: &str, times: u32) -> Option<Action> {
+            let mut recipes = self.simulation.catalog.recipes().iter();
+            let recipe = recipes.position(|recipe| recipe.output.item == output);
+            let recipe = recipe.unwrap() as u32;
+            Some(Action::Craft(Craft { recipe, times }))
+        }
+
         /// Runs one input and returns whether it changed the block.
         fn act(&mut self, client: &mut Client, input: Input, pos: BlockPos) -> bool {
             let before = self.block(pos);
@@ -1869,7 +1886,11 @@ mod tests {
             action: dig(beside(ground, 0, -1, 0)),
             ..DOWN
         };
-        for interruption in [DOWN, away, other] {
+        let crafts = Input {
+            action: game.craft("planks", 1),
+            ..DOWN
+        };
+        for interruption in [DOWN, away, other, crafts] {
             for _ in 0..9 {
                 assert!(!game.act(&mut client, digs, ground));
             }
@@ -2621,6 +2642,115 @@ mod tests {
     }
 
     #[test]
+    fn crafting_takes_the_inputs_and_gives_the_output_and_is_told_and_saved() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        let (mut ann, ben) = (game.join("Ann"), game.join("Ben"));
+        for client in [&ann, &ben] {
+            game.give(client, &[("ore", 9), ("coal", 5), ("wood", 1)]);
+        }
+        // What was given is told now, and not together with what is made.
+        game.simulation.step();
+        let made = [("coal", 1), ("metal_block", 8), ("ore", 1), ("wood", 1)];
+        let made = made.map(|(id, count)| (id.to_owned(), count));
+
+        // Also where nothing is in reach.
+        let action = game.craft("metal_block", 2);
+        ann.send(Input {
+            action,
+            ..NORTH_EAST
+        });
+        game.simulation.step();
+
+        assert_eq!(game.carried(&ann), made);
+        ann.read();
+        let number = u32::from(game.number("metal_block"));
+        assert_eq!(ann.inventory[&number], 8);
+        assert_eq!(game.carried(&ben).len(), 3);
+        assert_eq!(game.carried(&ben)[1], ("ore".to_owned(), 9));
+        // A save starts at most this much later.
+        (0..=STEPS_PER_SAVE).for_each(|_| game.simulation.step());
+        game.wait_until_saved();
+        game.kill();
+        let mut game = Game::open(&path);
+        let ann = game.join("Ann");
+        assert_eq!(game.carried(&ann), made);
+    }
+
+    #[test]
+    fn crafts_that_are_not_allowed_change_nothing() {
+        let mut catalog = CatalogText::default();
+        catalog.items += "[[item]]\nid = \"old\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"\n\
+                          retired = true\n";
+        catalog.recipes += "[[recipe]]\noutput = { item = \"old\", count = 1 }\n\
+                            inputs = { wood = 1 }\n";
+        let mut game = Game::with(Config {
+            catalog,
+            ..Config::default()
+        });
+        let mut client = game.join("Ann");
+        let recipes = game.simulation.catalog.recipes().len() as u32;
+        let craft = |recipe, times| Some(Action::Craft(Craft { recipe, times }));
+        let plain = [("wood", 5), ("stone", 7)];
+        // Planks need room for three more items each time.
+        let full = [("wood", 5), ("dirt", 993)];
+        let tries = [
+            (&plain[..], game.craft("planks", 0)),
+            (&plain, game.craft("planks", 6)),
+            (&plain, game.craft("stone_brick", 2)),
+            (&plain, game.craft("glass", 1)),
+            (&plain, game.craft("old", 1)),
+            // In 32 bits, these would cost nothing or make few.
+            (&plain, game.craft("stone_brick", 1 << 30)),
+            (&plain, game.craft("planks", 1 << 30)),
+            (&plain, game.craft("planks", u32::MAX)),
+            (&plain, craft(recipes, 1)),
+            (&plain, craft(1 << 16, 1)),
+            (&plain, craft(u32::MAX, 1)),
+            (&full, game.craft("planks", 1)),
+            (&full, game.craft("planks", 5)),
+        ];
+        for (index, (items, action)) in tries.into_iter().enumerate() {
+            game.give(&client, items);
+            let before = game.carried(&client);
+            for _ in 0..3 {
+                client.send(Input { action, ..DOWN });
+                game.simulation.step();
+            }
+            assert_eq!(game.carried(&client), before, "{index}");
+            client.read();
+        }
+        // The player is still connected, and what is allowed works.
+        game.give(&client, &full[..1]);
+        let action = game.craft("planks", 5);
+        client.send(Input { action, ..DOWN });
+        game.simulation.step();
+        assert_eq!(game.carried(&client), [("planks".to_owned(), 20)]);
+    }
+
+    /// The same stock with a quarter of each item turned back into what it is made of. Crafting
+    /// never changes this.
+    fn uncrafted(game: &Game, stock: &Stock) -> Stock {
+        let mut raw = Stock::default();
+        let recipes = game.simulation.catalog.recipes();
+        for (id, count) in &stock.0 {
+            let mut add = |id: &str, count| *raw.0.entry(id.to_owned()).or_default() += count;
+            let Some(recipe) = recipes.iter().find(|recipe| recipe.output.item == *id) else {
+                add(id, 4 * count);
+                continue;
+            };
+            let made = i64::from(recipe.output.count.get());
+            assert_eq!(4 % made, 0, "{id}");
+            for (input, needed) in &recipe.inputs {
+                add(input, count * i64::from(needed.get()) * 4 / made);
+            }
+        }
+        raw.0.retain(|_, count| *count != 0);
+        raw
+    }
+
+    #[test]
     fn whatever_players_do_no_item_is_created_or_lost() {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
@@ -2641,9 +2771,13 @@ mod tests {
         );
         game.give(&clients[1], &[("dirt", 995)]);
         game.give(&clients[2], &[("glass", 1500)]);
-        let start = game.stock();
+        let supplies = ["wood", "stone", "ore", "fiber", "coal"].map(|id| (id, 90));
+        game.give(&clients[3], &supplies);
+        let mut stock = game.stock();
+        let start = uncrafted(&game, &stock);
+        let recipes = game.simulation.catalog.recipes().len() as u32;
         let mut plans = [(DOWN, 0); 4];
-        let (mut dug, mut placed) = (0, 0);
+        let (mut dug, mut placed, mut crafted) = (0, 0, 0);
         for round in 0..6 {
             for _ in 0..500 {
                 for (client, (input, left)) in clients.iter_mut().zip(&mut plans) {
@@ -2685,7 +2819,11 @@ mod tests {
                     input.action = match below(20) {
                         0 => anywhere.and_then(dig),
                         1 => anywhere.and_then(|pos| place(item, pos)),
-                        2 => None,
+                        2 if below(2) == 0 => None,
+                        2 => Some(Action::Craft(Craft {
+                            recipe: below(recipes + 1),
+                            times: [0, 1, 1, 2, 3, 1 << 30, u32::MAX][below(7) as usize],
+                        })),
                         3..6 => (target.and_then(|target| target.in_front()))
                             .and_then(|pos| place(item, pos)),
                         _ => target.and_then(|target| dig(target.block)),
@@ -2712,7 +2850,10 @@ mod tests {
                 let is_counted = x.abs_diff(center.x) <= 2 && z.abs_diff(center.z) <= 2;
                 assert!(is_counted, "{pos:?} is not counted");
             }
-            assert_eq!(game.stock(), start, "{round}");
+            let now = game.stock();
+            assert_eq!(uncrafted(&game, &now), start, "{round}");
+            crafted += u32::from(now != stock);
+            stock = now;
             for client in &mut clients {
                 game.load(client);
                 game.assert_knows_everything(client);
@@ -2736,7 +2877,8 @@ mod tests {
                 1 => {
                     game.kill();
                     game = Game::open(&path);
-                    assert_eq!(game.stock(), start, "after a kill");
+                    stock = game.stock();
+                    assert_eq!(uncrafted(&game, &stock), start, "after a kill");
                     clients = names.map(|name| game.join(name));
                 }
                 _ => {}
@@ -2750,5 +2892,6 @@ mod tests {
             }
         }
         assert!(dug > 20 && placed > 20, "{dug} {placed}");
+        assert!(crafted > 2, "{crafted}");
     }
 }

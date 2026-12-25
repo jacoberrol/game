@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use game_core::movement::Input;
+use game_proto::Craft;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -23,6 +24,7 @@ use crate::flight::Flight;
 use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::light::Daylight;
+use crate::menu::Menu;
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::render::{Gpu, Highlight, Scene};
@@ -117,7 +119,7 @@ impl ApplicationHandler for App {
                 let pressed = state == ElementState::Pressed;
                 if game.controls.captured {
                     game.controls.mouse(button, pressed);
-                } else if pressed && !for_overlay {
+                } else if pressed && !for_overlay && game.menu.is_none() {
                     // This click only gives the mouse to the game.
                     game.capture_mouse();
                 }
@@ -131,27 +133,30 @@ impl ApplicationHandler for App {
             // Repeats of a held key would press it again after switching the camera.
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
-                    if key == KeyCode::Escape {
-                        game.release_mouse();
-                    } else if key == KeyCode::KeyM {
-                        if event.state.is_pressed() {
-                            game.audio.toggle();
+                    let typing =
+                        (game.menu.as_ref()).map(|_| Menu::is_typing(game.egui_input.egui_ctx()));
+                    let pressed = event.state.is_pressed();
+                    match use_of(key, pressed, typing, game.controls.captured) {
+                        KeyUse::Nothing => {}
+                        KeyUse::OpenMenu => game.open_menu(),
+                        KeyUse::CloseMenu => game.close_menu(),
+                        KeyUse::FreeMouse => game.release_mouse(),
+                        KeyUse::Sound => game.audio.toggle(),
+                        KeyUse::Fly => {
+                            // Before that, the camera is not at the player's eyes yet.
+                            if game.session.game_mut().is_some()
+                                && game.flight.toggle(&game.camera, &mut game.controls)
+                            {
+                                let place = game.camera.position;
+                                game.session.move_to(place, Instant::now());
+                            }
                         }
-                    } else if key == KeyCode::KeyF
-                        && event.state.is_pressed()
-                        // Before that, the camera is not at the player's eyes yet.
-                        && game.session.game_mut().is_some()
-                    {
-                        if game.flight.toggle(&game.camera, &mut game.controls) {
-                            let place = game.camera.position;
-                            game.session.move_to(place, Instant::now());
+                        KeyUse::Choose(place) => {
+                            if game.bar.choose(place) {
+                                game.hear(vec![Noise::own(Sound::Choose)]);
+                            }
                         }
-                    } else if let Some(place) = place_of(key).filter(|_| game.controls.captured) {
-                        if event.state.is_pressed() && game.bar.choose(place) {
-                            game.hear(vec![Noise::own(Sound::Choose)]);
-                        }
-                    } else {
-                        game.controls.key(key, event.state.is_pressed());
+                        KeyUse::Move => game.controls.key(key, pressed),
                     }
                 }
             }
@@ -188,6 +193,8 @@ struct GameWindow {
     flight: Flight,
     bar: Bar,
     audio: Audio,
+    /// While it is open. Then the mouse is free.
+    menu: Option<Menu>,
     /// Of the items in the current game, once there is one.
     icons: Option<Icons>,
     /// When to try again to draw the window, if that failed.
@@ -248,6 +255,7 @@ impl GameWindow {
             flight: Flight::new(solo, Instant::now()),
             bar: Bar::default(),
             audio: Audio::start(),
+            menu: None,
             icons: None,
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
@@ -300,6 +308,22 @@ impl GameWindow {
         }
     }
 
+    /// Opens the menu, unless the player flies or is in no game yet. Then the player stops.
+    fn open_menu(&mut self) {
+        if !self.flight.is_on()
+            && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
+        {
+            let search = String::new();
+            self.menu = Some(Menu::new(icons, &game.catalog, &game.inventory, search));
+            self.release_mouse();
+        }
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.capture_mouse();
+    }
+
     /// Takes in news from the server and moves the player. Returns when to do so again.
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
@@ -311,6 +335,12 @@ impl GameWindow {
                 if let Some(old) = self.icons.replace(icons) {
                     renderer.free_texture(&old.texture);
                 }
+                // The items, recipes and pictures can be others now.
+                self.controls.craft = None;
+                if let (Some(menu), Some(icons)) = (&mut self.menu, &self.icons) {
+                    let search = std::mem::take(&mut menu.search);
+                    *menu = Menu::new(icons, &game.catalog, &game.inventory, search);
+                }
             }
         }
         if let Some(moved) = self.session.take_moved(now) {
@@ -319,6 +349,9 @@ impl GameWindow {
         let mut item = None;
         if let Some(game) = self.session.game_mut() {
             self.bar.update(&game.catalog, &game.inventory);
+            if let (Some(menu), Some(icons)) = (&mut self.menu, &self.icons) {
+                menu.follow(icons, &game.catalog, &game.inventory);
+            }
             item = (self.bar.item()).and_then(|item| game.numbers.number(item));
         }
         if let Some(look) = self.session.take_first_look() {
@@ -406,7 +439,8 @@ impl GameWindow {
                 let in_air = game.is_in_air(feet);
                 players.extend(self.flight.body(look, feet, in_air, now));
             }
-            if let (false, Some(icons)) = (self.flight.is_on(), &self.icons) {
+            if let (false, Some(icons)) = (self.flight.is_on() || self.menu.is_some(), &self.icons)
+            {
                 let eye = self.camera.position.as_dvec3();
                 let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());
                 let target = game.target(eye, yaw, pitch).map(|target| target.block);
@@ -422,6 +456,8 @@ impl GameWindow {
                     &game.catalog,
                     &game.inventory,
                     progress,
+                    &game.notices,
+                    now,
                 ));
             }
         }
@@ -442,14 +478,18 @@ impl GameWindow {
             &mut encoder,
             &frame.texture,
             self.egui_input.take_egui_input(&self.window),
-            &Contents {
+            &mut Contents {
                 camera: &self.camera,
                 status,
                 message: self.session.message(now).as_ref(),
                 names: &names,
                 hud: hud.as_ref(),
+                menu: self.menu.as_mut(),
             },
         );
+        if let Some(craft) = self.menu.as_mut().and_then(Menu::take_craft) {
+            self.controls.craft = Some(craft);
+        }
         // egui shows the cursor when it changes it, so leave it alone while it is captured.
         if !self.controls.captured {
             self.egui_input
@@ -462,6 +502,43 @@ impl GameWindow {
             self.configure_surface();
         }
         Ok(true)
+    }
+}
+
+/// What to do when a key is pressed or let go.
+#[derive(Debug, PartialEq)]
+enum KeyUse {
+    Nothing,
+    OpenMenu,
+    CloseMenu,
+    FreeMouse,
+    Sound,
+    Fly,
+    /// A place in the bar.
+    Choose(usize),
+    /// For [`Controls::key`].
+    Move,
+}
+
+/// `typing` is whether the player types in the menu, or `None` while it is closed.
+fn use_of(key: KeyCode, pressed: bool, typing: Option<bool>, captured: bool) -> KeyUse {
+    if let Some(is_typing) = typing {
+        // Everything else is for the menu itself.
+        let closes = key == KeyCode::Escape || (key == KeyCode::KeyE && !is_typing);
+        return if closes && pressed {
+            KeyUse::CloseMenu
+        } else {
+            KeyUse::Nothing
+        };
+    }
+    match key {
+        // Letting go of the key that closed the menu must not free the mouse again.
+        _ if !pressed => KeyUse::Move,
+        KeyCode::KeyE => KeyUse::OpenMenu,
+        KeyCode::Escape => KeyUse::FreeMouse,
+        KeyCode::KeyM => KeyUse::Sound,
+        KeyCode::KeyF => KeyUse::Fly,
+        _ => (place_of(key).filter(|_| captured)).map_or(KeyUse::Move, KeyUse::Choose),
     }
 }
 
@@ -488,6 +565,8 @@ pub struct Controls {
     /// The same as `tapped` for the buttons that dig and place.
     dig_tapped: bool,
     place_tapped: bool,
+    /// What the player chose in the menu since the last tick.
+    craft: Option<Craft>,
     /// What the wheel turned that is not a whole place yet.
     turned: f64,
 }
@@ -505,6 +584,7 @@ impl Controls {
     fn forget_taps(&mut self) {
         self.tapped.clear();
         (self.dig_tapped, self.place_tapped) = (false, false);
+        self.craft = None;
     }
 
     fn mouse(&mut self, button: MouseButton, pressed: bool) {
@@ -535,6 +615,7 @@ impl Controls {
         Hands {
             dig: self.digging || self.dig_tapped,
             place: item.filter(|_| self.place_tapped),
+            craft: self.craft,
         }
     }
 
@@ -628,6 +709,49 @@ mod tests {
     }
 
     #[test]
+    fn keys_do_nothing_else_while_the_menu_is_open() {
+        use KeyCode::*;
+        let all = [Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit9];
+        let uses = |typing, pressed| {
+            let use_of = |key| use_of(key, pressed, typing, typing.is_none());
+            (all.map(use_of).into_iter())
+                .zip(all)
+                .filter(|(what, _)| *what != KeyUse::Nothing)
+                .collect::<Vec<_>>()
+        };
+        let closes = |key| (KeyUse::CloseMenu, key);
+        assert_eq!(uses(Some(true), true), [closes(Escape)]);
+        assert_eq!(uses(Some(false), true), [closes(Escape), closes(KeyE)]);
+        for typing in [true, false] {
+            assert_eq!(uses(Some(typing), false), []);
+        }
+
+        let closed = uses(None, true);
+        assert_eq!(closed[1], (KeyUse::OpenMenu, KeyE));
+        assert_eq!(closed[3], (KeyUse::Sound, KeyM));
+        assert_eq!(closed[7], (KeyUse::Choose(8), Digit9));
+        // Otherwise, letting go of Escape after closing the menu would free the mouse.
+        assert!((uses(None, false).iter()).all(|(what, _)| *what == KeyUse::Move));
+    }
+
+    #[test]
+    fn a_choice_in_the_menu_is_made_once_and_also_after_closing_it() {
+        let craft = Craft {
+            recipe: 2,
+            times: 3,
+        };
+        let mut controls = Controls {
+            craft: Some(craft),
+            ..Controls::default()
+        };
+        // Closing the menu gives the mouse back to the game.
+        controls.captured = true;
+        assert_eq!(controls.hands(None).craft, Some(craft));
+        controls.forget_taps();
+        assert_eq!(controls.hands(None), Hands::default());
+    }
+
+    #[test]
     fn buttons_dig_and_place_only_while_the_mouse_is_captured() {
         let mut controls = Controls::default();
         controls.mouse(MouseButton::Left, true);
@@ -640,14 +764,15 @@ mod tests {
         let both = Hands {
             dig: true,
             place: Some(3),
+            craft: None,
         };
         assert_eq!(controls.hands(Some(3)), both);
         assert_eq!(controls.hands(None).place, None);
         // Digging goes on, and placing happens once for each click.
         controls.forget_taps();
         let digs = Hands {
-            dig: true,
             place: None,
+            ..both
         };
         assert_eq!(controls.hands(Some(3)), digs);
         controls.mouse(MouseButton::Left, false);

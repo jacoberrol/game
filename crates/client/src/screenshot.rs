@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use game_core::building::{self, BlockRules};
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
@@ -23,6 +23,8 @@ use crate::figure::Figure;
 use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::light::Daylight;
+use crate::menu::Menu;
+use crate::notices::Notices;
 use crate::overlay::{self, Contents, Name};
 use crate::people::PEOPLE;
 use crate::pose::Walk;
@@ -108,6 +110,31 @@ pub struct Options {
     /// Show what a player sees while building, with a block that is dug this far, from 0 to 1
     #[arg(long, value_name = "PART", requires = "screenshot")]
     building: Option<f32>,
+    /// Show the menu for crafting, with this text in the search field
+    #[arg(long, value_name = "SEARCH", requires = "building", num_args = 0..=1,
+        default_missing_value = "")]
+    menu: Option<String>,
+    /// Add this many made-up recipes to the menu
+    #[arg(long, value_name = "COUNT", requires = "menu", default_value_t = 0)]
+    recipes: u32,
+    /// Scroll the recipes in the menu down by this many points
+    #[arg(long, value_name = "POINTS", requires = "menu", default_value_t = 0.0)]
+    scroll: f32,
+    /// Put the pointer here, in points from the top left, such as 930,175
+    #[arg(
+        long,
+        value_name = "X,Y",
+        requires = "menu",
+        value_delimiter = ',',
+        num_args = 1
+    )]
+    pointer: Option<Vec<f32>>,
+    /// Let the player carry as much as possible
+    #[arg(long, requires = "building")]
+    full: bool,
+    /// Show that this many kinds of items were just picked up
+    #[arg(long, value_name = "COUNT", requires = "building", default_value_t = 0)]
+    pickups: usize,
     /// Look from this place while building, such as 1004.6,61.7,1061.2
     #[arg(
         long,
@@ -178,6 +205,9 @@ enum Motion {
 
 pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let mut studio = Studio::new(options)?;
+    if let Some(search) = &options.menu {
+        studio.use_menu(search, options)?;
+    }
     let Some(motion) = options.motion else {
         return write(path, &studio.draw()?);
     };
@@ -227,6 +257,9 @@ struct Studio {
     /// Shown above the players, if any.
     name: Option<&'static str>,
     hud: Option<Hud>,
+    menu: Option<Menu>,
+    /// What the pointer does in the next picture.
+    events: Vec<egui::Event>,
     /// Pixels for each point of the overlay.
     scale: f32,
 }
@@ -253,7 +286,8 @@ impl Studio {
             mapped_at_creation: false,
         });
 
-        let catalog = Catalog::parse(ITEMS, RECIPES)?;
+        let (items, recipes) = with_more_recipes(options.recipes);
+        let catalog = Catalog::parse(&items, &recipes)?;
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog)?;
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog)?;
@@ -261,7 +295,7 @@ impl Studio {
         let entries = numbers
             .entries()
             .map(|(number, id)| (number, id.to_owned()));
-        let world = World::parse(ITEMS, RECIPES, MOVEMENT, entries)?;
+        let world = World::parse(&items, &recipes, MOVEMENT, entries)?;
 
         let spawn = generator.spawn();
         let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
@@ -343,9 +377,10 @@ impl Studio {
         scene.start_world(&gpu, &world.materials);
         let mut overlay =
             egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default());
-        let mut hud = None;
+        let (mut hud, mut menu) = (None, None);
         if let Some(progress) = options.building {
             let settings = building::Settings::parse(BUILDING)?;
+            let limit = settings.carry_limit();
             let rules = BlockRules::new(settings, &catalog, &numbers);
             let eye = camera.position.as_dvec3().to_array();
             let (yaw, pitch) = (camera.yaw.into(), camera.pitch.into());
@@ -355,13 +390,30 @@ impl Studio {
             let icons = Icons::new(&gpu, &scene, &mut overlay, &catalog);
             // Nothing is dug where nothing is looked at.
             let progress = target.and((progress > 0.0).then_some(progress));
-            hud = Some(sample_hud(&catalog, &icons, progress));
+            let mut notices = Notices::default();
+            let now = Instant::now();
+            let raw = catalog.items().iter().filter(|item| item.raw).rev();
+            for (item, count) in raw.zip([2, 12, 1, 3, 40]).take(options.pickups) {
+                let picked_up = Inventory::with_items(limit, [(item.id.clone(), count)]);
+                let picked_up = picked_up.expect("the counts are small");
+                notices.carries(&Inventory::new(limit), &picked_up, |_| false, now);
+            }
+            if options.full {
+                notices.is_full(now);
+            }
+            hud = Some(sample_hud(&catalog, &icons, progress, &notices));
+            menu = options.menu.as_ref().map(|search| {
+                let inventory = sample_inventory(&catalog, limit, options.full);
+                Menu::new(&icons, &catalog, &inventory, search.clone())
+            });
         }
         Ok(Self {
             scene,
             context: egui::Context::default(),
             overlay,
             hud,
+            menu,
+            events: Vec::new(),
             scale: options.scale,
             gpu,
             target,
@@ -372,6 +424,39 @@ impl Studio {
             players,
             name,
         })
+    }
+
+    /// Brings the menu into the state to show.
+    fn use_menu(&mut self, search: &str, options: &Options) -> Result<(), Box<dyn Error>> {
+        if !search.is_empty() {
+            let field = Menu::search_field();
+            (self.context).memory_mut(|memory| memory.request_focus(field));
+        }
+        // How far there is to scroll is only known after drawing once.
+        self.draw()?;
+        if options.scroll != 0.0 {
+            let size = egui::vec2(SIZE.width as f32, SIZE.height as f32) / self.scale;
+            let over_recipes = (size * egui::vec2(0.6, 0.7)).to_pos2();
+            self.events = vec![
+                egui::Event::PointerMoved(over_recipes),
+                egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -options.scroll),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ];
+            // Scrolling takes a while.
+            for _ in 0..30 {
+                self.draw()?;
+            }
+        }
+        if let Some(&[x, y]) = options.pointer.as_deref() {
+            self.events = vec![egui::Event::PointerMoved(egui::pos2(x, y))];
+            self.draw()?;
+        }
+        Ok(())
     }
 
     /// Draws the scene and returns its pixels as sRGB with alpha.
@@ -410,6 +495,7 @@ impl Studio {
         );
         let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32) / self.scale;
         let mut input = egui::RawInput {
+            events: std::mem::take(&mut self.events),
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
             ..Default::default()
         };
@@ -422,12 +508,13 @@ impl Studio {
             &mut encoder,
             target,
             input,
-            &Contents {
+            &mut Contents {
                 camera,
                 status: Vec::new(),
                 message: None,
                 names: &names.collect::<Vec<_>>(),
                 hud: self.hud.as_ref(),
+                menu: self.menu.as_mut(),
             },
         );
         encoder.copy_texture_to_buffer(
@@ -454,7 +541,7 @@ impl Studio {
 }
 
 /// A bar full of made-up counts of what can be placed and got back.
-fn sample_hud(catalog: &Catalog, icons: &Icons, progress: Option<f32>) -> Hud {
+fn sample_hud(catalog: &Catalog, icons: &Icons, progress: Option<f32>, notices: &Notices) -> Hud {
     let counts = [64, 7, 120, 23, 5, 212, 48, 16, 999];
     let built = catalog.items().iter().filter(|item| {
         (item.block.as_ref().and_then(|block| block.dig.as_ref()))
@@ -465,7 +552,51 @@ fn sample_hud(catalog: &Catalog, icons: &Icons, progress: Option<f32>) -> Hud {
     let mut bar = Bar::default();
     bar.update(catalog, &inventory);
     bar.choose(2);
-    Hud::new(&bar, icons, catalog, &inventory, progress)
+    let now = Instant::now();
+    Hud::new(&bar, icons, catalog, &inventory, progress, notices, now)
+}
+
+/// Enough to make some things and not others. With `full`, there is no room for more.
+fn sample_inventory(catalog: &Catalog, limit: u32, full: bool) -> Inventory {
+    let counts = [34, 52, 13, 3, 9, 23, 7];
+    let gathered = catalog.items().iter().take(counts.len());
+    let made = catalog.recipes().iter().step_by(2).take(4);
+    let mut items: Vec<_> = (gathered.map(|item| item.id.clone()).zip(counts))
+        .chain((made.map(|recipe| recipe.output.item.clone())).zip([64, 16, 28, 5]))
+        .collect();
+    if full {
+        let total: u32 = items.iter().map(|(_, count)| count).sum();
+        items[6].1 += limit - total;
+    }
+    Inventory::with_items(limit, items).expect("the counts are small")
+}
+
+/// The text of the items and recipes, with some that are made up.
+fn with_more_recipes(count: u32) -> (String, String) {
+    let (mut items, mut recipes) = (ITEMS.to_owned(), RECIPES.to_owned());
+    let kinds = [
+        "Bench",
+        "Fence",
+        "Curtain with a very long name",
+        "Shelf",
+        "Vase",
+    ];
+    for number in 1..=count {
+        let kind = kinds[number as usize % kinds.len()];
+        let category = ["furniture", "garden", "building"][number as usize % 3];
+        items += &format!(
+            "[[item]]\nid = \"sample_{number}\"\nname = \"{kind} {number}\"\n\
+             category = \"{category}\"\ntexture = \"none\"\n"
+        );
+        recipes += &format!(
+            "[[recipe]]\noutput = {{ item = \"sample_{number}\", count = {} }}\n\
+             inputs = {{ wood = {}, stone = {} }}\n",
+            number % 4 + 1,
+            number % 50 + 1,
+            number * 7 % 60 + 1
+        );
+    }
+    (items, recipes)
 }
 
 /// Twelve people on three steps: from the front, the side and the back.
