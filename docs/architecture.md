@@ -189,6 +189,13 @@ Catalog changes take effect when the server restarts.
 - Each player has a short queue of outgoing messages. While it is full, position updates are
   skipped, and chunks, drops, changed blocks, inventories and player lists wait until there is
   room.
+- Changes go out only when the queue also has room for the positions after them. Otherwise
+  constant building nearby would take every place, and a slow player would get no positions.
+- **Land waits for the connection,** because positions wait behind all land that is on its way, and
+  the network can hold many seconds of it. After land, the server sends a WebSocket ping. The pong
+  tells when the land has arrived, and only as much follows as arrives in 0.2 s more than the
+  fastest pong took. One column may always follow. A player who answers no pings gets no more
+  land, and after 10 seconds counts as gone. `crates/server/src/pace.rs` decides this.
 - **Digging and placing are part of an input,** so they run in order with walking and looking, and
   no faster than real time. They act before the input moves the player.
 - **A door does not close while a player is in any part of it.** The client does not open or close
@@ -311,11 +318,16 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 | 1008 | Broken protocol rule, such as a missing hello, a bad name or a version mismatch. Also when someone else joins with the same name |
 | 1009 | Message too large |
 
-- A player whose connection takes more than 10 seconds to accept one message is disconnected.
+- A player whose connection takes more than 10 seconds to accept one message, or to deliver land, is
+  disconnected.
 - Neither side sends keepalives. Inputs and position updates keep a joined player's
-  connection busy.
+  connection busy. The server's pings only measure when land has arrived.
 - With 20 bots walking near each other, each received about 1 MB when joining and then
   14 kB/s.
+- With 100 ms of delay, jitter and 5 Mbit/s, a player among 19 others who walk and build got
+  positions at least every 0.13 s, and no prediction was wrong. At 256 kbit/s, land took 45 s to
+  arrive, and until then positions came at least every 0.6 s and were 0.7 s old. The tests are in
+  `crates/client/src/session/tests/slow_line.rs`.
 
 **Why not gRPC:** VMs on exe.dev have no public IP, and traffic arrives through an HTTPS
 proxy. That proxy forwards HTTP/1.1 only, and gRPC needs HTTP/2. A WebSocket through the

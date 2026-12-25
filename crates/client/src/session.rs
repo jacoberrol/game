@@ -773,6 +773,9 @@ mod tests {
     use crate::world::tests::{BUILDING, ITEMS, MOVEMENT, RECIPES};
     use prost::Message as _;
 
+    mod slow_line;
+    mod tls;
+
     const CLOCK: &str = include_str!("../../../data/clock.toml");
 
     /// Half of the added round trip.
@@ -793,6 +796,23 @@ mod tests {
         address
     }
 
+    /// What is between a player and the server, the same in both directions.
+    #[derive(Clone, Copy)]
+    struct Line {
+        delay: Duration,
+        /// The most that is added to the delay. It changes all the time, always in the same way.
+        variation: Duration,
+        /// `None` if there is no limit.
+        bytes_per_second: Option<u32>,
+    }
+
+    impl Line {
+        /// The most that one step of the line passes on, about one packet.
+        const PACKET: usize = 1024;
+        /// Packets that wait in the line, as in a router. After that, the sender has to wait.
+        const WAITING: usize = 64;
+    }
+
     /// Passes everything on to the server `DELAY` later, plus up to `variation`. Aborting it
     /// cuts all connections.
     fn start_relay(
@@ -800,6 +820,17 @@ mod tests {
         server: SocketAddr,
         variation: Duration,
     ) -> JoinHandle<()> {
+        let line = Line {
+            delay: DELAY,
+            variation,
+            bytes_per_second: None,
+        };
+        start_line(listener, server, line)
+    }
+
+    /// Puts a line between the players who connect and the server. Aborting it cuts all
+    /// connections.
+    fn start_line(listener: TcpListener, server: SocketAddr, line: Line) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut connections = JoinSet::new();
             while let Ok((player, _)) = listener.accept().await {
@@ -808,8 +839,8 @@ mod tests {
                 server.set_nodelay(true).unwrap();
                 let (from_player, to_player) = player.into_split();
                 let (from_server, to_server) = server.into_split();
-                connections.spawn(pass_on(from_player, to_server, variation));
-                connections.spawn(pass_on(from_server, to_player, variation));
+                connections.spawn(pass_on(from_player, to_server, line));
+                connections.spawn(pass_on(from_server, to_player, line));
             }
         })
     }
@@ -817,18 +848,29 @@ mod tests {
     async fn pass_on(
         mut from: impl AsyncRead + Unpin,
         mut to: impl AsyncWrite + Unpin,
-        variation: Duration,
+        line: Line,
     ) {
-        let (queue, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let (size, places) = match line.bytes_per_second {
+            Some(_) => (Line::PACKET, Line::WAITING),
+            None => (64 * 1024, tokio::sync::Semaphore::MAX_PERMITS),
+        };
+        let (queue, mut waiting) = tokio::sync::mpsc::channel(places);
         let read = async move {
-            let mut bytes = vec![0; 64 * 1024];
+            let mut bytes = vec![0; size];
             // Any numbers that look random will do.
             let mut random = 1_u32;
+            let mut free_at = tokio::time::Instant::now();
             while let Ok(count @ 1..) = from.read(&mut bytes).await {
                 random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let extra = variation * (random >> 24) / 255;
-                let due = tokio::time::Instant::now() + DELAY + extra;
-                queue.send((due, bytes[..count].to_vec())).unwrap();
+                let extra = line.variation * (random >> 24) / 255;
+                free_at = free_at.max(tokio::time::Instant::now());
+                if let Some(speed) = line.bytes_per_second {
+                    free_at += Duration::from_secs_f64(count as f64 / f64::from(speed));
+                }
+                let due = free_at + line.delay + extra;
+                if queue.send((due, bytes[..count].to_vec())).await.is_err() {
+                    return;
+                }
             }
         };
         let write = async move {

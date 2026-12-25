@@ -10,8 +10,8 @@ use game_core::position::{BlockPos, ChunkPos};
 use game_core::worldgen::WorldGenerator;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{ChunkColumn, server_message};
-use prost::bytes::Bytes;
 use rusqlite::Connection;
+use tokio_tungstenite::tungstenite::Message as Frame;
 
 use crate::saving::{self, Unsaved};
 use crate::{encode, log};
@@ -74,7 +74,7 @@ struct Column {
     chunks: Vec<Chunk>,
     /// The encoded message that sends this column, shared by all players. `None` after a
     /// change, until someone needs it.
-    message: Option<Bytes>,
+    message: Option<Frame>,
 }
 
 impl Column {
@@ -97,7 +97,7 @@ impl Column {
         Ok(column)
     }
 
-    fn message(&mut self, pos: ColumnPos) -> Bytes {
+    fn message(&mut self, pos: ColumnPos) -> Frame {
         let encoded = || {
             encode(server_message::Message::ChunkColumn(ChunkColumn {
                 x: pos.x,
@@ -188,7 +188,7 @@ impl World {
     }
 
     /// The message that sends a column. If it is not loaded, starts loading it.
-    pub fn message(&mut self, pos: ColumnPos) -> Option<Bytes> {
+    pub fn message(&mut self, pos: ColumnPos) -> Option<Frame> {
         if let Some(column) = self.columns.get_mut(&pos) {
             return Some(column.message(pos));
         }

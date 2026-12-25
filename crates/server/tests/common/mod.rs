@@ -53,10 +53,18 @@ impl Player {
 
     /// The next message, or the code and reason the server closed the connection with.
     pub async fn receive_any(&mut self) -> Result<Received, (u16, String)> {
-        match self.0.next().await.unwrap().unwrap() {
-            Message::Binary(bytes) => Ok(ServerMessage::decode(bytes).unwrap().message.unwrap()),
-            Message::Close(Some(close)) => Err((close.code.into(), close.reason.to_string())),
-            other => panic!("unexpected frame {other:?}"),
+        loop {
+            match self.0.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => {
+                    return Ok(ServerMessage::decode(bytes).unwrap().message.unwrap());
+                }
+                Message::Close(Some(close)) => {
+                    return Err((close.code.into(), close.reason.to_string()));
+                }
+                // The library answers it while reading on.
+                Message::Ping(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
         }
     }
 
