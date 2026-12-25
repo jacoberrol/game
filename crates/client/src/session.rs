@@ -542,6 +542,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn people_walk_around_in_a_solo_world() {
+        let url = crate::solo::start(1, ClockOptions::default()).unwrap();
+        // One of the names that they would use.
+        crate::strollers::start(url.clone(), " Fern ", 3).unwrap();
+        let mut session = Session::new(url, " Fern ".to_owned()).unwrap();
+
+        let positions = |session: &Session| -> HashMap<String, Vec3> {
+            let others = session
+                .game
+                .iter()
+                .flat_map(|game| game.others(Instant::now()));
+            others
+                .map(|(figure, name)| (name.to_owned(), figure.feet))
+                .collect()
+        };
+        let all_here = |session: &Session| positions(session).len() == 3;
+        play_until(&mut session, "three people", all_here).await;
+
+        let before = positions(&session);
+        assert!(!before.contains_key("Fern"), "{before:?}");
+        play_until(&mut session, "everyone walking", |session| {
+            let now = positions(session);
+            before
+                .iter()
+                .all(|(name, at)| now[name].distance(*at) > 1.0)
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strollers_who_lose_the_connection_join_again() {
+        let server = start_server().await;
+        let (listener, address) = listen().await;
+        let relay = start_relay(listener, server, Duration::ZERO);
+        let mut session = join(server, "Player");
+        crate::strollers::start(format!("ws://{address}/play"), "Player", 2).unwrap();
+        let seen = |session: &Session| {
+            (session.game.as_ref()).map_or(0, |game| game.others(Instant::now()).count())
+        };
+        play_until(&mut session, "two people", |session| seen(session) == 2).await;
+
+        relay.abort();
+        play_until(&mut session, "both leaving", |session| seen(session) == 0).await;
+        assert_eq!(session.message(Instant::now()), None);
+
+        let listener = TcpListener::bind(address).await.unwrap();
+        start_relay(listener, server, Duration::ZERO);
+        play_until(&mut session, "both back", |session| seen(session) == 2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_solo_world_is_the_same_as_on_a_server() {
         const SEED: u64 = 2;
         let (listener, address) = listen().await;

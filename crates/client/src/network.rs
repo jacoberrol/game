@@ -196,13 +196,21 @@ async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> 
     }
 }
 
-type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Connects, says hello and waits for the welcome.
+/// Connects and checks the welcome.
 async fn join(
     url: &str,
     name: &str,
 ) -> Result<(Connection, Box<Joined>, UnboundedReceiver<Input>), Problem> {
+    let (connection, welcome) = connect(url, name).await?;
+    let (inputs, queue) = unbounded_channel();
+    let joined = read_welcome(welcome, inputs).map_err(bad_data)?;
+    Ok((connection, Box::new(joined), queue))
+}
+
+/// Connects, says hello and waits for the welcome.
+pub async fn connect(url: &str, name: &str) -> Result<(Connection, Welcome), Problem> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE))
@@ -221,9 +229,7 @@ async fn join(
     let server_message::Message::Welcome(welcome) = next_message(&mut connection).await? else {
         return Err(bad_data("the first message is not a welcome"));
     };
-    let (inputs, queue) = unbounded_channel();
-    let joined = read_welcome(welcome, inputs).map_err(bad_data)?;
-    Ok((connection, Box::new(joined), queue))
+    Ok((connection, welcome))
 }
 
 /// Passes on inputs and events until the connection fails, and returns why.
@@ -276,7 +282,7 @@ async fn play(
     }
 }
 
-async fn send(
+pub async fn send(
     connection: &mut Connection,
     message: client_message::Message,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
@@ -287,7 +293,7 @@ async fn send(
     connection.send(Message::Binary(bytes.into())).await
 }
 
-async fn next_message(connection: &mut Connection) -> Result<server_message::Message, Problem> {
+pub async fn next_message(connection: &mut Connection) -> Result<server_message::Message, Problem> {
     while let Some(frame) = connection.next().await {
         match frame.map_err(|error| Problem::Lost(error.to_string()))? {
             Message::Binary(bytes) => {

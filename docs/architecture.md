@@ -262,7 +262,7 @@ only as a hash.
 - `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player
-  sees. With `--people`, it shows people: `line-up` and `walking` from the front, the side and
+  sees. With `--figures`, it shows people: `line-up` and `walking` from the front, the side and
   the back, and `landscape` a few of them outside. `--date 12-21 --time 15:15` chooses the date
   and the time of day, and `--look 225` turns the camera to the southwest.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
@@ -276,6 +276,12 @@ server listens on 127.0.0.1 only, on a free port that the system chooses, so it 
 the way of another server or another solo game. `--seed` chooses the world. Closing the window
 ends the world, and nothing is saved. If the world cannot start, no window opens and the
 terminal shows why.
+
+`--people 12` lets that many people stroll around near the player, from 1 to 20. It is only for
+testing the graphics, such as `cargo solo --people 12`. They join over the network like any
+other player, all on one thread of the client, and see no land: someone who gets nowhere jumps,
+and then walks another way. Someone who is trapped for a minute or loses the connection joins
+again at spawn.
 
 F switches a flying camera on and off, only in a solo game and only for testing. It exists only
 in the client: the player stands still and the server does not know about it. Detail and

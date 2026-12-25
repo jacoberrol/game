@@ -20,6 +20,7 @@ mod screenshot;
 mod server_clock;
 mod session;
 mod solo;
+mod strollers;
 mod terrain;
 mod window;
 mod world;
@@ -50,6 +51,10 @@ struct Args {
     /// Number the solo world is generated from
     #[arg(long, requires = "solo", default_value_t = Config::default().seed)]
     seed: u64,
+    /// Let people walk around in the solo world, up to 20, for testing the graphics
+    #[arg(long, value_name = "N", requires = "solo",
+        value_parser = clap::value_parser!(u8).range(1..=i64::from(strollers::MAX_COUNT)))]
+    people: Option<u8>,
     #[command(flatten)]
     clock: ClockOptions,
     /// Name that other players see, up to 24 characters
@@ -84,7 +89,11 @@ fn main() -> ExitCode {
 
 fn play(args: Args) -> Result<(), Box<dyn Error>> {
     let server = if args.solo {
-        solo::start(args.seed, args.clock)?
+        let url = solo::start(args.seed, args.clock)?;
+        if let Some(count) = args.people {
+            strollers::start(url.clone(), &args.name, count)?;
+        }
+        url
     } else {
         args.server
     };
