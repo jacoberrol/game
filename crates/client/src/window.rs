@@ -5,7 +5,6 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytemuck::Zeroable;
 use game_core::movement::Input;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -21,7 +20,6 @@ use crate::light::Daylight;
 use crate::overlay::{self, Contents, Name};
 use crate::render::{Gpu, Scene};
 use crate::session::Session;
-use crate::world::Material;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
 /// hidden.
@@ -189,7 +187,7 @@ impl GameWindow {
         );
         let mut game = Self {
             // Empty until the server sends the world.
-            scene: Scene::new(&gpu, surface_config.format, &[Material::zeroed()]),
+            scene: Scene::new(&gpu, surface_config.format),
             session,
             egui_renderer: egui_wgpu::Renderer::new(
                 &gpu.device,
@@ -258,7 +256,7 @@ impl GameWindow {
     /// Takes in news from the server and moves the player. Returns when to do so again.
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
-            self.scene = Scene::new(&self.gpu, self.surface_config.format, &materials);
+            self.scene.start_world(&self.gpu, &materials);
         }
         let input = self.flight.input(&self.camera, &self.controls);
         if self.session.tick(now, input) {

@@ -288,8 +288,10 @@ impl Studio {
             time: options.time,
             ..clock::Settings::parse(CLOCK)?.test_clock(options.date, None, None)
         };
+        let mut scene = Scene::new(&gpu, target.format());
+        scene.start_world(&gpu, &world.materials);
         Ok(Self {
-            scene: Scene::new(&gpu, target.format(), &world.materials),
+            scene,
             context: egui::Context::default(),
             overlay: egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default()),
             gpu,
@@ -316,6 +318,8 @@ impl Studio {
         } = self;
         loop {
             scene.update(gpu, terrain, camera, u64::MAX);
+            // Starts the uploads, so that their copies do not pile up.
+            gpu.queue.submit([]);
             if terrain.is_complete() {
                 break;
             }
