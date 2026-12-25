@@ -15,7 +15,9 @@ Use the issue numbers given. Otherwise list them:
 Take the earliest milestone first, at most 3 at once, each in a different `area:`. Skip any
 that depend on open issues. Allow only one protocol or save-format change at a time.
 
-Run at most 4 workers and reviewers at once in total, because each one compiles the project.
+Run at most 2 workers and reviewers at once in total. Each one compiles the project, and a
+full check takes three to four times as long with two others building. Context agents do not
+build, so they do not count.
 When a review and a new issue are both waiting, start the review first.
 
 ## Run each issue

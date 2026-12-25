@@ -13,7 +13,7 @@ through a shared conversation.
 | **Coordinator** (main session) | Roadmap, issue list | Issues, assignments, merges |
 | **Context agent** (read-only) | One issue, the whole repo | A one-page brief on the issue: relevant files, rules to respect, how to test |
 | **Worker** | Issue, brief, own git worktree | A pull request |
-| **Reviewer** (read-only) | Issue, diff, files it touches, relevant doc | Pass, or specific problems |
+| **Reviewer** (changes only its own temporary copy) | Issue, diff, files it touches, relevant doc | Pass, or specific problems |
 
 The reviewer never sees the worker's reasoning or the brief, so it cannot inherit their
 assumptions.
@@ -23,10 +23,13 @@ assumptions.
 `ready` -> `in-progress` -> `in-review` -> merged and closed, or `blocked`
 
 1. The coordinator picks up to 3 `ready` issues in different areas and labels them. Only
-   the coordinator assigns work, so two agents cannot claim the same task.
+   the coordinator assigns work, so two agents cannot claim the same task. At most 2
+   workers and reviewers run at once, because builds slow each other down.
 2. The context agent posts its brief.
 3. The worker implements it, runs `./check.sh`, and opens a pull request.
-4. The reviewer checks it against the issue. Problems go back to the worker.
+4. The reviewer checks it against the issue and tests the risky parts. It does not repeat
+   the full checks: the worker ran them on a Mac, and CI runs the same script on Linux.
+   Problems go back to the worker.
 5. After 3 failed rounds, the issue becomes `blocked` with a summary for Jake.
 6. When both checks are green, the pull request is squash-merged.
 
