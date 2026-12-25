@@ -255,6 +255,36 @@ fn slides_along_walls_without_creeping_in() {
     }
 }
 
+/// At powers of two, adding and taking away the half width rounds into the wall.
+#[test]
+fn a_wall_never_lifts_a_player_who_moves_into_it_in_the_air() {
+    for face in [512, 1024] {
+        for (input, side, start, wall) in [
+            (EAST, 0, -0.4, face),
+            (WEST, 0, 0.4, face - 1),
+            (SOUTH, 2, -0.4, face),
+            (NORTH, 2, 0.4, face - 1),
+        ] {
+            let is_wall = |pos| {
+                let (x, y, z) = coordinates(pos);
+                (y, [x, y, z][side]) == (13, wall)
+            };
+            for step in 0..100 {
+                let mut position = [700.5, 13.0 + f64::from(step) / 100.0, 700.5];
+                position[side] = f64::from(face) + start;
+                let player = Player {
+                    position,
+                    ..at(0.0, 0.0, 0.0)
+                };
+                let beside = move_once(&settings(), player, input, is_wall);
+                let alone = move_once(&settings(), player, input, |_| false);
+                assert_eq!(beside.position[1], alone.position[1], "{player:?}");
+                assert!(!is_inside_solid(beside, is_wall), "{beside:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn one_block_needs_a_jump_and_two_are_too_high() {
     for base in [0, 2040] {

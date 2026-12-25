@@ -486,8 +486,14 @@ impl<F: Fn(BlockPos) -> Space> Body<'_, F> {
     /// is low enough.
     fn is_filled(&self, block: [i32; 3]) -> bool {
         let feet = self.position[Y];
+        let is_cut = |slope| slope != Slope::WHOLE;
+        let rounding = if self.shape_at(block).is_some_and(is_cut) {
+            SLOPE_ROUNDING
+        } else {
+            0.0
+        };
         (self.top_of(block))
-            .is_some_and(|top| block[Y] != self.blocks(Y).0 || feet < top - SLOPE_ROUNDING)
+            .is_some_and(|top| block[Y] != self.blocks(Y).0 || feet < top - rounding)
     }
 
     /// The blocks of a layer that the box is above or below.
@@ -523,16 +529,22 @@ impl<F: Fn(BlockPos) -> Space> Body<'_, F> {
         (low..=high).any(|layer| self.solid_area(Y, layer) > 0.0)
     }
 
+    /// The blocks next to the feet that can form slopes.
+    fn slopes(&self) -> impl Iterator<Item = [i32; 3]> {
+        self.blocks_in(self.blocks(Y).0).filter(|&[x, y, z]| {
+            BlockPos::new(x, y, z).is_some_and(|pos| matches!((self.space)(pos), Space::Slope(_)))
+        })
+    }
+
+    fn is_on_slope(&self) -> bool {
+        self.slopes().next().is_some()
+    }
+
     /// Lifts the box out of the slopes that its feet are in, by at most `limit`. Returns whether
     /// there is room for it then, and otherwise leaves it where it is.
     fn lift(&mut self, limit: f64) -> bool {
         let feet = self.position[Y];
-        let is_slope = |[x, y, z]: &[i32; 3]| {
-            BlockPos::new(*x, *y, *z)
-                .is_some_and(|pos| matches!((self.space)(pos), Space::Slope(_)))
-        };
-        let slopes = self.blocks_in(self.blocks(Y).0).filter(is_slope);
-        let top = (slopes.filter_map(|block| self.top_of(block))).fold(feet, f64::max);
+        let top = (self.slopes().filter_map(|block| self.top_of(block))).fold(feet, f64::max);
         if top - feet > limit {
             return false;
         }
@@ -578,8 +590,12 @@ impl<F: Fn(BlockPos) -> Space> Body<'_, F> {
     /// stays if there is no room for that.
     fn climb(&mut self, axis: usize, target: f64) -> bool {
         let start = self.position;
+        let was_on_slope = self.is_on_slope();
         let was_stuck = self.is_stuck();
         self.position[axis] = target;
+        if !was_on_slope && !self.is_on_slope() {
+            return true;
+        }
         let tops = (self.blocks_in(self.blocks(Y).0)).filter_map(|block| self.top_of(block));
         // No slope is steeper. What is higher was in the way before.
         let most = start[Y] + (target - start[axis]).abs() + SLOPE_ROUNDING;
