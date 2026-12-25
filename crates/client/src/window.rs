@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,16 +20,17 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::audio::Audio;
-use crate::bar::Bar;
+use crate::bar::{Bar, BarFile};
 use crate::camera::Camera;
 use crate::flight::Flight;
 use crate::hud::Hud;
 use crate::icons::Icons;
+use crate::inventory::InventoryPage;
 use crate::light::Daylight;
 use crate::menu::Menu;
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
-use crate::page::{self, Change, Page};
+use crate::page::{self, Change, Page, PageKeys};
 use crate::render::{Gpu, Highlight, Scene};
 use crate::session::{Game, Hands, Session, StorageUse};
 use crate::solo::Solo;
@@ -43,8 +45,12 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 const UPLOAD_LIMIT: u64 = 512 * 1024;
 
 /// Opens the window and runs the game until the window is closed. Only a solo game has
-/// the flying camera, and its world is saved at the end.
-pub fn run(session: Session, solo: Option<Solo>) -> Result<(), Box<dyn Error>> {
+/// the flying camera, and its world is saved at the end. `bar` is the file that keeps the bar.
+pub fn run(
+    session: Session,
+    solo: Option<Solo>,
+    bar: Option<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
         Box::new(event_loop.owned_display_handle()),
@@ -53,6 +59,7 @@ pub fn run(session: Session, solo: Option<Solo>) -> Result<(), Box<dyn Error>> {
         instance,
         session: Some(session),
         solo,
+        bar,
         game: None,
         result: Ok(()),
     };
@@ -65,6 +72,8 @@ struct App {
     /// Moves to the game window once that opens.
     session: Option<Session>,
     solo: Option<Solo>,
+    /// The file that keeps the bar.
+    bar: Option<PathBuf>,
     /// Set once the event loop has started.
     game: Option<GameWindow>,
     /// Why the event loop was stopped.
@@ -81,7 +90,8 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(session) = self.session.take() {
-            match GameWindow::open(&self.instance, event_loop, session, self.solo.is_some()) {
+            let (solo, bar) = (self.solo.is_some(), self.bar.take());
+            match GameWindow::open(&self.instance, event_loop, session, solo, bar) {
                 Ok(game) => self.game = Some(game),
                 Err(error) => self.fail(event_loop, error),
             }
@@ -137,11 +147,12 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let context = game.egui_input.egui_ctx();
-                    let typing = (game.page.as_ref()).map(|page| page.is_typing(context));
+                    let open = game.page.as_ref().map(|page| page.keys(context));
                     let pressed = event.state.is_pressed();
-                    match use_of(key, pressed, typing, game.controls.captured) {
+                    match use_of(key, pressed, open, game.controls.captured) {
                         KeyUse::Nothing => {}
                         KeyUse::OpenPage => game.open_page(),
+                        KeyUse::OpenInventory => game.open_inventory(),
                         KeyUse::ClosePage => game.close_page(),
                         KeyUse::FreeMouse => game.release_mouse(),
                         KeyUse::Sound => game.audio.toggle(),
@@ -164,7 +175,9 @@ impl ApplicationHandler for App {
                             }
                         }
                         KeyUse::Choose(place) => {
-                            if game.bar.choose(place) {
+                            if let Some(Page::Inventory(page)) = &mut game.page {
+                                page.press(place);
+                            } else if game.bar.choose(place) {
                                 game.hear(vec![Noise::own(Sound::Choose)]);
                             }
                         }
@@ -205,6 +218,7 @@ struct GameWindow {
     flight: Flight,
     time_skip: TimeSkip,
     bar: Bar,
+    bar_file: BarFile,
     audio: Audio,
     /// While it is open. Then the mouse is free.
     page: Option<Page>,
@@ -221,6 +235,7 @@ impl GameWindow {
         event_loop: &ActiveEventLoop,
         session: Session,
         solo: bool,
+        bar: Option<PathBuf>,
     ) -> Result<Self, Box<dyn Error>> {
         let attributes = Window::default_attributes()
             .with_title("Game")
@@ -249,6 +264,7 @@ impl GameWindow {
             window.theme(),
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
+        let (bar_file, bar) = BarFile::open(bar);
         let mut game = Self {
             // Empty until the server sends the world.
             scene: Scene::new(&gpu, surface_config.format),
@@ -267,7 +283,8 @@ impl GameWindow {
             controls: Controls::default(),
             flight: Flight::new(solo, Instant::now()),
             time_skip: TimeSkip::new(solo),
-            bar: Bar::default(),
+            bar,
+            bar_file,
             audio: Audio::start(),
             page: None,
             icons: None,
@@ -341,6 +358,21 @@ impl GameWindow {
         }
     }
 
+    /// Nothing happens if the player flies or is in no game yet.
+    fn open_inventory(&mut self) {
+        if !self.flight.is_on()
+            && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
+        {
+            let page = InventoryPage::new(icons, &game.catalog, &game.inventory, &self.bar);
+            page::open(
+                &mut self.page,
+                Page::Inventory(Box::new(page)),
+                &mut self.controls,
+            );
+            self.show_cursor();
+        }
+    }
+
     fn close_page(&mut self) {
         self.page = None;
         if let Some(game) = self.session.game_mut() {
@@ -362,9 +394,18 @@ impl GameWindow {
                 }
                 // The items, recipes and pictures can be others now.
                 (self.controls.craft, self.controls.storage) = (None, None);
-                if let (Some(Page::Crafting(menu)), Some(icons)) = (&mut self.page, &self.icons) {
-                    let search = std::mem::take(&mut menu.search);
-                    *menu = Menu::new(icons, &game.catalog, &game.inventory, search);
+                let (catalog, inventory) = (&game.catalog, &game.inventory);
+                match (&mut self.page, &self.icons) {
+                    (Some(Page::Crafting(menu)), Some(icons)) => {
+                        let search = std::mem::take(&mut menu.search);
+                        *menu = Menu::new(icons, catalog, inventory, search);
+                    }
+                    (Some(Page::Inventory(page)), Some(icons)) => {
+                        let search = std::mem::take(&mut page.search);
+                        **page = InventoryPage::new(icons, catalog, inventory, &self.bar);
+                        page.search = search;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -382,9 +423,12 @@ impl GameWindow {
         if let Some(game) = self.session.game_mut() {
             self.bar.update(&game.catalog, &game.inventory);
             if let Some(icons) = &self.icons {
-                change = page::follow(&mut self.page, game, icons, &mut self.controls);
+                let (page, bar) = (&mut self.page, &mut self.bar);
+                change = page::follow(page, game, icons, bar, &mut self.controls);
             }
-            item = (self.bar.item()).and_then(|item| game.numbers.number(item));
+            self.bar_file.follow(&self.bar);
+            let has = |item: &&str| game.inventory.count(item) > 0;
+            item = (self.bar.item().filter(has)).and_then(|item| game.numbers.number(item));
         }
         match change {
             Change::Nothing => {}
@@ -554,6 +598,7 @@ impl GameWindow {
 enum KeyUse {
     Nothing,
     OpenPage,
+    OpenInventory,
     ClosePage,
     FreeMouse,
     Sound,
@@ -565,21 +610,24 @@ enum KeyUse {
     Move,
 }
 
-/// `typing` is whether the player types in the open page, or `None` if there is none.
-fn use_of(key: KeyCode, pressed: bool, typing: Option<bool>, captured: bool) -> KeyUse {
-    if let Some(is_typing) = typing {
+/// `open` is `None` if there is no page.
+fn use_of(key: KeyCode, pressed: bool, open: Option<PageKeys>, captured: bool) -> KeyUse {
+    if let Some(open) = open {
         // Everything else is for the page itself.
-        let closes = key == KeyCode::Escape || (key == KeyCode::KeyE && !is_typing);
-        return if closes && pressed {
-            KeyUse::ClosePage
-        } else {
-            KeyUse::Nothing
+        return match (key, open) {
+            _ if !pressed => KeyUse::Nothing,
+            (KeyCode::Escape, _)
+            | (KeyCode::KeyI, PageKeys::Inventory)
+            | (KeyCode::KeyE, PageKeys::Other) => KeyUse::ClosePage,
+            (_, PageKeys::Inventory) => place_of(key).map_or(KeyUse::Nothing, KeyUse::Choose),
+            _ => KeyUse::Nothing,
         };
     }
     match key {
         // Letting go of the key that closed the page must not free the mouse again.
         _ if !pressed => KeyUse::Move,
         KeyCode::KeyE => KeyUse::OpenPage,
+        KeyCode::KeyI => KeyUse::OpenInventory,
         KeyCode::Escape => KeyUse::FreeMouse,
         KeyCode::KeyM => KeyUse::Sound,
         KeyCode::KeyF => KeyUse::Fly,
@@ -592,7 +640,7 @@ fn use_of(key: KeyCode, pressed: bool, typing: Option<bool>, captured: bool) -> 
 fn place_of(key: KeyCode) -> Option<usize> {
     use KeyCode::*;
     let keys = [
-        Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+        Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9, Digit0,
     ];
     keys.iter().position(|number| *number == key)
 }
@@ -654,7 +702,7 @@ impl Controls {
             Some(Page::Storage(page)) => {
                 self.storage = page.take_move().map(StorageUse::Move).or(self.storage);
             }
-            None => {}
+            Some(Page::Inventory(_)) | None => {}
         }
     }
 
@@ -803,26 +851,41 @@ mod tests {
     #[test]
     fn keys_do_nothing_else_while_a_page_is_open() {
         use KeyCode::*;
-        let all = [Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit9, KeyT];
-        let uses = |typing, pressed| {
-            let use_of = |key| use_of(key, pressed, typing, typing.is_none());
+        let all = [
+            Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit0, KeyT, KeyI,
+        ];
+        let uses = |open: Option<PageKeys>, pressed| {
+            let use_of = |key| use_of(key, pressed, open, open.is_none());
             (all.map(use_of).into_iter())
                 .zip(all)
                 .filter(|(what, _)| *what != KeyUse::Nothing)
                 .collect::<Vec<_>>()
         };
         let closes = |key| (KeyUse::ClosePage, key);
-        assert_eq!(uses(Some(true), true), [closes(Escape)]);
-        assert_eq!(uses(Some(false), true), [closes(Escape), closes(KeyE)]);
-        for typing in [true, false] {
-            assert_eq!(uses(Some(typing), false), []);
+        // Such as the i and the numbers of a name.
+        assert_eq!(uses(Some(PageKeys::Typing), true), [closes(Escape)]);
+        let other = uses(Some(PageKeys::Other), true);
+        assert_eq!(other, [closes(Escape), closes(KeyE)]);
+        let choose = |place, key| (KeyUse::Choose(place), key);
+        assert_eq!(
+            uses(Some(PageKeys::Inventory), true),
+            [
+                closes(Escape),
+                choose(0, Digit1),
+                choose(9, Digit0),
+                closes(KeyI)
+            ]
+        );
+        for open in [PageKeys::Typing, PageKeys::Inventory, PageKeys::Other] {
+            assert_eq!(uses(Some(open), false), []);
         }
 
         let closed = uses(None, true);
         assert_eq!(closed[1], (KeyUse::OpenPage, KeyE));
         assert_eq!(closed[3], (KeyUse::Sound, KeyM));
-        assert_eq!(closed[7], (KeyUse::Choose(8), Digit9));
+        assert_eq!(closed[7], (KeyUse::Choose(9), Digit0));
         assert_eq!(closed[8], (KeyUse::SkipTime, KeyT));
+        assert_eq!(closed[9], (KeyUse::OpenInventory, KeyI));
         // Otherwise, letting go of Escape after closing the menu would free the mouse.
         assert!((uses(None, false).iter()).all(|(what, _)| *what == KeyUse::Move));
     }
