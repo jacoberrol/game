@@ -357,6 +357,7 @@ impl GameWindow {
                 status,
                 message: self.session.message(now).as_ref(),
                 names: &names,
+                hud: None,
             },
         );
         // egui shows the cursor when it changes it, so leave it alone while it is captured.

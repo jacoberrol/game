@@ -70,10 +70,15 @@ fn looks(catalog: &Catalog, numbers: &ItemNumbers) -> (Looks, Vec<Material>) {
         if look.colors.is_empty() {
             look.colors = colors_from_id(id).to_vec();
         }
-        (block_look(&look), material(&look))
+        look_of(&look)
     });
     let (looks, materials) = looks.unzip();
     (Looks(looks), materials)
+}
+
+/// What the mesh and what the shader need for a look.
+pub fn look_of(look: &Look) -> (BlockLook, Material) {
+    (block_look(look), material(look))
 }
 
 fn block_look(look: &Look) -> BlockLook {

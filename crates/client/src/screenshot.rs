@@ -7,6 +7,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use game_core::building::{self, BlockRules};
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::clock::{self, Clock, Date};
 use game_core::position::BlockPos;
@@ -17,11 +18,14 @@ use serde::Deserialize;
 
 use crate::camera::Camera;
 use crate::figure::Figure;
+use crate::hud::{Hud, Slot};
+use crate::icons;
 use crate::light::Daylight;
+use crate::mesh::Shape;
 use crate::overlay::{self, Contents, Name};
 use crate::people::PEOPLE;
 use crate::pose::Walk;
-use crate::render::{Gpu, Scene};
+use crate::render::{Gpu, Highlight, Scene};
 use crate::terrain::{Terrain, VIEW_DISTANCE, chunk_positions, columns_in_view};
 use crate::world::World;
 
@@ -29,6 +33,7 @@ const ITEMS: &str = include_str!("../../../data/items.toml");
 const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
+const BUILDING: &str = include_str!("../../../data/building.toml");
 const CLOCK: &str = include_str!("../../../data/clock.toml");
 const SEED: u64 = 1;
 const CLOSE_SCENE: &str = include_str!("close_scene.toml");
@@ -91,6 +96,29 @@ pub struct Options {
         allow_negative_numbers = true, value_parser = parse_look
     )]
     look: Option<f32>,
+    /// How far to look up, in degrees
+    #[arg(
+        long,
+        value_name = "DEGREES",
+        requires = "screenshot",
+        allow_negative_numbers = true, value_parser = parse_look
+    )]
+    pitch: Option<f32>,
+    /// Show what a player sees while building, with a block that is dug this far, from 0 to 1
+    #[arg(long, value_name = "PART", requires = "screenshot")]
+    building: Option<f32>,
+    /// Show the outline of the block looked at as a whole line, not as pen strokes
+    #[arg(long, requires = "building")]
+    solid_outline: bool,
+    /// Look from this place while building, such as 1004.6,61.7,1061.2
+    #[arg(
+        long,
+        value_name = "X,Y,Z",
+        requires = "building",
+        value_delimiter = ',',
+        num_args = 1
+    )]
+    from: Option<Vec<f32>>,
     /// Draw a series of 60 files, with their number in the name
     #[arg(long, requires = "screenshot")]
     motion: Option<Motion>,
@@ -188,6 +216,7 @@ struct Studio {
     players: Vec<Figure>,
     /// Shown above the players, if any.
     name: Option<&'static str>,
+    hud: Option<Hud>,
 }
 
 impl Studio {
@@ -284,16 +313,57 @@ impl Studio {
         if let Some(degrees) = options.look {
             camera.yaw = degrees.to_radians();
         }
+        if let Some(degrees) = options.pitch {
+            camera.pitch = degrees.to_radians();
+        }
+        if options.building.is_some() && options.close {
+            // Near the blocks on their own.
+            camera.position = Vec3::new(1004.6, 61.7, 1061.2);
+        }
+        if let Some(&[x, y, z]) = options.from.as_deref() {
+            camera.position = Vec3::new(x, y, z);
+        }
         let clock = Clock {
             time: options.time,
             ..clock::Settings::parse(CLOCK)?.test_clock(options.date, None, None)
         };
         let mut scene = Scene::new(&gpu, target.format());
         scene.start_world(&gpu, &world.materials);
+        let mut overlay =
+            egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default());
+        let hud = options.building.map(|progress| {
+            let rules = building::Settings::parse(BUILDING)
+                .map(|settings| BlockRules::new(settings, &catalog, &numbers));
+            let eye = camera.position.as_dvec3().to_array();
+            let look = |rules: BlockRules| {
+                let (yaw, pitch) = (camera.yaw.into(), camera.pitch.into());
+                rules.find_target(eye, yaw, pitch, |pos| terrain.block(pos))
+            };
+            let target = rules.ok().and_then(look);
+            scene.highlighted = target.map(|target| {
+                let pos = target.block;
+                let shape = terrain.block(pos).and_then(|block| terrain.shape(block));
+                let is_cube = matches!(shape, Some(Shape::Cube | Shape::Pane));
+                Highlight {
+                    block: Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32),
+                    cracks: if is_cube { progress } else { 0.0 },
+                    lift: if is_cube { 0.0 } else { 0.6 },
+                    dashed: if options.solid_outline { 0.0 } else { 1.0 },
+                }
+            });
+            // Nothing is dug where nothing is looked at.
+            let progress = target.map_or(0.0, |_| progress);
+            sample_hud(
+                &catalog,
+                &icons::draw(&gpu, &mut overlay, &catalog),
+                progress,
+            )
+        });
         Ok(Self {
             scene,
             context: egui::Context::default(),
-            overlay: egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default()),
+            overlay,
+            hud,
             gpu,
             target,
             pixels,
@@ -355,6 +425,7 @@ impl Studio {
                 status: Vec::new(),
                 message: None,
                 names: &names.collect::<Vec<_>>(),
+                hud: self.hud.as_ref(),
             },
         );
         encoder.copy_texture_to_buffer(
@@ -377,6 +448,29 @@ impl Studio {
         let image = pixels.get_mapped_range(..)?.to_vec();
         pixels.unmap();
         Ok(image)
+    }
+}
+
+/// Some made-up items: a few of what is dug, and all that is built with.
+fn sample_hud(catalog: &Catalog, icons: &[egui::TextureId], progress: f32) -> Hud {
+    let counts = [64, 7, 120, 23, 5, 212, 48, 16, 9];
+    let items = || catalog.items().iter().zip(icons);
+    let raw = items().filter(|(item, _)| item.raw);
+    let built = items().filter(|(item, _)| {
+        (item.block.as_ref().and_then(|block| block.dig.as_ref()))
+            .is_some_and(|dig| dig.gives.contains_key(&item.id))
+    });
+    let slots = built.take(6).chain(raw.take(3)).zip(counts);
+    Hud {
+        items: slots
+            .map(|((item, icon), count)| Slot {
+                name: item.name.clone(),
+                count,
+                icon: *icon,
+            })
+            .collect(),
+        chosen: 2,
+        progress: (progress > 0.0).then_some(progress),
     }
 }
 

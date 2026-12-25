@@ -7,6 +7,8 @@ mod figure;
 mod flight;
 mod foliage;
 mod hair;
+mod hud;
+mod icons;
 mod light;
 mod mesh;
 mod network;

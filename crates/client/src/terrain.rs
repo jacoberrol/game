@@ -193,6 +193,11 @@ impl Terrain {
         Some(chunks.get(chunk.y() as usize)?.get(pos.local()))
     }
 
+    /// `None` for air.
+    pub fn shape(&self, block: u16) -> Option<Shape> {
+        self.looks.shape(block)
+    }
+
     /// Whether no block hides `to` from `from`. Glass and plants hide nothing, and neither does
     /// land that is not here.
     pub fn can_see(&self, from: Vec3, to: Vec3) -> bool {

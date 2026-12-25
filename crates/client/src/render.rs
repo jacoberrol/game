@@ -48,6 +48,7 @@ const LIGHT_SHADER: &str = include_str!("common.wgsl");
 const BLOCK_SHADER: &str = include_str!("scene.wgsl");
 const PLAYER_SHADER: &str = include_str!("player.wgsl");
 const SKY_SHADER: &str = include_str!("sky.wgsl");
+const HIGHLIGHT_SHADER: &str = include_str!("highlight.wgsl");
 
 /// An open graphics device.
 pub struct Gpu {
@@ -266,6 +267,20 @@ impl People<'_> {
     }
 }
 
+/// The block that the player looks at. See `highlight.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Highlight {
+    /// The lowest corner.
+    pub block: Vec3,
+    /// How far cracks have spread, from 0 to 1.
+    pub cracks: f32,
+    /// How far the block can stick out of its place, in blocks.
+    pub lift: f32,
+    /// 1 for an outline of pen strokes, and 0 for a whole line.
+    pub dashed: f32,
+}
+
 /// A part of the shadow texture that can be drawn to.
 struct ShadowMap {
     view: wgpu::TextureView,
@@ -284,6 +299,9 @@ pub struct Scene {
     /// The simpler and the finer shape of everyone in the last frame.
     bodies: HashMap<Look, [Body; 2]>,
     sky: wgpu::RenderPipeline,
+    highlight: wgpu::RenderPipeline,
+    /// Set to show which block the player looks at.
+    pub highlighted: Option<Highlight>,
     view: wgpu::Buffer,
     view_layout: wgpu::BindGroupLayout,
     /// The view and the materials.
@@ -374,11 +392,17 @@ impl Scene {
             ],
         })];
         let shader = |label, source| create_shader(device, label, source);
-        let (block_shader, player_shader, sky_shader) = (
+        let (block_shader, player_shader, sky_shader, highlight_shader) = (
             shader("blocks", BLOCK_SHADER),
             shader("players", PLAYER_SHADER),
             shader("sky", SKY_SHADER),
+            shader("highlight", HIGHLIGHT_SHADER),
         );
+        let highlight_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<Highlight>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32, 3 => Float32],
+        })];
         let for_blocks = |stage| {
             create_pipeline(
                 device,
@@ -456,6 +480,15 @@ impl Scene {
             figure_layout,
             bodies: HashMap::new(),
             sky: create_pipeline(device, format, &layouts, &sky_shader, &[], Stage::Solid),
+            highlight: create_pipeline(
+                device,
+                format,
+                &layouts,
+                &highlight_shader,
+                &highlight_buffers,
+                Stage::Glass,
+            ),
+            highlighted: None,
             view_group: create_view_group(device, &view_layout, &view, &[Material::zeroed()]),
             view_layout,
             view,
@@ -506,6 +539,27 @@ impl Scene {
         }
     }
 
+    /// Replaces all terrain with some meshes of one chunk.
+    pub fn show_only(&mut self, gpu: &Gpu, origin: IVec3, meshes: &[Mesh]) {
+        let pieces = (meshes.iter()).map(|mesh| Piece::new(&gpu.device, origin, mesh));
+        let column = Column::new(origin.x, origin.z) / CHUNK_SIZE as i32;
+        self.columns = HashMap::from([(column, pieces.collect())]);
+    }
+
+    /// Draws the terrain without a sky, so that what is around it can be seen through.
+    /// `ink_width` is how thick outlines are at least, in blocks for each block of distance.
+    pub fn draw_icon(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        camera: &Camera,
+        daylight: &Daylight,
+        ink_width: f32,
+    ) {
+        self.draw_all(gpu, encoder, target, camera, daylight, &[], Some(ink_width));
+    }
+
     /// Replaces everything in `target` with the terrain and players as seen by `camera`.
     pub fn draw(
         &mut self,
@@ -515,6 +569,20 @@ impl Scene {
         camera: &Camera,
         daylight: &Daylight,
         players: &[Figure],
+    ) {
+        self.draw_all(gpu, encoder, target, camera, daylight, players, None);
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn draw_all(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        camera: &Camera,
+        daylight: &Daylight,
+        players: &[Figure],
+        icon_ink: Option<f32>,
     ) {
         let Gpu { device, queue, .. } = gpu;
         ShadowSteps::update(&mut self.shadow_steps, daylight);
@@ -543,7 +611,8 @@ impl Scene {
             view_projection: from_camera,
             inverse: from_camera.inverse(),
             shadow,
-            camera: (camera.position).extend(Camera::pixel_size(target.height())),
+            camera: (camera.position)
+                .extend(icon_ink.unwrap_or(Camera::pixel_size(target.height()))),
             sun: daylight.direction.extend(VIEW_DISTANCE),
             sunlit: (colors.shade.lerp(colors.sunlit, daylight.direct)).extend(part),
             shade: colors.shade.extend(daylight.direct),
@@ -642,7 +711,7 @@ impl Scene {
                 depth_slice: None,
                 resolve_target: Some(&target.create_view(&Default::default())),
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Discard,
                 },
             })],
@@ -666,8 +735,10 @@ impl Scene {
         for piece in &pieces {
             piece.draw(&mut pass, piece.glass());
         }
-        pass.set_pipeline(&self.sky);
-        pass.draw(0..3, 0..1);
+        if icon_ink.is_none() {
+            pass.set_pipeline(&self.sky);
+            pass.draw(0..3, 0..1);
+        }
         pass.set_pipeline(&self.blocks.outline);
         for piece in (pieces.iter()).filter(|piece| has_outlines(piece.bounds, camera.position)) {
             piece.draw(&mut pass, piece.solid());
@@ -678,6 +749,16 @@ impl Scene {
         pass.set_pipeline(&self.glass[1]);
         for piece in pieces.iter().rev() {
             piece.draw(&mut pass, piece.glass());
+        }
+        if let Some(highlighted) = &self.highlighted {
+            let buffer = device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("highlight"),
+                contents: bytemuck::bytes_of(highlighted),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            pass.set_pipeline(&self.highlight);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..36, 0..1);
         }
     }
 }
