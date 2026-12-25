@@ -333,6 +333,7 @@ async fn play(
                 },
                 Message::PlayerList(_) => {}
                 Message::Welcome(_) => return Err("welcomed twice".into()),
+                Message::MoveAnswer(_) => return Err("an answer without a request".into()),
             },
             () = sleep_until(deadline.unwrap_or(end)), if deadline.is_some() => {
                 return Err(format!("no pong within {:?}", args.pong_timeout).into());

@@ -12,6 +12,7 @@ message ClientMessage {
     Hello hello = 1;
     Ping ping = 2;
     Input input = 3;
+    MoveTo move_to = 4;
   }
 }
 
@@ -25,6 +26,7 @@ message ServerMessage {
     DropColumns drop_columns = 6;
     ChangedBlocks changed_blocks = 7;
     Inventory inventory = 8;
+    MoveAnswer move_answer = 9;
   }
 }
 
@@ -111,6 +113,35 @@ message BlockPosition {
   int32 x = 1;
   int32 y = 2;
   int32 z = 3;
+}
+
+// Asks to put the player somewhere else at once, standing still. The server of a solo game
+// answers with MoveAnswer. A shared server ignores this.
+message MoveTo {
+  // Chosen by the client. The answer has the same.
+  uint64 id = 1;
+  // Where the feet should be.
+  Vector position = 2;
+}
+
+message MoveAnswer {
+  uint64 id = 1;
+  oneof result {
+    // The player is here now and stands still. All inputs sent before the request are done.
+    // Can differ a tiny bit from what was asked for.
+    Vector position = 2;
+    // The player stays where they were.
+    MoveRefusal refusal = 3;
+  }
+}
+
+enum MoveRefusal {
+  MOVE_REFUSAL_UNSPECIFIED = 0;
+  // Beyond the sides, below the bottom or too high.
+  MOVE_REFUSAL_OUTSIDE = 1;
+  // The server has not loaded the land there.
+  MOVE_REFUSAL_NOT_LOADED = 2;
+  MOVE_REFUSAL_IN_BLOCK = 3;
 }
 
 // Everyone on the server, including the receiver. Sent when someone joins or leaves.

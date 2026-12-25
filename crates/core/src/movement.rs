@@ -9,13 +9,18 @@ use serde::Deserialize;
 
 use crate::catalog::{AIR, Catalog, ItemNumbers};
 use crate::position::BlockPos;
-use crate::{TICKS_PER_SECOND, WORLD_HEIGHT};
+use crate::{TICKS_PER_SECOND, WORLD_HEIGHT, WORLD_SIZE};
 
 const TICK: f64 = 1.0 / TICKS_PER_SECOND as f64;
 /// Just short of straight up.
 const MAX_PITCH: f64 = FRAC_PI_2 - 0.01;
 /// Space left to walls and ceilings, so that rounding never puts a player inside them.
 const GAP: f64 = 1e-6;
+/// Highest place to move a player to, in blocks. Well above the world, to fall from there.
+const MAX_MOVE_HEIGHT: f64 = 512.0;
+/// How far a place to move to can be inside something by rounding, in blocks. The camera has
+/// 32-bit numbers, which are less exact than this at the far end of the world.
+const ROUNDING: f64 = 0.001;
 
 const X: usize = 0;
 const Y: usize = 1;
@@ -273,6 +278,42 @@ pub fn raise(settings: &Settings, player: Player, is_solid: impl Fn(BlockPos) ->
         position: body.position,
         ..player
     }
+}
+
+/// Whether a player can be moved to `position`, as far as the edges of the world go. False for
+/// numbers that are not finite.
+pub fn is_in_reach(settings: &Settings, position: [f64; 3]) -> bool {
+    let [x, y, z] = position;
+    let side = settings.width / 2.0 - ROUNDING;
+    let sides = side..=f64::from(WORLD_SIZE) - side;
+    sides.contains(&x) && sides.contains(&z) && (-ROUNDING..=MAX_MOVE_HEIGHT).contains(&y)
+}
+
+/// Where a player fits who is moved to `position`, which must be [in reach](is_in_reach), or
+/// `None` if that is inside something solid. Differs from `position` only to undo rounding.
+pub fn fit(
+    settings: &Settings,
+    position: [f64; 3],
+    is_solid: impl Fn(BlockPos) -> bool,
+) -> Option<[f64; 3]> {
+    let mut body = Body {
+        settings,
+        position,
+        is_solid,
+    };
+    if body.is_stuck() {
+        for axis in [X, Y, Z] {
+            let ((low, high), (down, up)) = (body.ends(axis), body.reach(axis));
+            // Feet touch the ground exactly.
+            let gap = if axis == Y { 0.0 } else { GAP };
+            if low.ceil() - low < ROUNDING {
+                body.position[axis] = low.ceil() + down + gap;
+            } else if high - high.floor() < ROUNDING {
+                body.position[axis] = high.floor() - up - GAP;
+            }
+        }
+    }
+    (!body.is_stuck()).then_some(body.position)
 }
 
 /// The box a player fills.

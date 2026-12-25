@@ -115,6 +115,14 @@ impl Prediction {
         self.previous = self.body.position.into();
     }
 
+    /// Puts the player where the server did, without moving the view there slowly. The
+    /// server is done with all inputs so far, so the next correction drops them.
+    pub fn place(&mut self, body: Player, now: Instant) {
+        self.body = body;
+        self.previous = body.position.into();
+        self.offset = (DVec3::ZERO, now);
+    }
+
     /// Continues from the server's state after input number `last_input`. Returns how far
     /// off the prediction was, in blocks.
     pub fn correct(
@@ -280,6 +288,32 @@ mod tests {
 
         test.now += TICK;
         assert_eq!(test.view(), body.position.into());
+    }
+
+    #[test]
+    fn a_placed_player_is_there_at_once_and_old_inputs_do_not_count() {
+        let mut test = Test::new();
+        (0..6).for_each(|_| test.tick(FORWARD));
+        // Leaves the view on its way to the right place.
+        let mut body = test.server(START, 2);
+        body.position[0] += 1.0;
+        test.correct(2, body);
+
+        // Near enough that a correction would be blended.
+        let there = Player {
+            position: [102.0, 11.0, 101.0],
+            velocity: [0.0; 3],
+            on_ground: false,
+        };
+        test.prediction.place(there, test.now);
+
+        assert_eq!(test.view(), there.position.into());
+        test.now += TICK / 2;
+        assert_eq!(test.view(), there.position.into());
+        assert_eq!(test.correct(6, there), 0.0);
+        test.tick(FORWARD);
+        assert_eq!(*test.prediction.body(), test.server(there, 1));
+        assert_eq!(test.correct(6, there), 0.0);
     }
 
     #[test]

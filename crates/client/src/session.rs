@@ -2,22 +2,22 @@
 //! window shows. Makes no graphics calls.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::Inventory;
-use game_core::movement::{Input, Settings, SolidBlocks};
+use game_core::movement::{Input, Player, Settings, SolidBlocks};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
-use game_proto::{BlockPosition, Place};
+use game_proto::{BlockPosition, MoveTo, Place, Vector, client_message};
 use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
 
 use crate::figure::Figure;
-use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
+use crate::network::{self, EVENT_QUEUE, Event, Joined, LAND_MISSING, Problem, Update};
 use crate::people::{Look, PEOPLE};
 use crate::players::Players;
 use crate::pose::is_in_air;
@@ -25,6 +25,12 @@ use crate::prediction::{Clock, Prediction};
 use crate::server_clock::ServerClock;
 use crate::terrain::{Terrain, VIEW_DISTANCE};
 use crate::world::Material;
+
+/// How long to wait for the server to move the player.
+const MOVE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Whether the player was moved, or why not.
+pub type MoveResult = Result<(), &'static str>;
 
 pub struct Session {
     url: String,
@@ -67,7 +73,12 @@ pub struct Game {
     digging: Option<Digging>,
     others: Players,
     names: HashMap<u32, String>,
-    inputs: UnboundedSender<game_proto::Input>,
+    outbound: UnboundedSender<client_message::Message>,
+    /// The request to move that the server has not answered. Until then, the player does nothing.
+    moving: Option<Moving>,
+    /// How the last request ended, until it is taken.
+    moved: Option<MoveResult>,
+    last_move: u64,
     /// How far off the prediction was at each update, in blocks.
     #[cfg(test)]
     corrections: Vec<f64>,
@@ -86,6 +97,11 @@ struct Digging {
     block: BlockPos,
     /// The number of the first input that dug it.
     first: u64,
+}
+
+struct Moving {
+    id: u64,
+    since: Instant,
 }
 
 /// Something to tell the player about the connection.
@@ -148,6 +164,10 @@ impl Session {
                         // It was about the game before.
                         newest_update = None;
                     }
+                    if matches!(event, Event::MoveAnswer { result: Ok(_), .. }) {
+                        // It was about the place before.
+                        newest_update = None;
+                    }
                     new_materials = self.handle(event).or(new_materials);
                 }
             }
@@ -202,6 +222,25 @@ impl Session {
             }
         }
         due > 0
+    }
+
+    /// Asks the server to put the player where their eyes are at `eyes`. Until
+    /// [`take_moved`](Self::take_moved) says how that ended, the player does nothing.
+    pub fn move_to(&mut self, eyes: Vec3, now: Instant) {
+        let playing = matches!(self.status, Status::Playing);
+        if let Some(game) = &mut self.game {
+            game.move_to(playing, eyes, now);
+        }
+    }
+
+    /// How the last [`move_to`](Self::move_to) ended, once.
+    pub fn take_moved(&mut self, now: Instant) -> Option<MoveResult> {
+        let game = self.game.as_mut()?;
+        let late = |moving: &mut Moving| now.saturating_duration_since(moving.since) >= MOVE_LIMIT;
+        if game.moving.take_if(late).is_some() {
+            game.moved = Some(Err("no answer"));
+        }
+        game.moved.take()
     }
 
     /// Where the player's eyes are, or `None` before the first game.
@@ -276,7 +315,10 @@ impl Game {
             digging: None,
             others: Players::default(),
             names: HashMap::new(),
-            inputs: joined.inputs,
+            outbound: joined.outbound,
+            moving: None,
+            moved: None,
+            last_move: 0,
             #[cfg(test)]
             corrections: Vec::new(),
         };
@@ -300,9 +342,41 @@ impl Game {
                 }
             }
             Event::Inventory(inventory) => self.inventory = inventory,
+            Event::MoveAnswer { id, result } => {
+                // Later than the limit, positions from the server put it right.
+                if self.moving.take_if(|moving| moving.id == id).is_some() {
+                    if let Ok(position) = result {
+                        let body = Player {
+                            position,
+                            velocity: [0.0; 3],
+                            on_ground: false,
+                        };
+                        self.prediction.place(body, Instant::now());
+                    }
+                    self.moved = Some(result.map(drop));
+                }
+            }
             // Handled by the session.
             Event::Positions(_) | Event::Joined(_) | Event::Disconnected { .. } => {}
         }
+    }
+
+    fn move_to(&mut self, playing: bool, eyes: Vec3, now: Instant) {
+        if !playing {
+            self.moved = Some(Err("not connected"));
+            return;
+        }
+        if !self.terrain.has_land_around(eyes) {
+            self.moved = Some(Err(LAND_MISSING));
+            return;
+        }
+        self.last_move += 1;
+        let id = self.last_move;
+        self.moving = Some(Moving { id, since: now });
+        let DVec3 { x, y, z } = eyes.as_dvec3() - DVec3::Y * self.movement.eye_height();
+        let position = Some(Vector { x, y, z });
+        // If the connection is gone, an event says so soon.
+        let _ = (self.outbound).send(client_message::Message::MoveTo(MoveTo { id, position }));
     }
 
     fn update_positions(&mut self, update: &Update, now: Instant) {
@@ -369,7 +443,7 @@ impl Game {
     fn tick(&mut self, playing: bool, input: Input, hands: Hands) {
         let position = DVec3::from(self.prediction.body().position).as_vec3();
         // Missing land would stop the player here and not on the server, so wait for it.
-        if !playing || !self.terrain.has_land_around(position) {
+        if !playing || self.moving.is_some() || !self.terrain.has_land_around(position) {
             self.prediction.rest();
             self.digging = None;
             return;
@@ -378,7 +452,7 @@ impl Game {
         let is_solid = |pos: BlockPos| self.solid.is_solid(self.terrain.block(pos));
         let number = self.prediction.tick(&self.movement, input, is_solid);
         // If the connection is gone, an event says so soon.
-        let _ = self.inputs.send(game_proto::Input {
+        let _ = (self.outbound).send(client_message::Message::Input(game_proto::Input {
             number,
             right: input.right,
             forward: input.forward,
@@ -386,7 +460,7 @@ impl Game {
             yaw: input.yaw,
             pitch: input.pitch,
             action,
-        });
+        }));
     }
 
     /// The date and time in the world.
@@ -443,9 +517,9 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures_util::{SinkExt, StreamExt};
-    use game_core::WORLD_HEIGHT;
     use game_core::catalog::AIR;
     use game_core::chunk::Chunk;
+    use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use game_proto::{
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
         ServerMessage, Welcome, server_message,
@@ -1204,6 +1278,269 @@ mod tests {
         };
         assert!(!placed(&session));
         hold(&mut session, ahead, hands, placed).await;
+    }
+
+    /// Joins a solo world, with the usual delay in between.
+    async fn join_solo() -> (Solo, Session) {
+        let solo = Solo::start(None, None, ClockOptions::default()).unwrap();
+        let server = solo.url.strip_prefix("ws://").unwrap();
+        let server = server.strip_suffix("/play").unwrap().parse().unwrap();
+        let (listener, address) = listen().await;
+        start_relay(listener, server, Duration::from_millis(10));
+        let mut session = join(address, "flyer");
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+        (solo, session)
+    }
+
+    /// The highest solid block some blocks to the east of the player, and where the eyes of
+    /// someone standing on it are.
+    fn top_to_the_east(session: &Session, blocks: i32) -> (BlockPos, Vec3) {
+        let game = session.game.as_ref().unwrap();
+        let [x, _, z] = (game.prediction.body().position).map(|value| value.floor() as i32);
+        let column = (0..WORLD_HEIGHT as i32).rev();
+        let top = column
+            .map(|y| BlockPos::new(x + blocks, y, z).unwrap())
+            .find(|&pos| game.solid.is_solid(game.terrain.block(pos)))
+            .unwrap();
+        let [x, y, z] = [top.x(), top.y(), top.z()].map(f64::from);
+        let eye = game.movement.eye([x + 0.5, y + 1.0, z + 0.5]);
+        (top, DVec3::from(eye).as_vec3())
+    }
+
+    /// Plays until the last move has ended.
+    async fn wait_for_move(session: &mut Session, input: Input, hands: Hands) -> MoveResult {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            session.receive();
+            if let Some(moved) = session.take_moved(Instant::now()) {
+                return moved;
+            }
+            session.tick(Instant::now(), input, hands);
+            assert!(Instant::now() < deadline, "the move never ended");
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    const DIG: Hands = Hands {
+        dig: true,
+        place: None,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_is_moved_without_a_jump_back_and_can_dig_at_once() {
+        let (_solo, mut session) = join_solo().await;
+        let down = Input {
+            pitch: -1.5,
+            ..Input::default()
+        };
+        let walking = Input {
+            forward: 1.0,
+            ..down
+        };
+        // The second is so near that a correction would be blended.
+        for blocks in [40, 2] {
+            let (_, eyes) = top_to_the_east(&session, blocks);
+            let last_number = session.game.as_ref().unwrap().prediction.last_number();
+            session.move_to(eyes, Instant::now());
+            // Nothing that the player does counts until the answer.
+            assert_eq!(wait_for_move(&mut session, walking, DIG).await, Ok(()));
+            let game = session.game.as_mut().unwrap();
+            assert_eq!(game.prediction.last_number(), last_number);
+            assert!(game.digging.is_none());
+            game.corrections.clear();
+
+            let there = session.eyes(Instant::now()).unwrap();
+            assert!(there.distance(eyes) < 0.001, "{there} is not {eyes}");
+            // The ground, or a plant on it.
+            let game = session.game.as_ref().unwrap();
+            let target = game.target(there.as_dvec3(), down.yaw, down.pitch);
+            let below = target.unwrap().block;
+            let seconds = f64::from(game.dig_steps(below).unwrap()) * 0.05;
+            let start = Instant::now();
+            let gone = |session: &Session| {
+                session.game.as_ref().unwrap().terrain.block(below) == Some(AIR)
+            };
+            let half = |session: &Session| {
+                let digging = session.digging(Instant::now());
+                digging.is_some_and(|(block, part)| block == below && part > 0.5)
+            };
+            hold(&mut session, down, DIG, half).await;
+            // The prediction was right from the start.
+            let corrections = &session.game.as_ref().unwrap().corrections;
+            assert!(corrections.len() > 1);
+            assert!(
+                corrections.iter().all(|&far| far < 0.001),
+                "{corrections:?}"
+            );
+            hold(&mut session, down, DIG, gone).await;
+            let time = start.elapsed().as_secs_f64();
+            assert!((seconds - 0.1..seconds + 0.6).contains(&time), "{time}");
+
+            Walk::settle(&mut session).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_who_did_not_fly_anywhere_is_not_inside_the_ground() {
+        let (_solo, mut session) = join_solo().await;
+        let eyes = session.eyes(Instant::now()).unwrap();
+
+        session.move_to(eyes, Instant::now());
+
+        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
+        assert_eq!(moved, Ok(()));
+        assert!(session.eyes(Instant::now()).unwrap().distance(eyes) < 0.001);
+        Walk::settle(&mut session).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_who_cannot_be_moved_stays_and_learns_why() {
+        let (_solo, mut session) = join_solo().await;
+        let before = session.eyes(Instant::now()).unwrap();
+        let (_, on_top) = top_to_the_east(&session, 40);
+        let far = before + Vec3::X * 300.0;
+        for (eyes, reason) in [
+            (on_top - Vec3::Y * 3.0, "inside a block"),
+            (on_top.with_y(-3.0), "outside the world"),
+            (on_top.with_y(5000.0), "outside the world"),
+            (on_top.with_x(-500.0), "outside the world"),
+            (far, "the land there is not loaded"),
+        ] {
+            session.move_to(eyes, Instant::now());
+            let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
+            assert_eq!(moved, Err(reason), "{eyes}");
+            assert_eq!(session.take_moved(Instant::now()), None);
+            assert_eq!(session.eyes(Instant::now()).unwrap(), before);
+        }
+
+        // The server has this land, and the client does not. It is not next to the player's.
+        let (_, on_top) = top_to_the_east(&session, 100);
+        let terrain = &mut session.game.as_mut().unwrap().terrain;
+        let column = (on_top.with_y(0.0) / CHUNK_SIZE as f32).floor().as_ivec3();
+        terrain.remove(glam::IVec2::new(column.x, column.z));
+        session.move_to(on_top, Instant::now());
+        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
+        assert_eq!(moved, Err("the land there is not loaded"));
+
+        let mut walk = Walk::default();
+        let input = Input {
+            forward: 1.0,
+            jump: true,
+            ..Input::default()
+        };
+        walk.go(&mut session, input, Duration::from_millis(500))
+            .await;
+        assert!(walk.largest_correction() < 0.001, "{walk:?}");
+        assert_ne!(session.eyes(Instant::now()).unwrap(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_who_gets_no_answer_goes_on() {
+        // A shared server never answers.
+        let mut session = join(start_server().await, "waiter");
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+        let before = session.eyes(Instant::now()).unwrap();
+        let (_, eyes) = top_to_the_east(&session, 40);
+        let start = Instant::now();
+
+        session.move_to(eyes, start);
+
+        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
+        assert_eq!(moved, Err("no answer"));
+        let waited = start.elapsed().as_secs_f64();
+        assert!((1.9..3.0).contains(&waited), "{waited}");
+        assert_eq!(session.eyes(Instant::now()).unwrap(), before);
+
+        // An answer that comes even later is not taken for one to the next request.
+        session.move_to(eyes, Instant::now());
+        let game = session.game.as_mut().unwrap();
+        game.receive(Event::MoveAnswer {
+            id: 1,
+            result: Ok([1.0, 2.0, 3.0]),
+        });
+        assert_eq!(session.take_moved(Instant::now()), None);
+        assert_eq!(session.eyes(Instant::now()).unwrap(), before);
+        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
+        assert_eq!(moved, Err("no answer"));
+        let forward = Input {
+            forward: 1.0,
+            jump: true,
+            ..Input::default()
+        };
+        (Walk::default().go(&mut session, forward, Duration::from_millis(500))).await;
+        assert_ne!(session.eyes(Instant::now()).unwrap(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn positions_from_before_a_move_do_not_undo_it() {
+        let (address, _) = start_fake_server(land(), None).await;
+        let mut session = join(address, "flyer");
+        play_until(&mut session, "land", can_walk).await;
+        let (events, queue) = tokio::sync::mpsc::channel(EVENT_QUEUE);
+        session.events = queue;
+        let body = *session.game.as_ref().unwrap().prediction.body();
+        session.move_to(Vec3::new(5.0, 50.0, 5.0), Instant::now());
+
+        // Both arrive before the next frame.
+        let update = Update {
+            received: Instant::now(),
+            last_input: 0,
+            body,
+            others: Vec::new(),
+            clock: None,
+        };
+        let there = [5.0, 48.0, 5.0];
+        let answer = Event::MoveAnswer {
+            id: 1,
+            result: Ok(there),
+        };
+        assert!(events.try_send(Event::Positions(update)).is_ok());
+        assert!(events.try_send(answer).is_ok());
+        session.receive();
+
+        assert_eq!(session.take_moved(Instant::now()), Some(Ok(())));
+        let game = session.game.as_ref().unwrap();
+        assert_eq!(game.prediction.body().position, there);
+        assert_eq!(game.prediction.body().velocity, [0.0; 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_connection_drops_a_waiting_move() {
+        let server = start_server().await;
+        let (listener, address) = listen().await;
+        let relay = start_relay(listener, server, Duration::ZERO);
+        let mut session = join(address, "loser");
+        play_until(&mut session, "land", can_walk).await;
+        let eyes = session.eyes(Instant::now()).unwrap();
+        // The limit never ends this one.
+        session.move_to(eyes, Instant::now() + Duration::from_secs(3600));
+
+        relay.abort();
+        let lost = |session: &Session| title(session) == "Connection lost";
+        play_until(&mut session, "losing the connection", lost).await;
+        let listener = TcpListener::bind(address).await.unwrap();
+        start_relay(listener, server, Duration::ZERO);
+        play_until(&mut session, "joining again", can_walk).await;
+
+        assert_eq!(session.take_moved(Instant::now()), None);
+        let number = |session: &Session| session.game.as_ref().unwrap().prediction.last_number();
+        play_until(&mut session, "inputs", |session| number(session) > 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_is_moved_without_a_connection() {
+        let pong = server_message::Message::Pong(Pong { id: 1 });
+        let (address, _) = start_fake_server([land(), vec![pong]].concat(), None).await;
+        let mut session = join(address, "loser");
+        let lost = |session: &Session| title(session) == "Connection lost";
+        play_until(&mut session, "losing the connection", lost).await;
+
+        session.move_to(Vec3::new(5.0, 50.0, 5.0), Instant::now());
+
+        let moved = session.take_moved(Instant::now());
+        assert_eq!(moved, Some(Err("not connected")));
     }
 
     /// A server that saves the world, and what stops it and waits until it is saved.
