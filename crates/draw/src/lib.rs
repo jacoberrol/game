@@ -28,7 +28,7 @@ pub use highlight::Highlight;
 pub use icons::{draw_items, item_corners};
 pub use light::Daylight;
 pub use looks::{Material, looks};
-pub use mesh::{BlockLook, Chance, Looks, Shape};
+pub use mesh::Looks;
 pub use people::PEOPLE;
 pub use pose::{Walk, is_in_air, on_slope, step_length};
 pub use render::{Gpu, Scene};

@@ -683,7 +683,7 @@ impl Scene {
         }
     }
 
-    pub fn format(&self) -> wgpu::TextureFormat {
+    pub(crate) fn format(&self) -> wgpu::TextureFormat {
         self.format
     }
 
@@ -791,7 +791,7 @@ impl Scene {
     /// Draws small pictures next to each other, seen from the same place in the light of day.
     /// What is around them can be seen through. They get no shadows, so this needs no shadow
     /// maps. `target` must have the format of the scene.
-    pub fn draw_pictures(
+    pub(crate) fn draw_pictures(
         &self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,

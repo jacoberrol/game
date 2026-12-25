@@ -76,7 +76,7 @@ impl Chance {
 
 /// The look for block number `n` is at `n`. Air has number 0, so the look there is for
 /// numbers that have none.
-pub struct Looks(pub Vec<BlockLook>);
+pub struct Looks(pub(crate) Vec<BlockLook>);
 
 impl Looks {
     /// The number of the look for a block. `None` for air.
@@ -87,17 +87,17 @@ impl Looks {
     }
 
     /// How many blocks far a block shines, or 0.
-    pub fn light(&self, block: u16) -> u8 {
+    pub(crate) fn light(&self, block: u16) -> u8 {
         (self.number(block)).map_or(0, |look| self.0[usize::from(look)].light)
     }
 
     /// What a block means for the slopes next to it.
-    pub fn role(&self, block: u16) -> Role {
+    pub(crate) fn role(&self, block: u16) -> Role {
         (self.number(block)).map_or(Role::Empty, |look| self.0[usize::from(look)].role)
     }
 
     /// `None` for air.
-    pub fn shape(&self, block: u16) -> Option<Shape> {
+    pub(crate) fn shape(&self, block: u16) -> Option<Shape> {
         (self.number(block)).map(|look| self.0[usize::from(look)].shape)
     }
 }

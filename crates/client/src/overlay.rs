@@ -171,35 +171,33 @@ fn on_screen(camera: &Camera, point: Vec3, screen: Rect) -> Option<Pos2> {
 
 #[cfg(test)]
 mod tests {
+    use game_core::catalog::{Catalog, ItemNumbers, Pattern};
     use game_core::chunk::Chunk;
+    use game_core::movement::Spaces;
     use game_core::position::LocalPos;
-    use game_core::slope::Role;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
-    use game_draw::{BlockLook, Chance, Looks, PEOPLE, Shape, Walk};
+    use game_draw::{PEOPLE, Walk, looks};
     use glam::IVec2;
 
     use super::*;
+    use crate::world::tests::{ITEMS, RECIPES};
 
-    /// Land with a wall of one kind of block, 1 thick and 3 high, at z = 10.
-    fn wall_of(shape: Shape) -> Terrain {
-        let look = BlockLook {
-            shape,
-            rounding: 0.0,
-            lumps: 0,
-            tufts: 0.0,
-            flowers: Chance::default(),
-            autumn: Chance::default(),
-            light: 0,
-            role: Role::Solid,
-            inside: 0,
-        };
+    /// Land with a wall of a block with this pattern, 1 thick and 3 high, at z = 10.
+    fn wall_of(pattern: Pattern) -> Terrain {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog).unwrap();
+        let pattern_of = |id: &str| Some(catalog.item(id)?.block.as_ref()?.look.as_ref()?.pattern);
+        let mut entries = numbers.entries();
+        let (block, _) = (entries.find(|(_, id)| pattern_of(id) == Some(pattern))).unwrap();
+        let (looks, _) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
         let mut chunks = vec![Chunk::default(); (WORLD_HEIGHT / CHUNK_SIZE) as usize];
         for x in 0..CHUNK_SIZE as i32 {
             for y in 0..3 {
-                chunks[0].set(LocalPos::new(x, y, 10).unwrap(), 1);
+                chunks[0].set(LocalPos::new(x, y, 10).unwrap(), block);
             }
         }
-        let mut terrain = Terrain::new(Looks(vec![look]), 32.0);
+        let mut terrain = Terrain::new(looks, 32.0);
         terrain.insert(IVec2::ZERO, chunks);
         terrain
     }
@@ -212,17 +210,17 @@ mod tests {
         };
         let eyes = Vec3::new(16.5, 1.7, 5.5);
         let behind_wall = Vec3::new(16.5, 0.0, 15.5);
-        for (shape, hides) in [
-            (Shape::Cube, true),
-            (Shape::Clump, true),
-            (Shape::Pane, false),
-            (Shape::Plant, false),
+        for (pattern, hides) in [
+            (Pattern::Brick, true),
+            (Pattern::Leaves, true),
+            (Pattern::Glass, false),
+            (Pattern::Plant, false),
         ] {
-            let terrain = wall_of(shape);
-            assert_eq!(is_shown(&terrain, eyes, behind_wall), !hides, "{shape:?}");
+            let terrain = wall_of(pattern);
+            assert_eq!(is_shown(&terrain, eyes, behind_wall), !hides, "{pattern:?}");
         }
 
-        let terrain = wall_of(Shape::Cube);
+        let terrain = wall_of(Pattern::Brick);
         assert!(is_shown(&terrain, eyes, Vec3::new(16.5, 0.0, 8.5)));
         // Over the wall.
         assert!(is_shown(&terrain, eyes.with_y(6.0), behind_wall));

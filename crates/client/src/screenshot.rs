@@ -898,6 +898,8 @@ fn encode_png(pixels: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
 
 #[cfg(test)]
 mod tests {
+    use game_core::catalog::Pattern;
+
     use super::*;
 
     #[test]
@@ -947,14 +949,16 @@ mod tests {
                 .iter()
                 .all(|at| matches!(at % CHUNK_SIZE, 0 | 31))
         };
-        let is_leaf = |(_, block): &(BlockPos, u16)| {
-            studio.terrain.shape(*block) == Some(game_draw::Shape::Clump)
-        };
-        let (leaves, ground): (Vec<_>, Vec<_>) = places.iter().copied().partition(is_leaf);
-        let corners: Vec<_> = places.iter().copied().filter(at_border).collect();
         let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
+        let is_leaf = |(_, block): &(BlockPos, u16)| {
+            let item = numbers.id(*block).and_then(|id| catalog.item(id));
+            let look = item.and_then(|item| item.block.as_ref()?.look.as_ref());
+            look.is_some_and(|look| look.pattern == Pattern::Leaves)
+        };
+        let (leaves, ground): (Vec<_>, Vec<_>) = places.iter().copied().partition(is_leaf);
+        let corners: Vec<_> = places.iter().copied().filter(at_border).collect();
         let shines = |id: &str| (catalog.item(id)).is_some_and(|item| item.light.is_some());
         let mut entries = numbers.entries();
         let (light, _) = entries.find(|(_, id)| shines(id)).unwrap();

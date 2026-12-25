@@ -389,12 +389,12 @@ impl Terrain {
     }
 
     /// `None` for air.
-    pub fn shape(&self, block: u16) -> Option<Shape> {
+    pub(crate) fn shape(&self, block: u16) -> Option<Shape> {
         self.looks.shape(block)
     }
 
     /// What is cut off the block at a position.
-    pub fn slope(&self, pos: BlockPos) -> Slope {
+    pub(crate) fn slope(&self, pos: BlockPos) -> Slope {
         let slope = Slope::at(pos, |pos| {
             (self.block(pos)).map_or(Role::Solid, |block| self.looks.role(block))
         });
@@ -422,7 +422,7 @@ impl Terrain {
 
     /// Starts building what the camera at `position` can see and is not built yet, or not with
     /// the right detail. Returns columns that are now too far away and must no longer be drawn.
-    pub fn update(&mut self, position: Vec3) -> Vec<Column> {
+    pub(crate) fn update(&mut self, position: Vec3) -> Vec<Column> {
         while let Some(channels) = &self.channels
             && let Ok(done) = channels.results.try_recv()
         {
@@ -448,12 +448,12 @@ impl Terrain {
     /// Takes the next change of what is drawn. Take all of them before each frame, and before
     /// [`next_mesh`](Self::next_mesh). They also count for columns that were taken but are not
     /// drawn yet.
-    pub fn next_patch(&mut self) -> Option<Patch> {
+    pub(crate) fn next_patch(&mut self) -> Option<Patch> {
         self.patches.pop_front()
     }
 
     /// Takes the next column to draw. It replaces an earlier one at the same place.
-    pub fn next_mesh(&mut self) -> Option<ColumnMesh> {
+    pub(crate) fn next_mesh(&mut self) -> Option<ColumnMesh> {
         self.ready.pop_front()
     }
 

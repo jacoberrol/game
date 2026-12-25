@@ -13,7 +13,7 @@ const REACH: f32 = 0.7;
 pub struct Figure {
     /// The middle of the feet.
     pub feet: Vec3,
-    pub look: Look,
+    pub(crate) look: Look,
     /// Already turned to where the player looks.
     bones: Bones,
 }
@@ -49,12 +49,12 @@ impl Figure {
     }
 
     /// The lowest and the highest corner of a box around it, in any pose.
-    pub fn bounds(&self) -> [Vec3; 2] {
+    pub(crate) fn bounds(&self) -> [Vec3; 2] {
         let reach = Vec3::new(REACH, 0.2, REACH);
         [self.feet - reach, self.top() + reach]
     }
 
-    pub fn placed(&self) -> Placed {
+    pub(crate) fn placed(&self) -> Placed {
         let rows = |bone: &glam::Affine3A| {
             let matrix = glam::Mat4::from(*bone);
             [matrix.row(0), matrix.row(1), matrix.row(2)]
@@ -66,7 +66,7 @@ impl Figure {
     }
 
     /// Whether a point is inside the body, from where only its insides could be seen.
-    pub fn is_around(&self, point: Vec3) -> bool {
+    pub(crate) fn is_around(&self, point: Vec3) -> bool {
         let from_feet = point - self.feet;
         let level = glam::Vec2::new(from_feet.x, from_feet.z);
         level.length() < 0.4 && (0.0..HEIGHT + 0.1).contains(&from_feet.y)

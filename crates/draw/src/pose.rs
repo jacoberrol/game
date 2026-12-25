@@ -139,7 +139,7 @@ impl Walk {
         self.phase = (self.phase + steps * (1.0 - 0.8 * self.air)).fract();
     }
 
-    pub fn bones(&self, stance: &Stance) -> Bones {
+    pub(crate) fn bones(&self, stance: &Stance) -> Bones {
         let weight = stance.weight;
         let speed = self.velocity.length();
         let gait = Gait::at(speed);
