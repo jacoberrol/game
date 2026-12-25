@@ -21,7 +21,7 @@ later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
 
 ```
 proto/game.proto     network protocol
-data/                blocks, recipes, world generation, clock, economy numbers
+data/                blocks, recipes, world generation, clock, people, economy numbers
 assets/              the saved pixel art set: finished textures and their prompts
 crates/core/         chunks, world generation, movement, clock, recipes, economy; no I/O
 crates/proto/        generated protocol code
@@ -240,8 +240,15 @@ only as a hash.
   whole pixels, and only turn in small steps that fade into each other, so that shadows do not
   crawl. So while the sun moves there are four. They stay near the land when the camera is high
   above it.
-- Players are built in code: a head and a body in a color that depends on the ID, and feet that
-  show where they look. Your own body is only drawn while the camera flies.
+- People are built in code from parts and colors in `data/people.toml`, which is built into the
+  client. A look follows from the name alone, so the server knows nothing about it. If several
+  people have the same name, the lowest ID keeps that look and the others also mix in their ID.
+- Each look has one mesh with bones, made once: a fine one up to 12 m away and a simple one
+  beyond and for shadows. The graphics card bends it. The shader paints knits, seams and buttons.
+- Legs move with the distance covered, so that feet do not slide. The walk is worked out from
+  the positions drawn, and the server sends nothing for it. Someone is in the air when no solid
+  block is close under their feet.
+- Your own body is only drawn while the camera flies.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
 - Your own movement is immediate, using the same movement code as the server. Each position
@@ -255,8 +262,9 @@ only as a hash.
 - `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player
-  sees. `--date 12-21 --time 15:15` chooses the date and the time of day,
-  and `--look 225` turns the camera to the southwest.
+  sees. With `--people`, it shows people: `line-up` and `walking` from the front, the side and
+  the back, and `landscape` a few of them outside. `--date 12-21 --time 15:15` chooses the date
+  and the time of day, and `--look 225` turns the camera to the southwest.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
 

@@ -40,6 +40,21 @@ Not in the first version: combat, monsters, hunger, death, farming, sound, mobil
   economic rules count real days.
 - The sun moves on while the server is down. Upkeep and machines do not.
 
+## How people look
+
+- People are tall and slim, with small hands, sturdy boots and **no face (chosen by Jake)**. Hair,
+  clothes and feet show where they look. They have the ink lines and flat shade of the world.
+- Everyone is as big as the space they take up: 0.6 m wide and 1.8 m tall. Swinging hands and
+  feet can reach up to 0.15 m out of it.
+- There are ten skin tones, from pale to deep brown. All are equally likely, and none goes with
+  certain hair or clothes. Hair differs in style, texture and color.
+- Clothes are clean, simple and for everyday: knitted sweaters, shirts, wool coats, rain
+  jackets, scarves, hats, trousers and boots in muted colors. No logos, folk costumes or uniforms.
+- A look follows from the name, so someone always looks the same. Among twenty people, hardly
+  ever do two have the same top color, hair and extra.
+- Legs and arms swing as fast as someone walks, and settle within a moment of stopping.
+- NPC traders will be made from the same parts, so they belong to the same world.
+
 ## Resources and deposits
 
 Players gather by hand anywhere. Machines only work on **deposits**: marked rich spots,

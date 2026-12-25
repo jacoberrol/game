@@ -165,10 +165,12 @@ mod tests {
     use game_core::chunk::Chunk;
     use game_core::position::LocalPos;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
-    use glam::{IVec2, Vec2};
+    use glam::IVec2;
 
     use super::*;
     use crate::mesh::{BlockLook, Chance, Looks, Shape};
+    use crate::people::PEOPLE;
+    use crate::pose::Walk;
 
     /// Land with a wall of one kind of block, 1 thick and 3 high, at z = 10.
     fn wall_of(shape: Shape) -> Terrain {
@@ -194,7 +196,7 @@ mod tests {
     #[test]
     fn names_are_hidden_with_the_player() {
         let is_shown = |terrain: &Terrain, eyes: Vec3, feet: Vec3| {
-            let player = Figure::new(1, feet, 0.0, Vec2::new(0.6, 1.8));
+            let player = Figure::new(PEOPLE.look_of("Ann"), feet, 0.0, &Walk::default());
             Name::above(&player, "Ann", &Camera::new(eyes, 0.0, 0.0), terrain).is_some()
         };
         let eyes = Vec3::new(16.5, 1.7, 5.5);

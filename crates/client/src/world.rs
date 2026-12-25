@@ -8,6 +8,7 @@ use game_core::catalog::{Catalog, Color, ItemNumbers, Look, MAX_COLORS, Pattern,
 use game_core::movement::{Settings, SolidBlocks};
 
 use crate::mesh::{BlockLook, Chance, Looks, Shape};
+use crate::random::Random;
 
 pub struct World {
     pub movement: Settings,
@@ -118,18 +119,8 @@ fn material(look: &Look) -> Material {
 
 /// Three colors that are always the same for an ID, and most likely unlike those of others.
 fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
-    // The FNV-1a hash, which gives the same result on every computer.
-    let mut random = id.bytes().fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    // The SplitMix64 random number generator, as a number from 0 to 1.
-    let mut random = move || {
-        random = random.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut bits = random;
-        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((bits ^ (bits >> 31)) >> 40) as f32 / (1 << 24) as f32
-    };
+    let mut random = Random::from_text(id);
+    let mut random = || random.next();
     let color = |hue: f32, saturation: f32, brightness: f32| {
         Color([0.0, 4.0, 2.0].map(|offset| {
             let strength = ((hue * 6.0 + offset) % 6.0 - 3.0).abs() - 1.0;
@@ -147,7 +138,7 @@ fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
     ]
 }
 
-fn to_linear(Color(channels): Color) -> LinearColor {
+pub fn to_linear(Color(channels): Color) -> LinearColor {
     let [r, g, b] = channels.map(|channel| {
         let channel = f32::from(channel) / 255.0;
         if channel <= 0.04045 {
