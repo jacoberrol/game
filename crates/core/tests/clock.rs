@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use game_core::clock::{Clock, Date, REAL_YEAR, Settings, parse_length};
+use game_core::clock::{Clock, Date, Moment, REAL_YEAR, Settings, parse_length};
 
 const SETTINGS: &str = include_str!("../../../data/clock.toml");
 const DAY: f64 = 86_400.0;
@@ -251,5 +251,66 @@ fn clocks_and_settings_with_bad_numbers_are_refused() {
         "latitude = 54\nday_length = 0",
     ] {
         assert!(Settings::parse(wrong).is_err(), "{wrong}");
+    }
+}
+
+/// Goes on to the next moment, and also returns how many hours that took.
+fn go_on(clock: Clock) -> (Moment, f64, Clock) {
+    let (moment, part) = clock.next_moment();
+    (moment, part * 24.0, clock.later_in_day(part))
+}
+
+#[test]
+fn the_moments_of_a_day_follow_the_sun_of_the_date() {
+    use Moment::*;
+    for (date, sunrise, sunset) in [(MIDSUMMER_2026, 3.45, 20.55), (MIDWINTER_2026, 8.3, 15.7)] {
+        let mut now = clock(date, 1.0);
+        let expected = [
+            (Sunrise, sunrise),
+            (Midday, 12.0),
+            (Sunset, sunset),
+            (Midnight, 0.0),
+        ];
+        for (moment, hour) in expected {
+            let (reached, _, clock) = go_on(now);
+            assert_eq!(reached, moment);
+            assert_near(clock.time * 24.0, hour, 0.1);
+            now = clock;
+        }
+        assert_eq!(go_on(now).0, Sunrise);
+    }
+}
+
+#[test]
+fn every_date_has_four_moments_in_order() {
+    use Moment::*;
+    for day in 0..365 {
+        let start = clock(YEAR_2026 + f64::from(day) * DAY, 0.0);
+        let mut now = start;
+        let mut hours = 0.0;
+        for expected in [Sunrise, Midday, Sunset, Midnight] {
+            let (moment, passed, clock) = go_on(now);
+            assert_eq!(moment, expected, "on day {day}");
+            // Never back, and never a step too small to see.
+            assert!(passed > 3.0, "{passed} h to {moment} on day {day}");
+            assert!(clock.check().is_ok());
+            assert_eq!(clock.season, start.season);
+            hours += passed;
+            now = clock;
+        }
+        assert_near(hours, 24.0, 1e-6);
+    }
+}
+
+#[test]
+fn a_moment_that_is_almost_there_counts_as_reached() {
+    let minutes = |minutes: f64| clock(MIDSUMMER_2026, 12.0 + minutes / 60.0).next_moment().0;
+    assert_eq!(minutes(-2.0), Moment::Midday);
+    for reached in [-0.5, -1e-9, 0.0, 1e-9, 2.0] {
+        assert_eq!(
+            minutes(reached),
+            Moment::Sunset,
+            "{reached} minutes from midday"
+        );
     }
 }
