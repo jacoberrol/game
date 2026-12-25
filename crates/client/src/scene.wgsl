@@ -169,10 +169,16 @@ fn grown_position(input: Input) -> vec3f {
     }
     // The corner of one side can be in the middle of the edge of another, and rounding
     // would leave tiny gaps there. Growing sides by a small part of a pixel closes them.
-    // Rounded edges always have matching corners.
-    let at = at_edges(input.place) * (1.0 - outer_edges(input.packed));
+    // Rounded edges always have matching corners. A slope can go on past an open side.
+    let sloped = is_sloped(side, input.normal.xyz);
+    let at = at_edges(input.place) * select(1.0 - outer_edges(input.packed), vec4f(1.0), sloped);
     let grow = at * distance(world, view.camera.xyz) * GAP_COVER;
-    return world + SIDE_U[side] * (grow.y - grow.x) + SIDE_V[side] * (grow.w - grow.z);
+    let along = SIDE_U[side] * (grow.y - grow.x) + SIDE_V[side] * (grow.w - grow.z);
+    // Within its plane, up or down along the slope. The sides below it reach
+    // a little higher, because at a flat angle one could see in between.
+    let away = 2.0 * input.place.w * distance(world, view.camera.xyz) * GAP_COVER;
+    let up = select(away, -dot(along, input.normal.xyz) / input.normal.y, sloped);
+    return world + along + vec3f(0.0, up, 0.0);
 }
 
 // 1 for each edge that a corner is at, in the order of `outer_edges`.
@@ -224,6 +230,11 @@ fn seen_color(input: VertexOutput) -> vec4f {
         case 2, 5: { p = input.world.xy; }
         default: { p = input.world.xz; }
     }
+    if is_sloped(side, normal) {
+        // On slopes, it goes up along them. They are longer than they are high.
+        let down = normalize(normal.xz);
+        p = vec2f(dot(input.world.xz, vec2f(-down.y, down.x)), 1.41421 * input.world.y);
+    }
 
     var color: vec4f;
     // How much it shines by itself.
@@ -249,6 +260,11 @@ fn seen_color(input: VertexOutput) -> vec4f {
     let lit = lit_color(color.rgb, input.world, normal, soft, input.light, p, pixel, strokes);
     let shining = mix(lit, max(lit, color.rgb), shine);
     return vec4f(in_air(shining, input.world), color.a);
+}
+
+// Whether this is the top of a block that is cut off.
+fn is_sloped(side: u32, normal: vec3f) -> bool {
+    return side == UP && abs(normal.y - 0.70711) < 0.01;
 }
 
 fn color_of(input: VertexOutput, number: u32) -> vec3f {
@@ -397,10 +413,15 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
         }
         case TILES: {
             seam_ink = 0.3;
-            // Tiles on top point to the edge where the roof goes down.
             var at = q;
+            var tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
             let open = outer_edges(input.packed);
-            if side == UP {
+            if is_sloped(side, normalize(input.normal)) {
+                // One plane, where the blocks hardly show.
+                tint = 1.0;
+                seam_ink = 0.1;
+            } else if side == UP {
+                // Tiles on top point to the edge where the roof goes down.
                 if open.w > 0.0 {
                     at = vec2f(q.y, -q.x);
                 } else if open.z > 0.0 {
@@ -412,7 +433,6 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
                 }
             }
             let tile = scale(at, vec2f(1.0 / 3.0, 1.0 / 3.0), pixel);
-            let tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
             color = mix(a, b, smoothstep(0.25, 0.75, tile.y)) * tint;
             color = mix(color, c, step(0.84, tile.y) * 0.55);
             color *= 1.0 + 1.2 * wash(p * 1.6 + tile.y * 9.0, pixel * 1.6);

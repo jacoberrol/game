@@ -75,6 +75,8 @@ inputs = { ore = 1, coal = 1 }
 - **`door = true`** makes a block that players open and close. Closed, it fills its whole block, and
   open, nothing. It cannot be a storage or a ladder too.
 - **`ladder = true`** makes a block that players climb. It must not be solid.
+- **`slopes = true`**, a part of `block`, makes blocks that become smooth slopes where they are laid
+  as steps. It must be a solid cube that cannot be seen through.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
   - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick`,
     `glass`, `tiles`, `cloth`, `plates`, `lamp`, `chest`, `door` or `ladder`. `leaves` also makes one soft surface
@@ -362,9 +364,15 @@ only as a hash.
 - Chunks are 32 x 32 x 32 blocks. Meshes are built on background threads. A chunk needs the
   blocks of all neighbors that touch it first, so the world is loaded in whole columns,
   nearest first, up to 8 chunks away.
-- Blocks are cubes of 1 m for building and collision, and only look rounded. The mesh rounds
-  the edges where no other block follows. Leaves can stick out of their block by half a metre.
+- Blocks are cubes of 1 m for building and collision, except for slopes, and only look rounded.
+  The mesh rounds the edges where no other block follows. Leaves can stick out of their block by
+  half a metre.
   Random details depend on the place in the world, never on the chunk or the loading order.
+- The shape of a slope follows only from the blocks up to 2 away, so it is neither saved nor sent.
+  `slope.rs` in `crates/core` works it out, for movement and for what players point at on both
+  sides, and `slopes.rs` in the client draws the same shape with sharp edges. Players are boxes that
+  stand on the highest place under them. On a slope, people are drawn a little lower, so that
+  their feet touch it.
 - Leaves that touch are drawn as one mass. The outer sides of their blocks bend towards a smooth
   shape, which depends only on the blocks up to 3 away and the place in the world. A few single
   leaves stick out, and the outline is pushed back so that it mostly shows around the whole.
@@ -419,9 +427,9 @@ only as a hash.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
 - A changed block replaces the old one at once, and all chunks that show it are built again:
-  those within 1 block, and within 4 for leaves and doors. Threads of their own build them ahead of new
-  land. They appear in the same frame, so there is no hole or seam between them. The light of
-  all chunks that the change can reach is part of this.
+  those within 1 block, and within 4 for leaves, doors and slopes. Threads of their own build them
+  ahead of new land. They appear in the same frame, so there is no hole or seam between them. The
+  light of all chunks that the change can reach is part of this.
 - The client finds the block looked at with the same code as the server. It shows how far digging
   is, but only the server changes blocks and items. If the server refuses, digging starts again.
 - The pictures of items in the bar are the blocks themselves, drawn once for each game into one
@@ -463,7 +471,8 @@ only as a hash.
   the back, and `landscape` a few of them outside. `--date 12-21 --time 15:15` chooses the date
   and the time of day, and `--look 225` turns the camera to the southwest.
 - `--doors` shows doors, ladders and chests that face all ways, from
-  `crates/client/src/doors_scene.toml`.
+  `crates/client/src/doors_scene.toml`. `--roofs` shows roofs of all shapes, from
+  `crates/client/src/roofs_scene.toml`.
 - `--building 0.6` adds the outline of the block looked at, digging that is 60 percent done, and
   a full bar. `--from x,y,z` and `--pitch` move the camera. `--scale 2` draws the overlay as on
   a screen with small pixels, or in a window of half the size.

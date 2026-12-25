@@ -1,54 +1,69 @@
 // The outline of the block that the player looks at, and cracks while it is dug. Both are on
-// the sides of a box that is a little larger than the block.
+// the flat parts of a shape that is a little larger than the block.
+
+const PAPER = vec3f(0.98, 0.86, 0.62);
+
+// The same as `Vertex` in `highlight.rs`. `cracks` is how far they have spread, from 0 to 1. `lift`
+// is how many blocks nearer the shape counts as, for blocks that stick out of their place.
+struct Input {
+    @location(0) position: vec3f,
+    @location(1) outwards: vec3f,
+    @location(2) at: vec3f,
+    @location(3) normal: vec3f,
+    @location(4) edge_0: vec3f,
+    @location(5) edge_1: vec3f,
+    @location(6) edge_2: vec3f,
+    @location(7) edge_3: vec3f,
+    @location(8) edge_4: vec3f,
+    @location(9) cracks: f32,
+    @location(10) lift: f32,
+}
 
 struct VertexOutput {
     @builtin(position) position: vec4f,
     @location(0) world: vec3f,
-    // From 0 to 1 in the box.
+    // From 0 to 1 in the block.
     @location(1) at: vec3f,
     @location(2) @interpolate(flat) normal: vec3f,
     @location(3) @interpolate(flat) cracks: f32,
-    @location(4) @interpolate(flat) size: vec3f,
+    // For each edge of this part: how far away its line is, how far along it this is, and how
+    // long the edge is.
+    @location(4) edge_0: vec3f,
+    @location(5) edge_1: vec3f,
+    @location(6) edge_2: vec3f,
+    @location(7) edge_3: vec3f,
+    @location(8) edge_4: vec3f,
 }
 
-const PAPER = vec3f(0.98, 0.86, 0.62);
-
-const CORNERS = array(vec2f(0, 0), vec2f(1, 0), vec2f(1, 1), vec2f(0, 0), vec2f(1, 1), vec2f(0, 1));
-const SIDE_U = array(vec3f(0, 1, 0), vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 1, 0));
-const SIDE_V = array(vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 1, 0), vec3f(0, 1, 0), vec3f(0, 0, 1), vec3f(1, 0, 0));
-
-// `cracks` is how far they have spread, from 0 to 1. `lift` is how many blocks nearer the box
-// counts as, for blocks that stick out of their place.
 @vertex
-fn vertex(
-    @builtin(vertex_index) index: u32,
-    @location(0) low: vec3f,
-    @location(1) size: vec3f,
-    @location(2) cracks: f32,
-    @location(3) lift: f32,
-) -> VertexOutput {
-    let corner = CORNERS[index % 6];
-    let u = SIDE_U[index / 6];
-    let v = SIDE_V[index / 6];
-    let normal = cross(u, v);
-    let at = u * corner.x + v * corner.y + max(normal, vec3f());
-    let middle = low + 0.5 * size;
-    let away = distance(middle, view.camera.xyz);
-    let world = middle + (at - 0.5) * (size + 0.008 + 0.002 * away);
+fn vertex(input: Input) -> VertexOutput {
+    let away = distance(input.position, view.camera.xyz);
+    let world = input.position + input.outwards * (0.004 + 0.001 * away);
     var position = on_screen(world);
-    if lift > 0.0 {
-        let nearer = on_screen(world - normalize(world - view.camera.xyz) * min(lift, 0.8 * away));
+    if input.lift > 0.0 {
+        let nearer = on_screen(world - normalize(world - view.camera.xyz) * min(input.lift, 0.8 * away));
         position.z = nearer.z / nearer.w * position.w;
     }
-    return VertexOutput(position, world, at, normal, cracks, size);
+    return VertexOutput(position, world, input.at, input.normal, input.cracks,
+        input.edge_0, input.edge_1, input.edge_2, input.edge_3, input.edge_4);
 }
 
 @fragment
 fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let pixel = length(fwidth(input.world)) * 0.7;
-    let away = distance(input.world, view.camera.xyz);
-    let to_edges = min(input.at, 1.0 - input.at) * input.size + 9.0 * abs(input.normal);
-    let edge = min(to_edges.x, min(to_edges.y, to_edges.z));
+    let edges = array(input.edge_0, input.edge_1, input.edge_2, input.edge_3, input.edge_4);
+    var edge = 9.0;
+    var along = 0.0;
+    var long = 1.0;
+    for (var i = 0; i < 5; i++) {
+        let on_edge = clamp(edges[i].y, 0.0, edges[i].z);
+        let away = length(vec2f(edges[i].x, edges[i].y - on_edge));
+        if away < edge {
+            edge = away;
+            along = on_edge;
+            long = edges[i].z;
+        }
+    }
     let wave = noise3(input.world * 5.0) - 0.5;
     // A thin paper line with ink on its inner side, to be seen on anything. `fine` is how much
     // of the block one pixel is across the line. `point` is the same for 1 of 1080 parts of the
@@ -59,14 +74,9 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let ink_end = paper_end + max(0.0075, 1.8 * point) * (1.0 + 0.4 * wave);
     var paper = soft_step(paper_end, edge, 0.6 * fine);
     var line = 1.0 - soft_step(ink_end, edge, 0.6 * fine);
-    // Pen strokes along each edge, with one around each corner. The place along the edge
-    // is the one that is neither the normal nor the way to the edge.
-    let across = select(select(vec3f(0, 0, 1), vec3f(0, 1, 0), to_edges.y <= to_edges.z),
-        vec3f(1, 0, 0), to_edges.x <= min(to_edges.y, to_edges.z));
-    let is_along = 1.0 - across - abs(input.normal);
-    let long = dot(input.size, is_along);
+    // Pen strokes along each edge, with one around each corner.
     let dashes = max(round(6.0 * long), 1.0);
-    let from_dash = abs(fract(dot(input.at, is_along) * dashes + 0.5) - 0.5) * long / dashes;
+    let from_dash = abs(fract(along / long * dashes + 0.5) - 0.5) * long / dashes;
     let end = 0.052 + 0.012 * wave;
     paper = max(paper, soft_step(end - (ink_end - paper_end), from_dash, 0.6 * pixel));
     line *= 1.0 - soft_step(end, from_dash, 0.6 * pixel);
@@ -85,7 +95,7 @@ fn cracks(at: vec3f, normal: vec3f, spread: f32, pixel: f32) -> f32 {
         return 0.0;
     }
     // The place on this side, with other pieces on each.
-    let side = select(select(at.xy, at.xz, abs(normal.y) > 0.5), at.zy, abs(normal.x) > 0.5);
+    let side = select(select(at.xy, at.xz, abs(normal.y) > 0.5), at.zy, abs(normal.x) > 0.8);
     let wobble = vec2f(noise(side * 7.0), noise(side * 7.0 + 20.0)) - 0.5;
     let p = side * 3.1 + 0.25 * wobble + 40.0 + 11.0 * dot(normal, vec3f(1.0, 2.0, 3.0));
     let cell = floor(p);
@@ -104,7 +114,10 @@ fn cracks(at: vec3f, normal: vec3f, spread: f32, pixel: f32) -> f32 {
             border = min(border, dot(0.5 * (to + nearest), normalize(between)));
         }
     }
-    let from_middle = length(at - 0.5) - 0.5;
+    // As if a slope were as far from the middle of the block as its sides.
+    let is_slope = normal.y > 0.5 && normal.y < 0.9;
+    let from_center = length(at - 0.5);
+    let from_middle = select(from_center, length(vec2f(from_center, 0.5)), is_slope) - 0.5;
     let reached = spread * 0.42 - from_middle + 0.10 * (noise3(at * 4.0 + 9.0) - 0.5);
     let width = 0.042 * smoothstep(0.0, 0.22, reached) * (0.6 + 0.6 * spread);
     return smoothstep(width + 1.6 * pixel, width - 1.6 * pixel, border) * smoothstep(0.0, 0.03, reached);

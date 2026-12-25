@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
 use game_core::block::{BlockState, Facing};
 use game_core::catalog::AIR;
+use game_core::slope::{Role, Slope};
 use glam::{BVec3, I16Vec3, IVec3, Vec3};
 
 const SIZE: i32 = CHUNK_SIZE as i32;
@@ -52,6 +53,8 @@ pub struct BlockLook {
     pub autumn: Chance,
     /// How many blocks far it shines, or 0.
     pub light: u8,
+    /// What it means for slopes next to it.
+    pub role: Role,
 }
 
 /// Something that only some places get, in one of several colors.
@@ -86,6 +89,11 @@ impl Looks {
         (self.number(block)).map_or(0, |look| self.0[usize::from(look)].light)
     }
 
+    /// What a block means for the slopes next to it.
+    pub fn role(&self, block: u16) -> Role {
+        (self.number(block)).map_or(Role::Open, |look| self.0[usize::from(look)].role)
+    }
+
     /// `None` for air.
     pub fn shape(&self, block: u16) -> Option<Shape> {
         (self.number(block)).map(|look| self.0[usize::from(look)].shape)
@@ -106,7 +114,8 @@ pub struct Vertex {
     /// 1 each, the [`Paint`] with 4, and with 6 which way a cube faces or a random number.
     packed: u32,
     /// The place on the side along its two directions, a random number, and how high up on
-    /// the whole thing this is, all times 255.
+    /// the whole thing this is, all times 255. On the upright side of a cube, the last is whether
+    /// a slope can end there.
     place: [u8; 4],
 }
 
@@ -340,9 +349,14 @@ impl Builder<'_> {
         matches!(self.cell(pos), Cell::Block(_, there, _) if there == shape)
     }
 
+    /// Whether a whole cube is here.
+    fn is_whole(&self, pos: IVec3) -> bool {
+        self.has_shape(pos, Shape::Cube) && self.slope(pos) == Slope::WHOLE
+    }
+
     /// Whether nothing can be seen through this.
     pub fn is_opaque(&self, pos: IVec3) -> bool {
-        self.cell(pos) == Cell::Outside || self.has_shape(pos, Shape::Cube)
+        self.cell(pos) == Cell::Outside || self.is_whole(pos)
     }
 
     /// Whether nothing can be seen through any of the blocks around this one, corners too.
@@ -353,15 +367,21 @@ impl Builder<'_> {
 
     /// Whether this leaves no room for the rounded edge of a block next to it.
     fn is_full(&self, pos: IVec3) -> bool {
-        self.is_opaque(pos) || self.has_shape(pos, Shape::Pane)
+        matches!(
+            self.cell(pos),
+            Cell::Outside | Cell::Block(_, Shape::Cube | Shape::Pane, _)
+        )
     }
 
     /// Whether the edge of a block between the sides towards `a` and `b` is rounded.
-    fn is_rounded(&self, pos: IVec3, a: IVec3, b: IVec3) -> bool {
+    pub fn is_rounded(&self, pos: IVec3, a: IVec3, b: IVec3) -> bool {
         !self.is_full(pos + a) && !self.is_full(pos + b) && !self.is_full(pos + a + b)
     }
 
-    fn rounding(&self, pos: IVec3) -> f32 {
+    pub fn rounding(&self, pos: IVec3) -> f32 {
+        if self.slope(pos) != Slope::WHOLE {
+            return 0.0;
+        }
         // The next chunk may have another style, so its blocks keep their edges here.
         let is_inside = (pos & (SIZE - 1)) == pos;
         match self.cell(pos) {
@@ -408,6 +428,10 @@ impl Builder<'_> {
         if self.is_buried(pos) {
             return;
         }
+        let slope = self.slope(pos);
+        if slope != Slope::WHOLE {
+            return self.add_slope(pos, look, slope);
+        }
         for side in 0..CUBE.len() {
             self.add_side(pos, look, side);
         }
@@ -427,7 +451,8 @@ impl Builder<'_> {
         let is_glass_on_glass = self.style == Style::Plain
             && self.has_shape(pos, Shape::Pane)
             && self.has_shape(front, Shape::Pane);
-        if self.is_opaque(front) || self.cell(front) == self.cell(pos) || is_glass_on_glass {
+        let is_same = !self.has_shape(pos, Shape::Cube) && self.cell(front) == self.cell(pos);
+        if self.is_covered(pos, normal) || is_same || is_glass_on_glass {
             // A cube next to glass draws its own side there, notch or not.
             if self.has_shape(pos, Shape::Cube) || !self.is_opaque(front) {
                 for (a, b) in [(u, v), (u, -v), (-u, v), (-u, -v)] {
@@ -626,8 +651,8 @@ impl Builder<'_> {
 
     /// Brightness of the corners of a side: at the start of `u` and `v`, the end of `u`, the
     /// end of `v`, and the end of both.
-    fn corner_shades(&self, front: IVec3, u: IVec3, v: IVec3) -> [f32; 4] {
-        let filled = |offset: IVec3| self.has_shape(front + offset, Shape::Cube);
+    pub fn corner_shades(&self, front: IVec3, u: IVec3, v: IVec3) -> [f32; 4] {
+        let filled = |offset: IVec3| self.is_whole(front + offset);
         [(-u, -v), (u, -v), (-u, v), (u, v)]
             .map(|(a, b)| shade([filled(a), filled(b), filled(a + b)]))
     }
@@ -703,6 +728,7 @@ mod tests {
     const GRASS: u16 = 8;
     const DOOR: u16 = 9;
     const LADDER: u16 = 10;
+    const TILE: u16 = 11;
     const UNKNOWN: u16 = 999;
 
     const FULL_BRIGHTNESS: i8 = 127;
@@ -716,6 +742,7 @@ mod tests {
             flowers: Chance::default(),
             autumn: Chance::default(),
             light: 0,
+            role: Role::Solid,
         };
         let half = Chance {
             part: 0.5,
@@ -743,6 +770,10 @@ mod tests {
             },
             look(Shape::Door, 0.0),
             look(Shape::Ladder, 0.0),
+            BlockLook {
+                role: Role::Slope,
+                ..look(Shape::Cube, 0.08)
+            },
         ])
     }
 
@@ -1040,19 +1071,50 @@ mod tests {
         }
     }
 
+    /// Steps up to the south that go through three chunks.
+    #[test]
+    fn stairs_become_one_plane_also_between_chunks() {
+        let looks = looks();
+        let block = |pos: IVec3| {
+            let is_step = (28..36).contains(&pos.x) && pos.y == pos.z && (20..44).contains(&pos.y);
+            if is_step { TILE } else { AIR }
+        };
+        for detail in 0..=MAX_DETAIL {
+            let (mut tops, mut area) = (0, 0.0);
+            for chunk in 0..8 {
+                let origin = (IVec3::new(chunk, chunk >> 1, chunk >> 2) & 1) * SIZE;
+                let meshes = build(&looks, origin, detail, |pos| Some(block(origin + pos)));
+                for [a, b, c] in triangles(&meshes, origin) {
+                    let across = (b - a).cross(c - a);
+                    if across.y <= 0.0 {
+                        continue;
+                    }
+                    tops += 1;
+                    area += across.length() / 2.0;
+                    for corner in [a, b, c] {
+                        assert!((corner.y - corner.z).abs() < 0.01, "{corner}");
+                    }
+                }
+            }
+            assert!(tops > 0);
+            let expected = 8.0 * 24.0 * 2.0_f32.sqrt();
+            assert!((area - expected).abs() < 0.5, "{area} is not {expected}");
+        }
+    }
+
     #[test]
     fn there_are_no_holes_between_blocks_and_chunks() {
         const WIDTH: i32 = 5;
-        for seed in 0..12_u32 {
+        for seed in 0..24_u32 {
             // Around the corner where 8 chunks meet.
             let start = IVec3::splat(SIZE - 2);
             let random = |pos: IVec3, salt: u32| hash(pos, 100 * seed + salt);
             let block = |pos: IVec3| {
                 let inside =
                     (pos - start).min_element() >= 0 && (pos - start).max_element() < WIDTH;
-                let filled = inside && random(pos, 1) < 0.2 + 0.05 * seed as f32;
+                let filled = inside && random(pos, 1) < 0.2 + 0.05 * (seed % 12) as f32;
                 if filled {
-                    [BRICK, STONE, LOG][(random(pos, 2) * 3.0) as usize]
+                    [BRICK, STONE, LOG, TILE, TILE, TILE][(random(pos, 2) * 6.0) as usize]
                 } else {
                     AIR
                 }
@@ -1466,6 +1528,10 @@ mod tests {
             [worst, DOOR, AIR],
             [LEAVES, DOOR, AIR],
             [PLANT, LADDER, AIR],
+            [TILE, AIR, AIR],
+            [TILE, worst, AIR],
+            [TILE, PLANT, AIR],
+            [TILE, DOOR, AIR],
         ] {
             let block = |pos: IVec3| {
                 let is_inside = (pos & (SIZE - 1)) == pos;

@@ -176,6 +176,7 @@ fn on_screen(camera: &Camera, point: Vec3, screen: Rect) -> Option<Pos2> {
 mod tests {
     use game_core::chunk::Chunk;
     use game_core::position::LocalPos;
+    use game_core::slope::Role;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use glam::IVec2;
 
@@ -194,6 +195,7 @@ mod tests {
             flowers: Chance::default(),
             autumn: Chance::default(),
             light: 0,
+            role: Role::Solid,
         };
         let mut chunks = vec![Chunk::default(); (WORLD_HEIGHT / CHUNK_SIZE) as usize];
         for x in 0..CHUNK_SIZE as i32 {

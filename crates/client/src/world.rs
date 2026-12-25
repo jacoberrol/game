@@ -6,6 +6,7 @@ use std::error::Error;
 use bytemuck::{Pod, Zeroable};
 use game_core::catalog::{Catalog, Color, ItemNumbers, Look, MAX_COLORS, Pattern, Sprinkle};
 use game_core::movement::{Settings, Spaces};
+use game_core::slope::Role;
 
 use crate::mesh::{BlockLook, Chance, Looks, Shape};
 use crate::random::Random;
@@ -46,10 +47,11 @@ impl World {
     ) -> Result<Self, Box<dyn Error>> {
         let catalog = Catalog::parse(items, recipes)?;
         let numbers = ItemNumbers::from_entries(numbers)?;
-        let (looks, materials) = looks(&catalog, &numbers);
+        let spaces = Spaces::new(&catalog, &numbers);
+        let (looks, materials) = looks(&catalog, &numbers, &spaces);
         Ok(Self {
             movement: Settings::parse(movement)?,
-            spaces: Spaces::new(&catalog, &numbers),
+            spaces,
             looks,
             materials,
             catalog,
@@ -60,9 +62,10 @@ impl World {
 
 /// How each block number looks. The first is for numbers without an item ID, and an item
 /// without look data gets a plain look that depends on its ID.
-fn looks(catalog: &Catalog, numbers: &ItemNumbers) -> (Looks, Vec<Material>) {
-    let ids = std::iter::once("").chain(numbers.entries().map(|(_, id)| id));
-    let looks = ids.map(|id| {
+fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Looks, Vec<Material>) {
+    let unknown = std::iter::once((None, ""));
+    let entries = unknown.chain((numbers.entries()).map(|(number, id)| (Some(number), id)));
+    let looks = entries.map(|(number, id)| {
         let block = catalog.item(id).and_then(|item| item.block.as_ref());
         let mut look = block
             .and_then(|block| block.look.clone())
@@ -72,6 +75,7 @@ fn looks(catalog: &Catalog, numbers: &ItemNumbers) -> (Looks, Vec<Material>) {
         }
         let (mut shape, material) = look_of(&look);
         shape.light = catalog.item(id).and_then(|item| item.light).unwrap_or(0);
+        shape.role = spaces.role(number);
         (shape, material)
     });
     let (looks, materials) = looks.unzip();
@@ -105,6 +109,7 @@ fn block_look(look: &Look) -> BlockLook {
         flowers: chance(&look.flowers),
         autumn: chance(&look.autumn),
         light: 0,
+        role: Role::Solid,
     }
 }
 
@@ -180,7 +185,7 @@ pub mod tests {
         entries.extend((2..).zip(catalog.items().iter().map(|item| item.id.clone())));
         let numbers = ItemNumbers::from_entries(entries).unwrap();
 
-        let (looks, materials) = looks(&catalog, &numbers);
+        let (looks, materials) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
 
         assert_eq!(looks.0.len(), catalog.items().len() + 2);
         assert_eq!(materials.len(), looks.0.len());
@@ -202,7 +207,7 @@ pub mod tests {
         let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
-        let (looks, _) = looks(&catalog, &numbers);
+        let (looks, _) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
         for (number, id) in numbers.entries() {
             let light = catalog.item(id).and_then(|item| item.light);
             assert_eq!(looks.light(number), light.unwrap_or(0), "{id}");

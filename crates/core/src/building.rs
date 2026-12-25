@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::block::{BlockState, Facing};
 use crate::catalog::{AIR, Block, Catalog, Dig, Item, ItemNumbers};
-use crate::movement::{self, Input, Spaces};
+use crate::movement::{self, Input, Space, Spaces};
 use crate::position::BlockPos;
 
 /// The numbers in `data/building.toml`.
@@ -131,9 +131,10 @@ impl BlockRules {
         self.is_door(block) || self.item(block).is_some_and(|item| item.ladder)
     }
 
-    /// Finds the first block within reach that is solid, can be dug or is a door. An open door or
-    /// a ladder that the eyes are in does not count. The angles are those of [`Input`]. Any values
-    /// are safe.
+    /// Finds the first block within reach that is solid, can be dug or is a door. The look goes
+    /// on through what is cut off a slope, and the side is where it came into the place of the
+    /// block. An open door or a ladder that the eyes are in does not count. The angles are those
+    /// of [`Input`]. Any values are safe.
     ///
     /// Finds nothing behind land that is not loaded.
     pub fn find_target(
@@ -159,17 +160,11 @@ impl BlockRules {
 
         let mut place = eye.map(|value| value.floor() as i32);
         let mut side = None;
+        // How far away the look came into the place.
+        let mut entered = 0.0;
         loop {
             let [x, y, z] = place;
-            if let Some(block) = BlockPos::new(x, y, z)
-                && let there = block_at(block)?
-                && self.is_target(there)
-                && (side.is_some() || !self.is_seen_through_from_inside(there))
-            {
-                return Some(Target { block, side });
-            }
-
-            // Go on through the closest of the three sides the ray can leave by.
+            // The look leaves the place through the closest of the three sides it can leave by.
             let distance = |axis: usize| {
                 let edge = place[axis] + i32::from(direction[axis] > 0.0);
                 if direction[axis] == 0.0 {
@@ -179,9 +174,25 @@ impl BlockRules {
                 }
             };
             let axis = (0..3).min_by(|&a, &b| distance(a).total_cmp(&distance(b)))?;
+            let left = distance(axis).min(self.settings.reach);
+            if let Some(block) = BlockPos::new(x, y, z)
+                && let there = block_at(block)?
+                && self.is_target(there)
+                && (side.is_some() || !self.is_seen_through_from_inside(there))
+                && match self.spaces.space(block, &block_at) {
+                    Space::Slope(slope) => {
+                        let from = [0, 1, 2].map(|axis| eye[axis] - f64::from(place[axis]));
+                        slope.is_hit(from, direction, [entered, left])
+                    }
+                    _ => true,
+                }
+            {
+                return Some(Target { block, side });
+            }
             if distance(axis) > self.settings.reach {
                 return None;
             }
+            entered = distance(axis);
             let next = if direction[axis] > 0.0 { 1 } else { -1 };
             place[axis] += next;
             let mut hit = [0; 3];

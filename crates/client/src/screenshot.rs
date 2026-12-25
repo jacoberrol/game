@@ -21,6 +21,7 @@ use serde::Deserialize;
 use crate::bar::Bar;
 use crate::camera::Camera;
 use crate::figure::Figure;
+use crate::highlight::Highlight;
 use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::inventory::InventoryPage;
@@ -31,7 +32,7 @@ use crate::overlay::{self, Contents, Name};
 use crate::page::Page;
 use crate::people::PEOPLE;
 use crate::pose::Walk;
-use crate::render::{Gpu, Highlight, Scene};
+use crate::render::{Gpu, Scene};
 use crate::storage::StoragePage;
 use crate::terrain::{Terrain, VIEW_DISTANCE, chunk_positions, columns_in_view};
 use crate::world::World;
@@ -45,6 +46,7 @@ const CLOCK: &str = include_str!("../../../data/clock.toml");
 const SEED: u64 = 1;
 const CLOSE_SCENE: &str = include_str!("close_scene.toml");
 const DOORS_SCENE: &str = include_str!("doors_scene.toml");
+const ROOFS_SCENE: &str = include_str!("roofs_scene.toml");
 const LINE_UP: &str = include_str!("line_up.toml");
 
 /// People who look unlike each other, for the pictures.
@@ -81,6 +83,9 @@ pub struct Options {
     /// Draw doors, ladders and chests from close up instead
     #[arg(long, requires = "screenshot", conflicts_with = "close")]
     doors: bool,
+    /// Draw roofs of all shapes from close up instead
+    #[arg(long, requires = "screenshot", conflicts_with_all = ["close", "doors"])]
+    roofs: bool,
     /// Draw what a player sees who stands on the ground
     #[arg(long, requires = "screenshot", conflicts_with = "close")]
     eye: bool,
@@ -361,6 +366,7 @@ impl Studio {
         let built = match options.figures {
             Some(Group::LineUp | Group::Walking) => Some(LINE_UP),
             _ if options.doors => Some(DOORS_SCENE),
+            _ if options.roofs => Some(ROOFS_SCENE),
             _ => options.close.then_some(CLOSE_SCENE),
         };
         let (mut camera, edits) = if let Some(built) = built {
@@ -403,7 +409,7 @@ impl Studio {
                 people_in_landscape(on_ground, &camera)
             }
             Some(group) => line_up(&camera, group == Group::Walking),
-            None if options.close || options.doors => Vec::new(),
+            None if options.close || options.doors || options.roofs => Vec::new(),
             None => {
                 name = Some("Player");
                 let feet = on_ground(spawn.x + 9.0, spawn.z + 10.0);
