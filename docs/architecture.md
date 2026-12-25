@@ -184,6 +184,14 @@ Catalog changes take effect when the server restarts.
   Network tasks talk to it through queues, so game logic needs no locks.
 - The simulation never waits for the network, the disk or new land. A few other threads read
   or generate chunks and encode them, and all players share one copy.
+- **The loop is in `crates/server/src/simulation.rs`,** which holds the state of the game, the order of
+  everything in a step, and what goes out to players. What players do is in modules beside it by
+  topic: `blocks`, `crafting` and `storages`. `joining` lets players in, `player` is what the server
+  knows about one of them, and `saves` collects what is written together. Each has its tests, and
+  they share the helpers in `simulation/tests/game.rs`.
+- A new action of a player gets a line in `Simulation::act` and a method in the module of its topic,
+  such as a new `claims` for land. The method makes all checks. What has to be saved joins `Changes`,
+  which `saves` fills.
 - If a step runs long, the lost time is skipped, not caught up with a burst of steps.
 - Position updates go out 10 times a second and the client smooths between them.
 - Players receive only nearby chunks and changes. Chunks are sent as columns, closest first,
