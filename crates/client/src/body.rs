@@ -393,11 +393,11 @@ fn mirror(rings: &[Ring], side: f32) -> Vec<Ring> {
 
 fn add_legs(builder: &mut Builder, look: &Look) {
     let trousers = Paint::new(look.trousers, Pattern::Trousers);
+    // Ends where the tops start to turn with the chest, or it would show through them.
     let seat = [
         [0.0, 0.835, 0.006, 0.050, 0.050, 0.070],
         [0.0, 0.900, 0.004, 0.132, 0.080, 0.098],
-        [0.0, 0.960, 0.004, 0.138, 0.084, 0.096],
-        [0.0, 1.040, 0.004, 0.128, 0.080, 0.086],
+        [0.0, 0.945, 0.004, 0.134, 0.081, 0.094],
     ];
     builder.tube(
         [10, 24],
@@ -674,6 +674,8 @@ fn add_scarf(builder: &mut Builder, scarf: &Garment<ExtraKind>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use game_core::movement::Settings;
 
     use super::*;
@@ -685,19 +687,119 @@ mod tests {
         (0..700).map(|number| PEOPLE.look_of(&format!("Name {number}")))
     }
 
+    /// Where a corner is after the bones have moved it.
+    fn moved(corner: &Corner, bones: &Bones) -> Vec3 {
+        (corner.bones.iter().zip(corner.weights))
+            .map(|(bone, weight)| {
+                let moved = bones[usize::from(*bone)].transform_point3(corner.position);
+                moved * f32::from(weight) / 255.0
+            })
+            .sum()
+    }
+
     /// The lowest and the highest place of a mesh, moved by the bones.
     fn bounds(corners: &[Corner], bones: &Bones) -> (Vec3, Vec3) {
-        let mut bounds = (Vec3::MAX, Vec3::MIN);
-        for corner in corners {
-            let place: Vec3 = (corner.bones.iter().zip(corner.weights))
-                .map(|(bone, weight)| {
-                    let moved = bones[usize::from(*bone)].transform_point3(corner.position);
-                    moved * f32::from(weight) / 255.0
-                })
-                .sum();
-            bounds = (bounds.0.min(place), bounds.1.max(place));
+        (corners.iter().map(|corner| moved(corner, bones)))
+            .fold((Vec3::MAX, Vec3::MIN), |(low, high), place| {
+                (low.min(place), high.max(place))
+            })
+    }
+
+    /// Whether a point is inside a closed surface: a line from there goes out once more than in.
+    fn is_inside(point: Vec3, surface: &[[Vec3; 3]]) -> bool {
+        // A line that meets an edge can be counted wrong, so there is a second one.
+        let lines = [
+            Vec3::new(0.837, 0.113, 0.535),
+            Vec3::new(-0.291, 0.177, 0.940),
+        ];
+        lines
+            .into_iter()
+            .any(|ahead| crossings(point, ahead, surface) % 2 == 1)
+    }
+
+    fn crossings(point: Vec3, ahead: Vec3, surface: &[[Vec3; 3]]) -> usize {
+        let crossed = surface.iter().filter(|[a, b, c]| {
+            let (ab, ac, to) = (b - a, c - a, point - a);
+            let across = ahead.cross(ac);
+            let scale = 1.0 / ab.dot(across);
+            let u = to.dot(across) * scale;
+            let up = to.cross(ab);
+            let v = ahead.dot(up) * scale;
+            u >= 0.0 && v >= 0.0 && u + v <= 1.0 && ac.dot(up) * scale > 0.0
+        });
+        crossed.count()
+    }
+
+    /// Standing, and whole steps and jumps in all directions, at 60 frames a second.
+    fn poses(stance: &Stance) -> Vec<(String, Bones)> {
+        const FRAME: Duration = Duration::from_nanos(16_666_667);
+        let mut poses = vec![("standing".to_owned(), Walk::default().bones(stance))];
+        for direction in 0..8 {
+            let (x, z) = (f32::from(direction as u8) * TAU / 8.0).sin_cos();
+            let mut walk = Walk::default();
+            let mut now = Instant::now();
+            for frame in 0..120_u8 {
+                let feet = Vec3::new(x, 0.0, -z) * 4.5 * f32::from(frame) / 60.0;
+                walk.advance(now, feet, 0.0, frame >= 90);
+                now += FRAME;
+                // One whole step at full speed, taking off, and in the air.
+                if (48..80).contains(&frame) && frame % 4 == 0 || [92, 96, 119].contains(&frame) {
+                    let what = format!("{} degrees, frame {frame}", direction * 45);
+                    poses.push((what, walk.bones(stance)));
+                }
+            }
         }
-        bounds
+        poses
+    }
+
+    #[test]
+    fn the_body_stays_inside_the_clothes() {
+        let mut kinds = Vec::new();
+        for look in everyone() {
+            if kinds.contains(&look.top.kind) {
+                continue;
+            }
+            kinds.push(look.top.kind);
+            let cut = Cut::of(look.top.kind);
+            let poses = poses(&Stance::new(look.bearing));
+            for detail in [0.5, 1.0] {
+                let (corners, indices) = mesh(&look, detail);
+                let triangles = |is_part: &dyn Fn(&Corner) -> bool| -> Vec<[&Corner; 3]> {
+                    (indices.as_chunks().0.iter())
+                        .map(|triangle| triangle.map(|index: u16| &corners[usize::from(index)]))
+                        .filter(|triangle| triangle.iter().all(|corner| is_part(corner)))
+                        .collect()
+                };
+                // Without the sleeves, which can have the same pattern.
+                let arms = [Bone::LeftArm, Bone::RightArm]
+                    .into_iter()
+                    .chain([Bone::LeftForearm, Bone::RightForearm])
+                    .map(|bone| bone as u8);
+                let arms: Vec<_> = arms.collect();
+                let top = triangles(&|corner| {
+                    corner.pattern == cut.pattern as u32 && !arms.contains(&corner.bones[0])
+                });
+                // Right at the hem, legs may show.
+                let body = triangles(&|corner| {
+                    corner.pattern == Pattern::Trousers as u32 && corner.position.y > cut.hem + 0.05
+                });
+                assert!(!top.is_empty() && !body.is_empty());
+                for (what, bones) in &poses {
+                    let place = |triangle: &[&Corner; 3]| triangle.map(|c| moved(c, bones));
+                    let top: Vec<_> = top.iter().map(place).collect();
+                    for triangle in &body {
+                        let [a, b, c] = place(triangle);
+                        let middle = (a + b + c) / 3.0;
+                        assert!(
+                            is_inside(middle, &top),
+                            "{:?}, detail {detail}, {what}: {middle}",
+                            look.top.kind
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(kinds.len(), 6);
     }
 
     #[test]

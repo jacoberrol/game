@@ -411,6 +411,7 @@ mod tests {
         walk: Walk,
         now: Instant,
         feet: Vec3,
+        in_air: bool,
     }
 
     impl Walker {
@@ -419,6 +420,7 @@ mod tests {
                 walk: Walk::default(),
                 now: Instant::now(),
                 feet: Vec3::ZERO,
+                in_air: false,
             };
             walker.go(Vec3::ZERO);
             walker
@@ -428,7 +430,7 @@ mod tests {
         fn go(&mut self, velocity: Vec3) -> Bones {
             self.now += FRAME;
             self.feet += velocity * FRAME.as_secs_f32();
-            self.walk.advance(self.now, self.feet, 0.0, false);
+            self.walk.advance(self.now, self.feet, 0.0, self.in_air);
             self.walk.bones(&STANCE)
         }
 
@@ -564,6 +566,22 @@ mod tests {
         check(&mut walker, Vec3::ZERO, 50);
         check(&mut walker, Vec3::new(50_000.0, 0.0, 0.0), 1);
         check(&mut walker, Vec3::ZERO, 50);
+    }
+
+    #[test]
+    fn nobody_snaps_when_taking_off_or_landing() {
+        for velocity in [Vec3::ZERO, Vec3::NEG_Z * 4.5, Vec3::X * 4.5] {
+            let mut walker = Walker::new();
+            let mut before = walker.go(velocity);
+            // On the ground, in the air, and on the ground again.
+            for frame in 0..180 {
+                walker.in_air = (60..120).contains(&frame);
+                let bones = walker.go(velocity);
+                let moved = difference(&before, &bones);
+                assert!(moved < 0.15, "{velocity}, frame {frame}: {moved}");
+                before = bones;
+            }
+        }
     }
 
     #[test]
