@@ -1,5 +1,6 @@
-//! A camera that leaves the player, for looking at graphics in a solo game. It is not part of
-//! how the game is played, and the server does not know about it.
+//! A camera that leaves the player, for looking at graphics in a solo game and for getting to
+//! another place quickly. The server only learns of it at the end, when it is asked to put the
+//! player where the camera is.
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use crate::camera::Camera;
 use crate::figure::Figure;
 use crate::people::Look;
 use crate::pose::Walk;
+use crate::session::MoveResult;
 use crate::window::Controls;
 
 /// Blocks per second.
@@ -18,12 +20,18 @@ const SPEED: f32 = 10.0;
 const FAST_SPEED: f32 = 40.0;
 /// Longest time to move in one frame, so that the camera does not jump after a pause.
 const MAX_STEP: Duration = Duration::from_millis(100);
+/// How long to show why the player stays behind.
+const NOTICE_TIME: Duration = Duration::from_secs(3);
 
 pub struct Flight {
     /// Only in a solo game, so that nobody can look around a shared world with it.
     allowed: bool,
     /// The view of the player while the camera is away, or `None` when not flying.
     player: Option<Camera>,
+    /// The server was asked to put the player here, and the camera waits for the answer.
+    leaving: bool,
+    /// Why the player stayed behind, and since when that is known.
+    notice: Option<(&'static str, Instant)>,
     /// How the player's body moves while the camera is away.
     walk: Walk,
     moved_at: Instant,
@@ -34,28 +42,57 @@ impl Flight {
         Self {
             allowed,
             player: None,
+            leaving: false,
+            notice: None,
             walk: Walk::default(),
             moved_at: now,
         }
     }
 
+    /// Also true while waiting for the server at the end.
     pub fn is_on(&self) -> bool {
         self.player.is_some()
     }
 
-    /// Starts to fly, or returns to the player. Keys must be pressed again to count.
-    pub fn toggle(&mut self, camera: &mut Camera, controls: &mut Controls) {
-        if !self.allowed || !controls.captured {
-            return;
+    /// Starts to fly, or stops where the camera is. Then this returns true, and the player has to
+    /// be moved there and [`finish`](Self::finish) called. Keys must be pressed again to count.
+    pub fn toggle(&mut self, camera: &Camera, controls: &mut Controls) -> bool {
+        if !self.allowed || !controls.captured || self.leaving {
+            return false;
         }
         controls.release_keys();
-        match self.player.take() {
-            Some(player) => *camera = player,
-            None => {
-                self.player = Some(*camera);
-                self.walk = Walk::default();
-            }
+        self.leaving = self.is_on();
+        if !self.leaving {
+            self.player = Some(*camera);
+            self.walk = Walk::default();
+            self.notice = None;
         }
+        self.leaving
+    }
+
+    /// Ends the flight. If the player was not moved, the view goes back to them.
+    pub fn finish(&mut self, moved: MoveResult, camera: &mut Camera, now: Instant) {
+        if let Err(reason) = moved {
+            self.go_back(camera);
+            self.notice = Some((reason, now));
+        }
+        self.player = None;
+        self.leaving = false;
+    }
+
+    /// Ends the flight, if there is one, and looks as the player does.
+    pub fn go_back(&mut self, camera: &mut Camera) {
+        if let Some(player) = self.player.take() {
+            *camera = player;
+        }
+        self.leaving = false;
+    }
+
+    /// Why the player stayed behind, for a short time.
+    pub fn notice(&self, now: Instant) -> Option<String> {
+        let (reason, since) = self.notice?;
+        let is_new = now.saturating_duration_since(since) < NOTICE_TIME;
+        is_new.then(|| format!("You stay where you were: {reason}"))
     }
 
     /// What the player does in the next tick: nothing while flying.
@@ -85,6 +122,9 @@ impl Flight {
         self.moved_at = now;
         if !self.is_on() {
             camera.position = eyes;
+            return;
+        }
+        if self.leaving {
             return;
         }
         let held = |keys: [KeyCode; 2]| keys.iter().any(|key| controls.held.contains(key));
@@ -132,8 +172,12 @@ mod tests {
             }
         }
 
-        fn toggle(&mut self) {
-            self.flight.toggle(&mut self.camera, &mut self.controls);
+        fn toggle(&mut self) -> bool {
+            self.flight.toggle(&self.camera, &mut self.controls)
+        }
+
+        fn finish(&mut self, moved: MoveResult) {
+            self.flight.finish(moved, &mut self.camera, self.now);
         }
 
         fn input(&self) -> Input {
@@ -173,32 +217,104 @@ mod tests {
         };
 
         assert!(body(&mut game).is_none());
-        game.toggle();
+        assert!(!game.toggle());
         assert!(body(&mut game).is_some());
-        game.toggle();
+        assert!(game.toggle());
+        assert!(body(&mut game).is_some());
+        game.finish(Ok(()));
         assert!(body(&mut game).is_none());
     }
 
-    #[test]
-    fn the_camera_leaves_the_player_and_returns() {
-        let mut game = Game::new(true);
+    /// Flies away, looks somewhere else, and stops there. Returns the camera at that moment.
+    fn stop_somewhere_else(game: &mut Game) -> Camera {
         let still = Input {
             forward: 0.0,
             ..game.input()
         };
-        game.toggle();
+        assert!(!game.toggle());
         assert!(game.flight.is_on());
-
         assert!(game.fly(&[KeyCode::KeyW]).length() > 0.5);
         game.camera.look(300.0, 200.0);
         // The player does not move or turn.
         assert_eq!(game.input(), still);
 
-        game.toggle();
+        assert!(game.toggle());
+        let there = game.camera;
+        // Everything waits for the server, and the key does nothing more.
+        assert!(game.flight.is_on());
+        assert!(!game.toggle());
+        assert_eq!(game.fly(&[KeyCode::KeyW]), Vec3::ZERO);
+        assert_eq!(game.input(), still);
+        there
+    }
+
+    #[test]
+    fn a_moved_player_looks_on_where_the_camera_did() {
+        let mut game = Game::new(true);
+        let there = stop_somewhere_else(&mut game);
+
+        game.finish(Ok(()));
+
         assert!(!game.flight.is_on());
+        assert_eq!(game.flight.notice(game.now), None);
+        let looks = (game.camera.yaw, game.camera.pitch);
+        assert_eq!(looks, (there.yaw, there.pitch));
+        assert_ne!(looks, (1.0, 0.5));
+        assert_eq!(game.input().yaw, f64::from(there.yaw));
+        // The camera follows the player again, and the next flight works like the first.
         game.fly(&[]);
         assert_eq!(game.camera.position, EYES);
-        assert_eq!(game.input(), still);
+        stop_somewhere_else(&mut game);
+    }
+
+    #[test]
+    fn a_player_who_stays_behind_looks_as_before_and_sees_why() {
+        let mut game = Game::new(true);
+        stop_somewhere_else(&mut game);
+
+        game.finish(Err("inside a block"));
+
+        assert!(!game.flight.is_on());
+        assert_eq!((game.camera.yaw, game.camera.pitch), (1.0, 0.5));
+        assert_eq!(game.camera.position, EYES);
+        let after = |time| game.flight.notice(game.now + time);
+        let expected = "You stay where you were: inside a block";
+        assert_eq!(after(Duration::ZERO).as_deref(), Some(expected));
+        assert_eq!(
+            after(Duration::from_millis(2900)).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(after(Duration::from_millis(3100)), None);
+
+        game.toggle();
+        assert_eq!(game.flight.notice(game.now), None, "it is outdated");
+    }
+
+    #[test]
+    fn a_new_connection_ends_the_flight_at_any_moment() {
+        for leaving in [false, true] {
+            let mut game = Game::new(true);
+            game.toggle();
+            game.fly(&[KeyCode::KeyW]);
+            game.camera.look(300.0, 200.0);
+            if leaving {
+                assert!(game.toggle());
+            }
+
+            game.flight.go_back(&mut game.camera);
+
+            assert!(!game.flight.is_on());
+            assert_eq!((game.camera.yaw, game.camera.pitch), (1.0, 0.5));
+            assert_eq!(game.camera.position, EYES);
+            stop_somewhere_else(&mut game);
+        }
+
+        // Without a flight, the player looks on where they do.
+        let mut game = Game::new(true);
+        game.camera.look(300.0, 200.0);
+        let yaw = game.camera.yaw;
+        game.flight.go_back(&mut game.camera);
+        assert_eq!(game.camera.yaw, yaw);
     }
 
     #[test]
@@ -223,6 +339,7 @@ mod tests {
 
         game.controls.key(KeyCode::KeyW, true);
         game.toggle();
+        game.finish(Ok(()));
         assert_eq!(game.input().forward, 0.0);
     }
 

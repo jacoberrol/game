@@ -4,7 +4,9 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
-use game_core::movement::{Input, Player, Settings, SettingsError, SolidBlocks, raise, step};
+use game_core::movement::{
+    Input, Player, Settings, SettingsError, SolidBlocks, fit, is_in_reach, raise, step,
+};
 use game_core::position::{BlockPos, ChunkPos};
 use game_core::worldgen::{self, WorldGenerator};
 
@@ -489,6 +491,71 @@ fn settings_out_of_range_are_rejected() {
         Settings::parse(&unknown),
         Err(SettingsError::Syntax(_))
     ));
+}
+
+#[test]
+fn only_places_in_and_above_the_world_are_in_reach() {
+    let reach = |x, y, z| is_in_reach(&settings(), [x, y, z]);
+    let far = 2048.0 - HALF_WIDTH;
+    for (x, y, z) in [
+        (5.0, 0.0, 5.0),
+        (HALF_WIDTH, 60.0, HALF_WIDTH),
+        (far, 60.0, far),
+        // Rounded in the camera.
+        (HALF_WIDTH - 1e-4, -1e-4, far + 1e-4),
+        (5.0, 512.0, 5.0),
+    ] {
+        assert!(reach(x, y, z), "{x} {y} {z}");
+    }
+    for bad in [
+        -1.0,
+        far + 0.01,
+        9_000.0,
+        1e300,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(!reach(bad, 60.0, 5.0), "{bad}");
+        assert!(!reach(5.0, 60.0, bad), "{bad}");
+    }
+    for bad in [-0.01, 512.01, 1e300, f64::NAN, f64::INFINITY] {
+        assert!(!reach(5.0, bad, 5.0), "{bad}");
+    }
+}
+
+#[test]
+fn a_moved_player_fits_where_there_is_room_except_for_rounding() {
+    let fits = |x, y, z| fit(&settings(), [x, y, z], flat_with(7, GROUND, 5));
+    let ground = f64::from(GROUND);
+    // Exactly there, also in the air and above the world.
+    for y in [ground, ground + 0.4, 200.0] {
+        assert_eq!(fits(5.5, y, 5.5), Some([5.5, y, 5.5]));
+    }
+    // A little in the ground, in the wall to the east or west of it, and in both.
+    assert_eq!(fits(5.5, ground - 1e-4, 5.5), Some([5.5, ground, 5.5]));
+    let wall = |x: f64, y, expected| {
+        let [x, y, _] = fits(x, y, 5.5).unwrap();
+        assert_close([x, y, 0.0], [expected, ground, 0.0]);
+        let there = at(x, y, 5.5);
+        assert!(!is_inside_solid(there, flat_with(7, GROUND, 5)));
+    };
+    wall(6.7 + 1e-4, ground, 6.7);
+    wall(8.3 - 1e-4, ground, 8.3);
+    wall(6.7 + 1e-4, ground - 1e-4, 6.7);
+    // The edges of the world count too.
+    let [x, y, _] = fit(&settings(), [0.2999, -1e-4, 5.5], |_| false).unwrap();
+    assert_close([x, y, 0.0], [0.3, 0.0, 0.0]);
+
+    // More than that is inside.
+    for (x, y) in [
+        (5.5, ground - 0.01),
+        (6.72, ground),
+        (7.5, ground),
+        (5.5, 3.0),
+    ] {
+        assert_eq!(fits(x, y, 5.5), None, "{x} {y}");
+    }
 }
 
 #[test]

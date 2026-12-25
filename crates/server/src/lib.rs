@@ -18,8 +18,8 @@ use std::time::Duration;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use game_proto::{
-    ClientMessage, Hello, Input, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE,
-    PROTOCOL_VERSION, Pong, ServerMessage, client_message, server_message,
+    ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Pong,
+    ServerMessage, client_message, server_message,
 };
 use prost::Message as _;
 use prost::bytes::Bytes;
@@ -36,7 +36,7 @@ use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
 pub use crate::clock::ClockOptions;
 pub use crate::saving::{Error as SavingError, WorldFile};
-use crate::simulation::{Accepted, Join};
+use crate::simulation::{Accepted, Join, PlayerRequest};
 
 /// Messages waiting for one player before the server stops reading from them. Few, so that
 /// positions are recent when they are sent.
@@ -59,6 +59,8 @@ pub struct Config {
     /// What a world without a file is generated from.
     pub seed: u64,
     pub clock: ClockOptions,
+    /// Whether this is a solo game, where the player may move to any free place at once.
+    pub solo: bool,
     /// How long a new connection has to complete the WebSocket handshake and send a valid
     /// hello.
     pub join_limit: Duration,
@@ -74,6 +76,7 @@ impl Default for Config {
             world: None,
             seed: saving::DEFAULT_SEED,
             clock: ClockOptions::default(),
+            solo: false,
             join_limit: Duration::from_secs(10),
             send_limit: Duration::from_secs(10),
             step_times: None,
@@ -259,8 +262,8 @@ async fn run_player(
         return Ok(());
     }
     // The simulation queues the welcome before it accepts, so no pong can come first.
-    // Dropping `inputs` tells it that the player left.
-    let Ok(Accepted { inputs, replaced }) = accept.await else {
+    // Dropping `requests` tells it that the player left.
+    let Ok(Accepted { requests, replaced }) = accept.await else {
         return Ok(());
     };
     tokio::select! {
@@ -270,7 +273,7 @@ async fn run_player(
             Ok(()) => Err(broken_rule("someone joined with the same name from another connection")),
             Err(_) => Ok(()),
         },
-        result = pass_on_messages(inbound, outbound, inputs) => result,
+        result = pass_on_messages(inbound, outbound, requests) => result,
     }
 }
 
@@ -278,13 +281,14 @@ async fn run_player(
 async fn pass_on_messages(
     inbound: &mut SplitStream<Socket>,
     outbound: mpsc::Sender<Bytes>,
-    inputs: mpsc::Sender<Input>,
+    requests: mpsc::Sender<PlayerRequest>,
 ) -> Result<(), CloseFrame> {
     use client_message::Message;
 
     while let Some(next) = next_message(inbound).await? {
         let delivered = match next.message {
-            Some(Message::Input(input)) => inputs.send(input).await.is_ok(),
+            Some(Message::Input(input)) => requests.send(PlayerRequest::Input(input)).await.is_ok(),
+            Some(Message::MoveTo(to)) => requests.send(PlayerRequest::MoveTo(to)).await.is_ok(),
             Some(Message::Ping(ping)) => {
                 let pong = encode(server_message::Message::Pong(Pong { id: ping.id }));
                 outbound.send(pong).await.is_ok()

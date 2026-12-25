@@ -16,9 +16,9 @@ use game_core::movement;
 use game_core::position::BlockPos;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{
-    ChangedBlock, ChunkColumn, ClientMessage, Hello, Input, MAX_CHANGED_BLOCKS,
-    MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, ServerMessage, Vector, Welcome,
-    client_message, server_message,
+    ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS, MAX_SERVER_MESSAGE_SIZE,
+    MoveAnswer, MoveRefusal, PROTOCOL_VERSION, Positions, ServerMessage, Vector, Welcome,
+    client_message, move_answer, server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -68,6 +68,9 @@ const MAX_POSITION: f64 = 10_000.0;
 /// Fastest possible movement, in blocks per second. More than the movement settings allow.
 const MAX_SPEED: f64 = 1_000.0;
 
+/// Why a player cannot be moved to land that the server or this client does not have.
+pub const LAND_MISSING: &str = "the land there is not loaded";
+
 /// What happened, in order.
 pub enum Event {
     /// A new game starts. Everything from an earlier connection is outdated.
@@ -81,6 +84,12 @@ pub enum Event {
     ChangedBlocks(Vec<(BlockPos, u16)>),
     /// Everything that the player carries now.
     Inventory(Inventory),
+    /// The server's answer to the request with this ID: where the player's feet are now, or why
+    /// they stay where they were.
+    MoveAnswer {
+        id: u64,
+        result: Result<[f64; 3], &'static str>,
+    },
     Disconnected {
         problem: Problem,
         /// How long until the next attempt, or `None` if there is none.
@@ -97,11 +106,11 @@ pub struct Joined {
     /// Where the player looked when leaving.
     pub look: Look,
     pub clock: ServerClock,
-    /// Where to send the inputs of this connection.
-    pub inputs: UnboundedSender<Input>,
+    /// Where to send the inputs and requests of this connection.
+    pub outbound: UnboundedSender<client_message::Message>,
 }
 
-/// A direction in radians, as in [`Input`].
+/// A direction in radians, as in an input.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     pub yaw: f64,
@@ -194,10 +203,10 @@ async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> 
     let mut failures = 0;
     loop {
         let problem = match timeout(JOIN_LIMIT, join(url, name)).await {
-            Ok(Ok((connection, joined, items, inputs))) => {
+            Ok(Ok((connection, joined, items, outbound))) => {
                 failures = 0;
                 report(events, Event::Joined(joined)).await?;
-                play(connection, &items, inputs, events).await?
+                play(connection, &items, outbound, events).await?
             }
             Ok(Err(problem)) => problem,
             Err(_) => Problem::NoServer(format!("no welcome within {JOIN_LIMIT:?}")),
@@ -218,14 +227,17 @@ async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> 
 
 pub type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// What the window wants to send.
+type Outbound = UnboundedReceiver<client_message::Message>;
+
 /// Connects and checks the welcome.
 async fn join(
     url: &str,
     name: &str,
-) -> Result<(Connection, Box<Joined>, Items, UnboundedReceiver<Input>), Problem> {
+) -> Result<(Connection, Box<Joined>, Items, Outbound), Problem> {
     let (connection, welcome) = connect(url, name).await?;
-    let (inputs, queue) = unbounded_channel();
-    let (joined, items) = read_welcome(welcome, inputs).map_err(bad_data)?;
+    let (outbound, queue) = unbounded_channel();
+    let (joined, items) = read_welcome(welcome, outbound).map_err(bad_data)?;
     Ok((connection, Box::new(joined), items, queue))
 }
 
@@ -252,11 +264,11 @@ pub async fn connect(url: &str, name: &str) -> Result<(Connection, Welcome), Pro
     Ok((connection, welcome))
 }
 
-/// Passes on inputs and events until the connection fails, and returns why.
+/// Passes on messages and events until the connection fails, and returns why.
 async fn play(
     mut connection: Connection,
     items: &Items,
-    mut inputs: UnboundedReceiver<Input>,
+    mut outbound: Outbound,
     events: &Sender<Event>,
 ) -> Result<Problem, Gone> {
     let mut last_sent = 0;
@@ -289,10 +301,11 @@ async fn play(
                     Err(_) => return Ok(silent()),
                 }
             }
-            input = inputs.recv() => {
-                let input = input.ok_or(Gone)?;
-                last_sent = input.number;
-                let message = client_message::Message::Input(input);
+            message = outbound.recv() => {
+                let message = message.ok_or(Gone)?;
+                if let client_message::Message::Input(input) = &message {
+                    last_sent = input.number;
+                }
                 match timeout_at(deadline, send(&mut connection, message)).await {
                     // If sending fails, reading tells why.
                     Ok(_) => {}
@@ -367,7 +380,7 @@ impl Items {
 
 fn read_welcome(
     welcome: Welcome,
-    inputs: UnboundedSender<Input>,
+    outbound: UnboundedSender<client_message::Message>,
 ) -> Result<(Joined, Items), String> {
     let numbers = (welcome.item_numbers.into_iter())
         .map(|(number, id)| Ok((u16::try_from(number).map_err(|_| "a block number")?, id)))
@@ -399,7 +412,7 @@ fn read_welcome(
             pitch: welcome.pitch,
         },
         clock,
-        inputs,
+        outbound,
     };
     Ok((joined, items))
 }
@@ -441,6 +454,7 @@ fn read_message(
             ))
         }
         Message::Inventory(inventory) => Ok(Event::Inventory(items.read(inventory)?)),
+        Message::MoveAnswer(answer) => read_move_answer(answer),
         Message::Welcome(_) => Err("a second welcome".to_owned()),
         Message::Pong(_) => Err("a pong without a ping".to_owned()),
     }
@@ -485,6 +499,20 @@ fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String>
         others,
         clock: positions.clock.map(read_clock).transpose()?,
     }))
+}
+
+fn read_move_answer(answer: MoveAnswer) -> Result<Event, String> {
+    let result = match answer.result.ok_or("an answer without a result")? {
+        move_answer::Result::Position(position) => Ok(vector(Some(position), MAX_POSITION)?),
+        move_answer::Result::Refusal(refusal) => Err(match MoveRefusal::try_from(refusal) {
+            Ok(MoveRefusal::Outside) => "outside the world",
+            Ok(MoveRefusal::NotLoaded) => LAND_MISSING,
+            Ok(MoveRefusal::InBlock) => "inside a block",
+            Ok(MoveRefusal::Unspecified) | Err(_) => return Err("a refusal".to_owned()),
+        }),
+    };
+    let id = answer.id;
+    Ok(Event::MoveAnswer { id, result })
 }
 
 fn read_clock(clock: game_proto::Clock) -> Result<ServerClock, &'static str> {
@@ -703,6 +731,43 @@ mod tests {
         assert_eq!(carried.count("something new"), 5000);
         for number in [0, 2, 70_000] {
             assert!(read_later(Message::Inventory(inventory([(number, 1)]))).is_err());
+        }
+    }
+
+    #[test]
+    fn answers_to_moves_are_checked() {
+        let read = |result| read_later(Message::MoveAnswer(MoveAnswer { id: 7, result }));
+        let read_refusal = |refusal| read(Some(move_answer::Result::Refusal(refusal)));
+        let there = |x| Some(move_answer::Result::Position(Vector { x, y: 2.0, z: 3.0 }));
+
+        for (answer, expected) in [
+            (read(there(1.0)), Ok([1.0, 2.0, 3.0])),
+            (
+                read_refusal(MoveRefusal::Outside.into()),
+                Err("outside the world"),
+            ),
+            (
+                read_refusal(MoveRefusal::NotLoaded.into()),
+                Err("the land there is not loaded"),
+            ),
+            (
+                read_refusal(MoveRefusal::InBlock.into()),
+                Err("inside a block"),
+            ),
+        ] {
+            let Ok(Event::MoveAnswer { id: 7, result }) = answer else {
+                panic!("the answer is valid");
+            };
+            assert_eq!(result, expected);
+        }
+        for bad in [
+            read(None),
+            read(there(f64::NAN)),
+            read(there(1e5)),
+            read_refusal(0),
+            read_refusal(99),
+        ] {
+            assert!(bad.is_err());
         }
     }
 

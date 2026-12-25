@@ -29,6 +29,7 @@ impl Solo {
         let mut config = Config {
             world: world.map_err(|error| error.to_string())?,
             clock,
+            solo: true,
             ..Config::default()
         };
         config.seed = seed.unwrap_or(config.seed);

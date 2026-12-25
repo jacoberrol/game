@@ -10,7 +10,10 @@ You need [Rust](https://rustup.rs). From anywhere in this folder:
 `cargo solo --people 12` adds people who walk around near you, up to 20, for testing graphics.
 
 In a solo game, F switches a flying camera on and off. Fly with W, A, S and D, go
-up with space and down with Shift, and faster with Control. The player stays behind.
+up with space and down with Shift, and faster with Control. The player stays behind until you
+press F again, and then goes on from where the camera is. That is a quick way out of a deep
+tunnel. If there is no room for the player, or the land there is not loaded, the player stays
+where they were, and a line at the top left says why.
 
 A day in the world lasts 2 hours, and the season is that of the real date. To see more, let time
 run faster. The date, time and hours of daylight are then on screen:

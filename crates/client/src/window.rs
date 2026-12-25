@@ -133,7 +133,10 @@ impl ApplicationHandler for App {
                         // Before that, the camera is not at the player's eyes yet.
                         && game.session.game_mut().is_some()
                     {
-                        game.flight.toggle(&mut game.camera, &mut game.controls);
+                        if game.flight.toggle(&game.camera, &mut game.controls) {
+                            let place = game.camera.position;
+                            game.session.move_to(place, Instant::now());
+                        }
                     } else if let Some(place) = place_of(key).filter(|_| game.controls.captured) {
                         if event.state.is_pressed() {
                             game.bar.choose(place);
@@ -289,6 +292,7 @@ impl GameWindow {
     /// Takes in news from the server and moves the player. Returns when to do so again.
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
+            self.flight.go_back(&mut self.camera);
             self.scene.start_world(&self.gpu, &materials);
             if let Some(game) = self.session.game_mut() {
                 let renderer = &mut self.egui_renderer;
@@ -297,6 +301,9 @@ impl GameWindow {
                     renderer.free_texture(&old.texture);
                 }
             }
+        }
+        if let Some(moved) = self.session.take_moved(now) {
+            self.flight.finish(moved, &mut self.camera, now);
         }
         let mut item = None;
         if let Some(game) = self.session.game_mut() {
@@ -354,8 +361,9 @@ impl GameWindow {
             let [x, y, z] = self.camera.position.to_array();
             status.push(format!("x {x:.1}  y {y:.1}  z {z:.1}"));
             if self.flight.is_on() {
-                status.push("Flying: press F to return".to_owned());
+                status.push("Flying: press F to go on from here".to_owned());
             }
+            status.extend(self.flight.notice(now));
         }
         let digging = self.session.digging(now);
         let mut hud = None;
