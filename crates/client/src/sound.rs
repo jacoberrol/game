@@ -101,17 +101,17 @@ impl Sound {
         }
     }
 
-    /// Makes the sound. It differs a little each time. `drier` is a second version to
-    /// choose from: lower stone, and lower metal and glass almost without a ring.
-    pub fn make(self, random: &mut Random, drier: bool) -> Vec<f32> {
+    /// Makes the sound. It differs a little each time. `second` is another version to choose from:
+    /// stone that is still lower when dug, and metal that rings for longer.
+    pub fn make(self, random: &mut Random, second: bool) -> Vec<f32> {
         let vary = random.next() - 0.5;
         let weight = match self {
-            Self::Hit(Material::Stone) | Self::Break(Material::Stone) if drier => HEAVIER,
+            Self::Hit(Material::Stone) | Self::Break(Material::Stone) if second => HEAVIER,
             Self::Hit(Material::Stone) | Self::Break(Material::Stone) => HEAVY,
             _ => 1.0,
         };
         let tune = if self.material().is_some_and(Material::rings) {
-            (1.0 + 0.02 * vary) * if drier { 0.85 } else { 1.0 }
+            1.0 + 0.02 * vary
         } else {
             2_f32.powf(vary * 0.2) / weight
         };
@@ -119,7 +119,7 @@ impl Sound {
             samples: Vec::new(),
             tune,
             weight,
-            ring: if drier { 0.45 } else { 1.0 },
+            ring: 1.0,
             random,
         };
         match self {
@@ -156,6 +156,12 @@ impl Sound {
                 canvas.noise(0.0, 0.002, 0.007, [350.0, 1100.0], 0.5);
                 canvas.grains(0.008, 0.02, 3, [1500.0, 4000.0], 0.002, 0.4);
             }
+        }
+        if let Self::Hit(Material::Metal)
+        | Self::Break(Material::Metal)
+        | Self::Place(Material::Metal) = self
+        {
+            canvas.resound(if second { LONG_RING } else { SHORT_RING });
         }
         finish(canvas.samples, self.level())
     }
@@ -366,6 +372,26 @@ impl Canvas<'_> {
         }
     }
 
+    /// A thick plate rings on after a heavy tool. The many tones lie so close together that they
+    /// beat and none stands out, and the higher ones die first. It is the same each time.
+    fn resound(&mut self, decay: f32) {
+        const COUNT: u32 = 150;
+        const LOWEST: f32 = 280.0;
+        const HIGHEST: f32 = 1900.0;
+        let mut same = Random::from_text("plate");
+        for part in 0..COUNT {
+            let place = (part as f32 + same.next()) / COUNT as f32;
+            let frequency = LOWEST * (HIGHEST / LOWEST).powf(place);
+            let decay = decay * (LOWEST / frequency).powf(0.5);
+            let share = RING_GAIN * (0.7 + 0.3 * same.next()) * (2.0 / COUNT as f32).sqrt();
+            let phase = TAU * same.next();
+            self.add(0.0, decay * 8.0, |time| {
+                let swell = 1.0 - (-time / 0.003).exp();
+                share * swell * (-time / decay).exp() * (TAU * frequency * time + phase).sin()
+            });
+        }
+    }
+
     /// A low, dull tone that falls a little, as if something heavy lands.
     fn thump(&mut self, at: f32, frequency: f32, decay: f32, gain: f32) {
         let frequency = frequency * self.tune;
@@ -541,21 +567,21 @@ fn loudness(samples: &[f32]) -> f32 {
 /// Several sounds one after another, to hear how they work together.
 struct Demo {
     samples: Vec<f32>,
-    drier: bool,
+    second: bool,
     random: Random,
 }
 
 impl Demo {
-    fn new(name: &str, drier: bool) -> Self {
+    fn new(name: &str, second: bool) -> Self {
         Self {
             samples: Vec::new(),
-            drier,
+            second,
             random: Random::from_text(name),
         }
     }
 
     fn play(&mut self, at: f32, sound: Sound) {
-        let sound = sound.make(&mut self.random, self.drier);
+        let sound = sound.make(&mut self.random, self.second);
         // Loudness varies by up to 1.5 dB each way.
         let volume = 10_f32.powf((self.random.next() - 0.5) * 3.0 / 20.0);
         let start = (at * RATE_F) as usize;
@@ -624,17 +650,17 @@ fn demos() -> Vec<(&'static str, Vec<f32>)> {
 }
 
 /// What a player does with one material, as it sounds in the game.
-fn actions(material: Material, drier: bool) -> [(&'static str, Vec<f32>); 3] {
-    let mut walking = Demo::new("walking", drier);
+fn actions(material: Material, second: bool) -> [(&'static str, Vec<f32>); 3] {
+    let mut walking = Demo::new("walking", second);
     for step in 0..10 {
         let uneven = 0.02 * walking.random.next();
         walking.play(step as f32 * STEP_TIME + uneven, Sound::Step(material));
     }
-    let mut digging = Demo::new("digging", drier);
+    let mut digging = Demo::new("digging", second);
     for block in 0..2 {
         digging.dig(block as f32 * 2.3, 1.5, material);
     }
-    let mut placing = Demo::new("placing", drier);
+    let mut placing = Demo::new("placing", second);
     for block in 0..5 {
         placing.play(block as f32 * 0.5, Sound::Place(material));
     }
@@ -648,6 +674,11 @@ fn actions(material: Material, drier: bool) -> [(&'static str, Vec<f32>); 3] {
 /// How much lower and heavier stone is when dug than when walked on, in two versions.
 const HEAVY: f32 = 1.34;
 const HEAVIER: f32 = 1.72;
+
+/// How strong the ring of metal is, and the seconds until its lowest tone is down to a third.
+const RING_GAIN: f32 = 0.4;
+const SHORT_RING: f32 = 0.15;
+const LONG_RING: f32 = 0.33;
 
 /// Seconds from one step to the next at full speed.
 const STEP_TIME: f32 = 0.267;
@@ -663,21 +694,21 @@ pub fn save(folder: &Path) -> Result<(), Box<dyn Error>> {
     for (name, samples) in demos() {
         std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
     }
-    let drier =
-        [Material::Metal, Material::Glass, Material::Stone].map(|material| (material, true));
-    for (material, drier) in Material::ALL
+    let second = [Material::Metal, Material::Stone].map(|material| (material, true));
+    for (material, second) in Material::ALL
         .map(|material| (material, false))
         .into_iter()
-        .chain(drier)
+        .chain(second)
     {
-        let ending = match (drier, material) {
-            (false, _) => "",
-            (true, Material::Stone) => "-lower",
-            (true, _) => "-drier",
+        let ending = match (material, second) {
+            (Material::Metal, false) => "-ring-short",
+            (Material::Metal, true) => "-ring-long",
+            (_, false) => "",
+            (_, true) => "-lower",
         };
         let folder = folder.join(format!("{material:?}{ending}").to_lowercase());
         std::fs::create_dir_all(&folder)?;
-        for (name, samples) in actions(material, drier) {
+        for (name, samples) in actions(material, second) {
             std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
         }
     }
