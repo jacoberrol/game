@@ -26,7 +26,8 @@ When a review and a new issue are both waiting, start the review first.
 2. Start `context` with the issue number. Post the result as a comment whose first line is
    `## Brief`. If it lists something unclear that you cannot settle from `docs/`, label the
    issue `blocked`, ask Jake, and stop.
-3. Start `worker` with the issue number.
+3. Start `worker` with the issue number. If the issue changes how something looks, ask for a
+   first picture, show it to Jake, and send the worker on once Jake likes the direction.
 4. Change the label to `in-review`. Start `reviewer` with the issue and pull request
    numbers and nothing else, while CI runs.
 5. Record the verdict on the exact commit reviewed:
@@ -35,6 +36,9 @@ When a review and a new issue are both waiting, start the review first.
          -f state=<success|failure> -f description="<short reason>"
 
 6. On fail, or if CI fails, send the problems to a worker, then use a **new** reviewer.
+   Give that one the commit and problems of the last review too, so that it checks only the
+   fix. Merge the pull request only if what it lists as not checked is acceptable; otherwise
+   have that part checked.
    After 3 failed rounds, label the issue `blocked`, comment with a summary, and tell Jake.
 7. On pass with CI green, merge. Run the check command by itself: piping it hides its
    exit code. GitHub deletes the remote branch.
