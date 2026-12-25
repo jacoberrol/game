@@ -106,7 +106,7 @@ for reason in fails damaged; do
   check "without a good backup nothing new starts" "failed: stop backup start" "$(BACKUP=$reason deploy three)"
   check "the version from before runs after a backup that $reason" two "$(running)"
   check "its world is the same" "valuable two" "$(seen "$world")"
-  check "no bad backup is left" "$backup" "$(find "$state/backups" -name '*.db' -exec basename {} \;)"
+  check "no bad backup is left" "$backup" "$(ls "$state/backups")"
 done
 
 for version in crashing deaf; do
