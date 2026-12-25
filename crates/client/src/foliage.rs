@@ -5,11 +5,13 @@
 
 use std::f32::consts::TAU;
 
+use game_core::CHUNK_SIZE;
 use glam::{IVec3, Vec3};
 
 use crate::decorations::OVERHANG;
 use crate::mesh::{Builder, CUBE, Cell, Kind, Paint, REACH, Shape, Side, Style, hash};
 
+const SIZE: f32 = CHUNK_SIZE as f32;
 /// How far away the trunk can be, and the blocks that the surface follows. Those next to the
 /// trunk matter too.
 const AROUND: i32 = REACH - 1;
@@ -48,6 +50,18 @@ struct Spot {
     height: f32,
     /// 0 in hollows and 1 on lumps.
     open: f32,
+}
+
+impl Spot {
+    /// The place on the straight line to another one, from 0 to 1.
+    fn mix(self, other: Self, part: f32) -> Self {
+        Self {
+            at: self.at.lerp(other.at, part),
+            out: self.out.lerp(other.out, part).normalize_or(self.out),
+            height: self.height + (other.height - self.height) * part,
+            open: self.open + (other.open - self.open) * part,
+        }
+    }
 }
 
 impl Builder<'_> {
@@ -98,7 +112,7 @@ impl Builder<'_> {
                         numbers.push(number);
                         continue;
                     }
-                    let spot = self.spot(&around, pos.as_vec3() + 0.5 + flat);
+                    let spot = self.fitting_spot(&around, pos, (u, v), [s, t]);
                     let place = [s, t, random, spot.height];
                     let number = self.add_vertex(kind, spot.at, spot.out, spot.open, place);
                     shared[corner] = Some(number);
@@ -162,7 +176,28 @@ impl Builder<'_> {
         count.sum::<i32>() > 0
     }
 
-    /// Where a point on the side of a block goes.
+    /// Where a point on the side of a block goes. The next chunk may have another level of
+    /// detail, so at the border, edges of sides stay as straight as in the lowest one.
+    fn fitting_spot(
+        &self,
+        around: &[Near],
+        pos: IVec3,
+        (u, v): (IVec3, IVec3),
+        [s, t]: [f32; 2],
+    ) -> Spot {
+        let middle = pos.as_vec3() + 0.5;
+        let spot = |s, t| self.spot(around, middle + on_side(u, v, s, t));
+        let is_inside = |part: f32| part > 0.0 && part < 1.0;
+        let at = middle + on_side(u, v, s, t);
+        let is_at_border = (at.to_array().iter()).any(|at| *at == 0.0 || *at == SIZE);
+        match (is_inside(s), is_inside(t)) {
+            (true, false) if is_at_border => spot(0.0, t).mix(spot(1.0, t), s),
+            (false, true) if is_at_border => spot(s, 0.0).mix(spot(s, 1.0), t),
+            _ => spot(s, t),
+        }
+    }
+
+    /// Where a point next to leaves goes.
     fn spot(&self, around: &[Near], flat: Vec3) -> Spot {
         // For the light: far enough that a tree top is one mass.
         let (mut weights, mut middle) = (0.0, Vec3::ZERO);

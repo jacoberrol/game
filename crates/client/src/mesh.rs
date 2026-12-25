@@ -869,6 +869,80 @@ mod tests {
         }
     }
 
+    /// How often a line leaves a surface minus how often it enters it. That is 0 for every
+    /// line if the surface has no holes, however it is folded.
+    fn exits(triangles: &[[Vec3; 3]], from: Vec3, direction: Vec3) -> i32 {
+        let crossing = |&[a, b, c]: &[Vec3; 3]| {
+            let sides =
+                [(a, b), (b, c), (c, a)].map(|(p, q)| (p - from).cross(q - from).dot(direction));
+            if sides.iter().all(|side| *side > 0.0) {
+                -1
+            } else {
+                i32::from(sides.iter().all(|side| *side < 0.0))
+            }
+        };
+        triangles.iter().map(crossing).sum()
+    }
+
+    #[test]
+    fn there_are_no_holes_in_tree_tops() {
+        // Around the corner where 8 chunks meet.
+        let corner = IVec3::splat(SIZE);
+        let looks = looks();
+        for seed in 0..12_u32 {
+            let block = |pos: IVec3| {
+                let from = pos - corner;
+                let is_leaf = if seed < 8 {
+                    // Leaves with gaps.
+                    let is_near = from.min_element() >= -3 && from.max_element() < 3;
+                    is_near && hash(pos, seed) < 0.3 + 0.1 * seed as f32
+                } else if from.with_y(0) == IVec3::ZERO {
+                    // Leaves around a trunk that is longer than the tree top.
+                    return if from.y.abs() < 6 { LOG } else { AIR };
+                } else {
+                    from.abs().max_element() <= 1
+                };
+                if is_leaf { LEAVES } else { AIR }
+            };
+            let mut surface = Vec::new();
+            for chunk in 0..8 {
+                let place = IVec3::new(chunk, chunk >> 1, chunk >> 2) & 1;
+                let origin = place * SIZE;
+                // Mostly different levels of detail next to each other.
+                let detail = (hash(place, 50 + seed) * 3.0) as u8;
+                for mut mesh in build(&looks, origin, detail, |pos| Some(block(origin + pos))) {
+                    let Mesh {
+                        vertices, indices, ..
+                    } = &mut mesh;
+                    // Without single leaves, which have the first edge set.
+                    let (triangles, _) = indices.as_chunks::<3>();
+                    let is_surface = |&&[first, ..]: &&[u16; 3]| {
+                        let vertex = &vertices[usize::from(first)];
+                        vertex.look == LEAVES && vertex.packed >> 18 & 1 == 0
+                    };
+                    let only = triangles.iter().filter(is_surface).flatten();
+                    *indices = only.copied().collect();
+                    surface.extend(self::triangles(&[mesh], origin));
+                }
+            }
+            assert!(surface.len() > 100);
+
+            let mut holes = 0;
+            for ray in 0..3000 {
+                let number = |salt| hash(IVec3::new(ray, seed as i32, 0), salt) - 0.5;
+                let target = corner.as_vec3() + 6.0 * Vec3::new(number(1), number(2), number(3));
+                let direction = Vec3::new(number(4), number(5), number(6)).normalize();
+                // Gaps thinner than this come from rounding.
+                let is_hole = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].iter().all(|shift| {
+                    let from = target - direction * 20.0 + shift * 0.005;
+                    exits(&surface, from, direction) != 0
+                });
+                holes += i32::from(is_hole);
+            }
+            assert_eq!(holes, 0, "seed {seed}");
+        }
+    }
+
     #[test]
     fn only_the_notch_of_a_hidden_side_is_drawn() {
         let mut notches = 0;
