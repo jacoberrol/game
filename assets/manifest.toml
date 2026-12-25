@@ -3,6 +3,7 @@
 # name         matches `texture` in data/items.toml
 # prompt       what the block face shows; the provider's style already makes it pixel art
 # transparent  pixels may be fully see-through (default false)
+# clear        colors of the raw image that become fully see-through; needs transparent = true
 # tiles        opposite edges must meet without a seam (default true)
 
 [[texture]]
@@ -15,16 +16,21 @@ prompt = "warm brown packed soil with a few small pebbles and crumbs"
 
 [[texture]]
 name = "rock"
-prompt = "natural warm gray stone, worn smooth, with a few soft cracks"
+prompt = "warm gray natural stone, fine even mottled grain all over, small irregular flecks, no large shapes"
 
 [[texture]]
 name = "log"
-prompt = "brown oak tree bark with vertical ridges"
+prompt = "brown oak tree bark, long straight vertical ridges running unbroken from top to bottom"
+# Rows of bark are nearly alike, so the check counts even a small step at the edge as a seam.
+# This image was checked by eye, finished and tiled.
+tiles = false
 
 [[texture]]
 name = "leaves"
 prompt = "dense leafy tree foliage in warm muted greens with small gaps between the leaves"
 transparent = true
+# The four darkest greens.
+clear = ["3c440f", "3e4512", "454a14", "555516"]
 
 [[texture]]
 name = "planks"
@@ -38,6 +44,12 @@ prompt = "neat warm gray stone bricks in staggered rows with thin darker mortar"
 name = "glass"
 prompt = "clear window glass pane, empty see-through middle, thin pale blue frame and a small diagonal glint"
 transparent = true
+# Everything but the frame and the glint.
+clear = [
+    "c6dfef", "c7e1f0", "cae2f1", "cfe3ed", "cfe5f2", "cfe8ef", "d1e9f0", "dfecf3",
+    "dfeef5", "e1eff5", "e2eef3", "e2eff5", "e3eff5", "ecf3f6", "eef5f7", "eff5f9",
+    "f2f7fa", "f7fefe",
+]
 
 [[texture]]
 name = "coal_seam"

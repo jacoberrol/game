@@ -471,11 +471,21 @@ impl Studio {
     }
 
     fn finish(&self, texture: &Texture, raw: &[u8]) -> Result<(), FinishError> {
-        let small = Picture::decode(raw)
-            .and_then(|picture| picture::shrink(&picture))
-            .map_err(FinishError::Unreadable)?;
+        let mut picture = Picture::decode(raw).map_err(FinishError::Unreadable)?;
+        picture
+            .clear(&texture.clear)
+            .map_err(FinishError::Rejected)?;
+        let small = picture::shrink(&picture).map_err(FinishError::Unreadable)?;
         let matched = picture::match_palette(&small, &self.palette, texture.transparent)
             .map_err(FinishError::Rejected)?;
+        if texture.transparent && !matched.has_see_through() {
+            return Err(FinishError::Rejected(
+                "it is marked `transparent` but has no see-through pixels; list the raw image's \
+                 colors to remove as `clear` in the manifest, then finish it for free with \
+                 --reuse-raw"
+                    .into(),
+            ));
+        }
         if texture.tiles {
             picture::check_tiling(&matched).map_err(FinishError::Rejected)?;
         }
@@ -735,6 +745,32 @@ mod tests {
         assert!(assets.path().join("textures/moss.png").exists());
     }
 
+    #[test]
+    fn a_transparent_texture_without_see_through_pixels_is_not_written() {
+        let assets = moss_only();
+        let set = |rules: &str| {
+            let manifest = fs::read_to_string(assets.path().join("manifest.toml")).unwrap();
+            let manifest = manifest.replacen("prompt", &format!("{rules}\nprompt"), 1);
+            fs::write(assets.path().join("manifest.toml"), manifest).unwrap();
+        };
+        set("transparent = true");
+        let replies = vec![quote(0.03), accepted(), image(&checkers(), 0.03)];
+        let error = make(&assets, replies, 100).0.unwrap_err();
+        assert!(error.contains("no see-through pixels"), "{error}");
+        assert!(error.contains("`clear`"), "{error}");
+        assert!(error.contains("--reuse-raw"), "{error}");
+        let moss = assets.path().join("textures/moss.png");
+        assert!(!moss.exists());
+
+        // Clearing a color fixes it without paying again.
+        set("clear = [\"141414\"]");
+        let args = Args::parse_from(["game-assets", "--reuse-raw"]);
+        run(&args, assets.path()).unwrap();
+        let finished = Picture::decode(&fs::read(moss).unwrap()).unwrap();
+        assert_eq!(finished.at(0, 0), [0; 4]);
+        assert_eq!(finished.at(4, 0), [255; 4]);
+    }
+
     /// Saves a raw image as if it had been paid for at `time`.
     fn save_raw(assets: &TempDir, name: &str, time: u64, picture: &Picture) {
         let path = assets.path().join(format!("raw/{NAME}/{name}-{time}.png"));
@@ -787,7 +823,11 @@ mod tests {
     #[test]
     fn only_transparent_textures_ask_for_no_background() {
         let assets = assets();
-        let manifest = MANIFEST.replacen("prompt", "transparent = true\nprompt", 1);
+        let manifest = MANIFEST.replacen(
+            "prompt",
+            "transparent = true\nclear = [\"141414\"]\nprompt",
+            1,
+        );
         fs::write(assets.path().join("manifest.toml"), manifest).unwrap();
         let one = || [quote(0.03), accepted(), image(&checkers(), 0.03)];
         let studio = Studio::open(assets.path()).unwrap();

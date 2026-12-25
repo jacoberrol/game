@@ -208,6 +208,12 @@ tools/secret.sh run retro-diffusion cargo run -p game-assets -- --max-cost 0.50
 cargo run -p game-assets -- --reuse-raw       # redo every texture that has a raw image, free
 ```
 
+Providers may return a solid image even when asked for a see-through background. For a texture
+marked `transparent`, `clear` in the manifest lists colors of the raw image that become fully
+see-through before the palette step. A color the raw image does not contain is an error. A
+`transparent` texture that ends up with no see-through pixels is not written; add `clear` and
+finish the same image with `--reuse-raw`, which is free.
+
 Each paid request is saved in `assets/raw/` before it is sent, so an interrupted run does not
 pay twice. The next run collects an image that was already ordered, for free, or sends a
 request that got no answer again with the same ID, which the provider charges only once. It
@@ -219,8 +225,12 @@ A run stops when an image it paid for cannot be used. The provider's reply is ke
 `assets/raw/`. An image that only breaks a rule, such as tiling, is skipped, and the next paid
 run buys a new one.
 
-It also draws every finished texture on `assets/raw/sheet.png`. Until the bucket exists, raw
-images and what each one cost stay in `assets/raw/`, which git ignores.
+It also draws every finished texture on `assets/raw/sheet.png`. Raw images and what each one
+cost stay in `assets/raw/`, which git ignores. After a paid run, copy them to the bucket:
+
+```
+aws s3 sync assets/raw/retro-diffusion s3://game-images-220580890051-us-east-1/retro-diffusion
+```
 
 The provider is swappable. We will compare several on the same 10 blocks before choosing.
 Until then, generated placeholder textures are used, so art never blocks code.
