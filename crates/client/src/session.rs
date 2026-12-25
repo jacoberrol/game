@@ -2180,8 +2180,7 @@ mod tests {
             (game.inventory.count(item), stored)
         }
 
-        /// Whether the server believes that this storage is open. It then tells the player what
-        /// others do, which the player ignores.
+        /// Whether a storage is open or was asked for.
         fn waits(&mut self) -> bool {
             self.game().storage.is_some()
         }

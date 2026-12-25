@@ -72,6 +72,8 @@ inputs = { ore = 1, coal = 1 }
 - **`light = 12`** makes a block shine that many blocks far, from 1 to 15. There the light has
   faded to nothing. All light has the same warm color.
 - **`tool = { speed = 3.0 }`** makes digging faster for whoever carries the item.
+- **`storage = { limit = 5000 }`** makes a block hold up to that many items, all kinds together.
+  The limit can be from 1 to 1,000,000.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
   - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick`,
     `glass`, `tiles`, `cloth`, `plates`, `lamp` or `chest`. `leaves` also makes one soft surface
@@ -114,6 +116,10 @@ Catalog changes take effect when the server restarts.
 - `crates/core/src/inventory.rs` counts what a player carries, by item ID, and crafts. A change
   happens completely or not at all. An inventory that is loaded above the carry limit keeps
   everything and takes nothing new until there is room.
+- `Inventory` also counts what is in a storage block, with the limit of that item. Moving items
+  from one to the other happens completely or not at all.
+- A storage block that holds something cannot be dug. If its item loses the `storage` behavior or
+  leaves the catalog, the contents are kept, but nobody can open it.
 - Digging counts inputs. A block is gone after enough inputs in a row that dig it. The row starts
   again when the block or the place looked at changes, or when an input does something else.
   `Inventory::dig_steps` says how many it takes with the tools carried at the end.
@@ -219,9 +225,10 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 | `chunks` | Changed chunks by position, counted in chunks, in the compact form of `Chunk::encode` |
 | `players` | Name, position of the feet, and look direction in radians |
 | `inventories` | How many of each item a player carries, by player name and item number. Items that have left the catalog are kept |
+| `storages` | How many of each item is in a storage block, by position and item number. An empty storage has no rows |
 
 `PRAGMA application_id` marks the file as a world of this game, and `PRAGMA user_version` is the
-version of the format, now 2. To change the format, add a step to `MIGRATIONS` and never edit an
+version of the format, now 3. To change the format, add a step to `MIGRATIONS` and never edit an
 old one. Also add a small world of the new version to `crates/server/tests/worlds`.
 
 An older file is copied to `world.db.v1-backup` before it is migrated, with its old version in the
@@ -255,9 +262,15 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
   so that the client can predict its movement. Everything that this input changed was sent before,
   so a client knows by then whether an action worked.
 - An inventory is always sent as a whole, after each change.
-- An input can dig, place or craft. `Craft` names a recipe by its place in the catalog that the
+- An input can dig, place, craft, or open, use or close a storage. `Craft` names a recipe by its place in the catalog that the
   server sent, and how many times to make it. The server makes all of them or, if the recipe does
   not exist, something is missing or they do not fit, nothing.
+- The server remembers one open storage for each player. To open one, the player must look at it,
+  and for each move of items it must still be there and in reach. Otherwise the server closes it
+  and says so with `StorageClosed`.
+- `StorageContents` always holds everything in a storage. Whoever has it open gets it after
+  opening and after each change by anyone. If an input to open one is handled and nothing came, it
+  was not opened.
 - `MoveTo` asks to move the player in a solo game, and `MoveAnswer` says where they are now or why
   they stay. It is a message of its own, because inputs can be skipped. After a move, all inputs
   sent before it count as handled. The answer comes before the first position at the new place.
@@ -375,10 +388,13 @@ only as a hash.
 - The crafting menu (`menu.rs`) is built with `egui` only from the catalog and the inventory that
   the server sent. It offers what `crates/core` says is possible. While it is open, the mouse is
   free, and keys do nothing in the game.
+- The page of a storage (`storage.rs`) shares its drawing with the menu. It opens when the contents
+  arrive, and closes when the server says so or the connection is lost. `page.rs` holds whichever
+  of the two is open.
 - `notices.rs` compares each inventory with the one before to tell what was picked up. The same
-  item adds up in one message until 2 seconds after the last. What the player crafts is not told.
-  If a dig is refused and what the block gives does not fit, a message says that the inventory is
-  full.
+  item adds up in one message until 2 seconds after the last. What the player crafts or takes out of a
+  storage is not told. If a dig is refused, a message says that the inventory is full, or that the
+  storage is not empty.
 - Your own movement is immediate, using the same movement code as the server. Each position
   update starts again from the server's state and repeats the inputs it has not handled yet.
   If the result differs, the view moves there within 100 ms, or at once beyond 4 blocks.
@@ -412,6 +428,8 @@ only as a hash.
   `--recipes 200` adds made-up recipes, `--scroll 900` scrolls down and `--pointer 1005,220` puts
   the pointer there. `--full` fills the inventory. Without the menu, `--pickups 3` and `--full`
   show the messages over the bar.
+- With `--building`, `--storage storage` shows the page of the item with that ID, and
+  `--stored 4988` says how much is in it.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
 

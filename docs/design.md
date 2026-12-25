@@ -89,6 +89,9 @@ are worth competing for.
 - Players can carry 1,000 items, all kinds together. What does not fit completely is not added.
 - Players dig and place up to 5 m from their eyes. They point at the first block that is solid
   or can be dug, such as a fiber plant.
+- A storage block holds 5,000 items, all kinds together. E opens it, and buttons move 1, 10 or
+  everything that fits, both ways. Several players can use one at the same time. It can only be
+  dug when it is empty.
 - A block goes in an empty place next to another block, and a solid one never inside a player.
 
 ## Sounds
@@ -113,7 +116,7 @@ are worth competing for.
 Every item is made directly from the five raw resources. There are no intermediate parts.
 Better items need more of the same materials.
 
-E opens the crafting menu. It shows what you carry, all recipes by category, and what is missing
+E opens the crafting menu, unless you look at a storage. It shows what you carry, all recipes by category, and what is missing
 for each. You craft anywhere, once or as often as possible with one click, but never more than
 you can carry. The player stands still meanwhile.
 
