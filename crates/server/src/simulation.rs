@@ -1096,7 +1096,7 @@ mod tests {
     use game_core::WORLD_HEIGHT;
     use game_core::chunk::Chunk;
     use game_proto::server_message::Message;
-    use game_proto::{ChunkColumn, ServerMessage};
+    use game_proto::{ChunkColumn, CloseStorage, ServerMessage};
     use prost::Message as _;
     use rusqlite::Connection;
     use std::path::Path;
@@ -1141,6 +1141,10 @@ mod tests {
         changed: HashMap<BlockPos, u16>,
         /// By item number.
         inventory: HashMap<u32, u32>,
+        /// The storage that is open, and what is in it.
+        storage: Option<(BlockPos, HashMap<u32, u32>)>,
+        /// How often the server closed one.
+        lost_storages: u32,
         move_answers: Vec<MoveAnswer>,
     }
 
@@ -1184,6 +1188,7 @@ mod tests {
             self.wait_until("the save", |simulation| {
                 simulation.world.unsaved.iter().next().is_none()
                     && simulation.unsaved_players.iter().next().is_none()
+                    && simulation.unsaved_storages.iter().next().is_none()
             });
         }
 
@@ -1235,6 +1240,8 @@ mod tests {
                 land: HashMap::new(),
                 changed: HashMap::new(),
                 inventory,
+                storage: None,
+                lost_storages: 0,
                 move_answers: Vec::new(),
             }
         }
@@ -1306,6 +1313,15 @@ mod tests {
                     }
                     Message::Inventory(inventory) => self.inventory = inventory.items,
                     Message::MoveAnswer(answer) => self.move_answers.push(answer),
+                    Message::StorageContents(StorageContents { position, contents }) => {
+                        let pos = block_pos(position.unwrap()).unwrap();
+                        self.storage = Some((pos, contents.unwrap().items));
+                    }
+                    Message::StorageClosed(StorageClosed { position }) => {
+                        let pos = block_pos(position.unwrap());
+                        self.storage.take_if(|(open, _)| Some(*open) == pos);
+                        self.lost_storages += 1;
+                    }
                     other => panic!("unexpected {other:?}"),
                 }
             }
@@ -1841,6 +1857,31 @@ mod tests {
         Some(Action::Place(Place { item, position }))
     }
 
+    fn open(pos: BlockPos) -> Option<Action> {
+        Some(Action::OpenStorage(position(pos)))
+    }
+
+    fn put(pos: BlockPos, item: u16, count: u32) -> Option<Action> {
+        Some(Action::MoveItems(MoveItems {
+            storage: Some(position(pos)),
+            item: item.into(),
+            count,
+            put_in: true,
+        }))
+    }
+
+    fn take(pos: BlockPos, item: u16, count: u32) -> Option<Action> {
+        let Some(Action::MoveItems(items)) = put(pos, item, count) else {
+            unreachable!("that is what it makes");
+        };
+        let put_in = false;
+        Some(Action::MoveItems(MoveItems { put_in, ..items }))
+    }
+
+    fn owned<const N: usize>(items: [(&str, u32); N]) -> Vec<(String, u32)> {
+        items.map(|(id, count)| (id.to_owned(), count)).into()
+    }
+
     fn beside(pos: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
         let [px, py, pz] = [pos.x(), pos.y(), pos.z()].map(|value| value as i32);
         BlockPos::new(px + x, py + y, pz + z).unwrap()
@@ -1897,20 +1938,51 @@ mod tests {
             counts.map(|(id, count)| (id.to_owned(), count)).collect()
         }
 
+        /// Puts an empty storage into the ground below the spawn.
+        fn add_storage(&mut self) -> BlockPos {
+            let pos = ground(self);
+            let block = self.number("storage");
+            self.simulation.change_block(pos, block);
+            pos
+        }
+
+        /// Does something while looking down, and reads what the server says.
+        fn run(&mut self, client: &mut Client, action: Option<Action>) {
+            // Makes room for the answer.
+            client.read();
+            client.send(Input { action, ..DOWN });
+            self.simulation.step();
+            client.read();
+        }
+
+        fn stored(&self, pos: BlockPos) -> Vec<(String, u32)> {
+            let contents = self.simulation.storages.get(&pos);
+            let counts = contents.iter().flat_map(|contents| contents.counts());
+            counts.map(|(id, count)| (id.to_owned(), count)).collect()
+        }
+
+        /// By ID, as in `carried`.
+        fn named(&self, items: &HashMap<u32, u32>) -> Vec<(String, u32)> {
+            let id = |number: u32| self.simulation.numbers.id(number as u16).unwrap();
+            let named = items
+                .iter()
+                .map(|(&number, &count)| (id(number).to_owned(), count));
+            named.collect::<BTreeMap<_, _>>().into_iter().collect()
+        }
+
         /// Checks that a client knows the land and its items once it has read everything.
         fn assert_knows_everything(&mut self, client: &mut Client) {
             // What did not fit in the queue comes after what did.
             client.read();
             self.simulation.step();
             client.read();
-            let carried = self.carried(client);
-            let known: BTreeMap<_, _> = (client.inventory.iter())
-                .map(|(&number, &count)| {
-                    let id = self.simulation.numbers.id(number as u16).unwrap();
-                    (id.to_owned(), count)
-                })
-                .collect();
-            assert_eq!(known.into_iter().collect::<Vec<_>>(), carried);
+            assert_eq!(self.named(&client.inventory), self.carried(client));
+            // Without one, the client can still show the one it closed itself.
+            if let Some(pos) = self.player(client).open_storage {
+                let (known, contents) = client.storage.as_ref().unwrap();
+                assert_eq!(*known, pos);
+                assert_eq!(self.named(contents), self.stored(pos));
+            }
             assert_eq!(client.land.len(), client.columns.len());
             for (&(x, z), column) in &client.land {
                 let mut chunks: Vec<_> = (column.chunks.iter())
@@ -1932,7 +2004,7 @@ mod tests {
             }
         }
 
-        /// Everything around the spawn and in the hands of players.
+        /// Everything around the spawn, in storage blocks and in the hands of players.
         fn stock(&mut self) -> Stock {
             let mut stock = Stock::default();
             let center = ColumnPos::at(self.simulation.spawn.position);
@@ -1953,6 +2025,10 @@ mod tests {
                     } = &self.simulation;
                     stock.add_blocks(catalog, numbers, &Chunk::decode(chunk).unwrap());
                 }
+            }
+            for contents in self.simulation.storages.values() {
+                assert!(contents.total() > 0);
+                stock.add_carried(contents.counts());
             }
             for player in &self.simulation.players {
                 stock.add_carried(player.inventory.counts());
@@ -2872,6 +2948,435 @@ mod tests {
         assert_eq!(game.carried(&client), [("planks".to_owned(), 20)]);
     }
 
+    #[test]
+    fn items_move_both_ways_and_everyone_who_looks_sees_it() {
+        let mut game = Game::start();
+        let (mut ann, mut ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        game.load(&mut ben);
+        let chest = game.add_storage();
+        game.give(&ann, &[("wood", 30), ("stone", 5)]);
+        game.give(&ben, &[("wood", 1)]);
+        let [wood, stone] = ["wood", "stone"].map(|id| game.number(id));
+
+        game.run(&mut ann, open(chest));
+        assert_eq!(ann.storage, Some((chest, HashMap::new())));
+        game.run(&mut ann, put(chest, wood, 10));
+        game.run(&mut ann, put(chest, stone, 5));
+        assert_eq!(game.carried(&ann), owned([("wood", 20)]));
+        assert_eq!(game.stored(chest), owned([("stone", 5), ("wood", 10)]));
+        ben.read();
+        assert_eq!(ben.storage, None);
+
+        // Everything that is there already, and what the other one does.
+        game.run(&mut ben, open(chest));
+        game.assert_knows_everything(&mut ben);
+        game.run(&mut ben, take(chest, wood, 4));
+        game.assert_knows_everything(&mut ben);
+        game.assert_knows_everything(&mut ann);
+        assert_eq!(game.stored(chest), owned([("stone", 5), ("wood", 6)]));
+        assert_eq!(game.carried(&ben), owned([("wood", 5)]));
+
+        // No longer after closing it, and nothing can be moved.
+        let closed = ann.storage.clone();
+        game.run(&mut ann, Some(Action::CloseStorage(CloseStorage {})));
+        game.run(&mut ann, put(chest, wood, 1));
+        game.run(&mut ben, take(chest, stone, 5));
+        ann.read();
+        assert_eq!(ann.storage, closed);
+        assert_eq!(game.carried(&ann), owned([("wood", 20)]));
+        // Empty again.
+        game.run(&mut ben, take(chest, wood, 6));
+        assert_eq!(ben.storage, Some((chest, HashMap::new())));
+        assert_eq!(game.carried(&ben), owned([("stone", 5), ("wood", 11)]));
+        assert!(game.simulation.storages.is_empty());
+    }
+
+    #[test]
+    fn two_players_who_take_the_same_items_get_them_once() {
+        let mut game = Game::start();
+        let mut clients = [game.join("Ann"), game.join("Ben")];
+        let chest = {
+            clients.iter_mut().for_each(|client| game.load(client));
+            game.add_storage()
+        };
+        game.give(&clients[0], &[("wood", 10)]);
+        let wood = game.number("wood");
+        for client in &mut clients {
+            game.run(client, open(chest));
+        }
+        game.run(&mut clients[0], put(chest, wood, 10));
+        let before = game.stock();
+
+        for client in &mut clients {
+            let action = take(chest, wood, 6);
+            client.send(Input { action, ..DOWN });
+        }
+        game.simulation.step();
+
+        assert_eq!(game.stock(), before);
+        assert_eq!(game.carried(&clients[0]), owned([("wood", 6)]));
+        assert_eq!(game.carried(&clients[1]), []);
+        for client in &mut clients {
+            game.assert_knows_everything(client);
+        }
+
+        // The same with the last free places.
+        for client in &clients {
+            game.give(client, &[("wood", 4000)]);
+        }
+        game.run(&mut clients[0], put(chest, wood, 996));
+        for client in &mut clients {
+            let action = put(chest, wood, 2500);
+            client.send(Input { action, ..DOWN });
+        }
+        game.simulation.step();
+        assert_eq!(game.stored(chest), owned([("wood", 3500)]));
+        assert_eq!(game.carried(&clients[0]), owned([("wood", 504)]));
+        assert_eq!(game.carried(&clients[1]), owned([("wood", 4000)]));
+    }
+
+    #[test]
+    fn moves_that_are_not_allowed_change_nothing() {
+        let mut game = Game::start();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let chest = game.add_storage();
+        let other = beside(chest, 1, 0, 0);
+        let block = game.number("storage");
+        game.simulation.change_block(other, block);
+        let [wood, stone, dirt] = ["wood", "stone", "dirt"].map(|id| game.number(id));
+        let contents = [("stone".to_owned(), 4500), ("wood".to_owned(), 498)];
+        let contents = Inventory::with_items(0, contents).unwrap();
+        game.simulation.storages.insert(chest, contents);
+        game.give(&client, &[("dirt", 3), ("wood", 990)]);
+        let before = game.stock();
+        let carried = game.carried(&client);
+
+        // Not open yet, not looked at, no storage, and nowhere.
+        let beyond = Action::OpenStorage(BlockPosition { x: -1, y: 0, z: 0 });
+        for action in [
+            take(chest, wood, 1),
+            open(other),
+            take(other, wood, 1),
+            open(beside(chest, 0, -1, 0)),
+            Some(beyond),
+        ] {
+            game.run(&mut client, action);
+            assert_eq!(client.storage, None);
+            assert_eq!(game.carried(&client), carried);
+        }
+        let up = Input {
+            action: open(chest),
+            pitch: 1.0,
+            ..DOWN
+        };
+        client.send(up);
+        game.simulation.step();
+        assert!(game.player(&client).open_storage.is_none());
+
+        game.run(&mut client, open(chest));
+        assert!(client.storage.is_some());
+        let odd = |item, storage| {
+            Some(Action::MoveItems(MoveItems {
+                storage,
+                item,
+                count: 1,
+                put_in: true,
+            }))
+        };
+        let tries = [
+            // More than fits.
+            put(chest, dirt, 3),
+            take(chest, wood, 8),
+            // More than there is.
+            put(chest, dirt, 4),
+            take(chest, wood, 499),
+            put(chest, stone, 1),
+            take(chest, dirt, 1),
+            put(chest, wood, u32::MAX),
+            take(chest, wood, u32::MAX),
+            // Nothing.
+            put(chest, wood, 0),
+            take(chest, wood, 0),
+            // Not the open one.
+            put(other, wood, 1),
+            take(other, wood, 1),
+            odd(wood.into(), None),
+            odd(wood.into(), Some(BlockPosition { x: 0, y: -1, z: 0 })),
+            // Numbers that no item has.
+            put(chest, AIR, 1),
+            put(chest, 999, 1),
+            odd(u32::from(wood) + 65_536, Some(position(chest))),
+        ];
+        for (index, action) in tries.into_iter().enumerate() {
+            game.run(&mut client, action);
+            assert_eq!(game.carried(&client), carried, "{index}");
+            assert_eq!(game.stock(), before, "{index}");
+        }
+        game.assert_knows_everything(&mut client);
+
+        // Exactly what fits.
+        game.run(&mut client, put(chest, dirt, 2));
+        assert_eq!(game.simulation.storages[&chest].total(), 5000);
+        game.run(&mut client, take(chest, wood, 9));
+        assert_eq!(game.player(&client).inventory.total(), 1000);
+        assert_eq!(game.stock(), before);
+    }
+
+    #[test]
+    fn a_storage_out_of_reach_is_closed() {
+        let mut game = Game::start();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let chest = game.add_storage();
+        game.give(&client, &[("wood", 9)]);
+        let wood = game.number("wood");
+        game.run(&mut client, open(chest));
+        // Without looking at it.
+        let away = |action| Input {
+            action,
+            pitch: 1.0,
+            ..DOWN
+        };
+        client.send(away(put(chest, wood, 2)));
+        game.simulation.step();
+        client.read();
+        assert_eq!(game.stored(chest), owned([("wood", 2)]));
+
+        // The move comes in the step in which it is found out.
+        game.player(&client).body.position[1] += 8.0;
+        client.send(away(put(chest, wood, 2)));
+        game.simulation.step();
+        client.read();
+        assert_eq!(game.stored(chest), owned([("wood", 2)]));
+        assert_eq!((client.storage.take(), client.lost_storages), (None, 1));
+        // It stays closed for whoever comes back.
+        game.player(&client).body = game.simulation.spawn;
+        game.run(&mut client, put(chest, wood, 2));
+        assert_eq!(game.stored(chest), owned([("wood", 2)]));
+        assert_eq!((client.storage.take(), client.lost_storages), (None, 1));
+        game.run(&mut client, open(chest));
+        game.assert_knows_everything(&mut client);
+
+        // Another connection starts without one.
+        let mut new = game.join("Ann");
+        game.load(&mut new);
+        game.run(&mut new, take(chest, wood, 2));
+        assert_eq!(game.stored(chest), owned([("wood", 2)]));
+        assert_eq!(new.storage, None);
+    }
+
+    #[test]
+    fn a_storage_is_dug_only_when_it_is_empty() {
+        let mut game = Game::start();
+        let (mut ann, mut ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        game.load(&mut ben);
+        let chest = game.add_storage();
+        game.give(&ann, &[("wood", 1)]);
+        let wood = game.number("wood");
+        let block = game.number("storage");
+        for client in [&mut ann, &mut ben] {
+            game.run(client, open(chest));
+        }
+        game.run(&mut ann, put(chest, wood, 1));
+        let before = game.stock();
+        let digs = Input {
+            action: dig(chest),
+            ..DOWN
+        };
+        for _ in 0..70 {
+            assert!(!game.act(&mut ann, digs, chest));
+        }
+        assert_eq!(game.stock(), before);
+
+        // Ben puts something in just before it would be gone.
+        game.run(&mut ben, take(chest, wood, 1));
+        assert!(!game.act(&mut ann, DOWN, chest));
+        for _ in 0..19 {
+            assert!(!game.act(&mut ann, digs, chest));
+        }
+        game.run(&mut ben, put(chest, wood, 1));
+        assert!(!game.act(&mut ann, digs, chest));
+
+        // The other way round, there is nothing to put it into any more.
+        game.run(&mut ben, take(chest, wood, 1));
+        assert!(!game.act(&mut ann, DOWN, chest));
+        for _ in 0..19 {
+            assert!(!game.act(&mut ann, digs, chest));
+        }
+        ann.send(digs);
+        ben.send(Input {
+            action: put(chest, wood, 1),
+            ..DOWN
+        });
+        game.simulation.step();
+        assert_eq!(game.block(chest), AIR);
+        assert_eq!(game.stock(), before);
+        assert_eq!(game.carried(&ben), owned([("wood", 1)]));
+        for client in [&mut ann, &mut ben] {
+            client.read();
+            assert_eq!((&client.storage, client.lost_storages), (&None, 1));
+        }
+
+        // Another one there is not the same.
+        assert!(game.simulation.world.set_block(chest, block));
+        game.run(&mut ben, put(chest, wood, 1));
+        assert_eq!(game.stock().0["wood"], before.0["wood"]);
+        assert_eq!(game.carried(&ben), owned([("wood", 1)]));
+    }
+
+    #[test]
+    fn contents_are_kept_while_the_item_is_no_storage() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let start = |behavior: &str| {
+            let mut catalog = CatalogText::default();
+            let now = "storage = { limit = 5000 }";
+            assert_eq!(catalog.items.matches(now).count(), 1);
+            catalog.items = catalog.items.replace(now, behavior);
+            Game::with(Config {
+                world: Some(WorldFile::open_with_catalog(&path, None, catalog).unwrap()),
+                ..Config::default()
+            })
+        };
+        let mut game = start("storage = { limit = 5000 }");
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let chest = game.add_storage();
+        let wood = game.number("wood");
+        game.give(&client, &[("wood", 600)]);
+        game.run(&mut client, open(chest));
+        game.run(&mut client, put(chest, wood, 500));
+        let stock = game.stock();
+        game.simulation.stop().unwrap();
+
+        let mut game = start("");
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        game.run(&mut client, open(chest));
+        assert_eq!(client.storage, None);
+        game.run(&mut client, take(chest, wood, 1));
+        let digs = Input {
+            action: dig(chest),
+            ..DOWN
+        };
+        for _ in 0..50 {
+            assert!(!game.act(&mut client, digs, chest));
+        }
+        assert_eq!(game.stock(), stock);
+        game.simulation.stop().unwrap();
+
+        // It comes back with less room, so items can only be taken out at first.
+        let mut game = start("storage = { limit = 400 }");
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        assert_eq!(game.stock(), stock);
+        game.run(&mut client, open(chest));
+        game.run(&mut client, put(chest, wood, 1));
+        assert_eq!(game.stored(chest), owned([("wood", 500)]));
+        game.run(&mut client, take(chest, wood, 101));
+        game.run(&mut client, put(chest, wood, 2));
+        assert_eq!(game.stored(chest), owned([("wood", 399)]));
+        game.run(&mut client, put(chest, wood, 1));
+        assert_eq!(game.stored(chest), owned([("wood", 400)]));
+        assert_eq!(game.stock(), stock);
+    }
+
+    #[test]
+    fn contents_wait_while_the_queue_is_full() {
+        let mut game = Game::start();
+        let (mut slow, mut fast) = (game.join("slow"), game.join("fast"));
+        game.load(&mut slow);
+        game.load(&mut fast);
+        let chest = game.add_storage();
+        let wood = game.number("wood");
+        game.give(&fast, &[("wood", 9)]);
+        for client in [&mut slow, &mut fast] {
+            game.run(client, open(chest));
+        }
+        while slow.messages.len() < OUTBOUND_QUEUE {
+            game.simulation.step();
+            fast.read();
+        }
+
+        game.run(&mut fast, put(chest, wood, 1));
+        game.run(&mut fast, put(chest, wood, 2));
+        // The network can make room at any moment, and then this keeps positions back.
+        assert!(game.player(&slow).lacks_changes());
+        slow.read();
+        assert_eq!(slow.storage, Some((chest, HashMap::new())));
+        game.simulation.step();
+        slow.read();
+        assert_eq!(slow.storage.as_ref().unwrap().1[&wood.into()], 3);
+        assert!(!game.player(&slow).lacks_changes());
+
+        // The same when it is closed.
+        while slow.messages.len() < OUTBOUND_QUEUE {
+            game.simulation.step();
+            fast.read();
+        }
+        game.simulation.change_block(chest, AIR);
+        game.simulation.step();
+        game.player(&slow).changed.clear();
+        assert!(game.player(&slow).lacks_changes());
+        slow.read();
+        assert!(slow.storage.is_some());
+        game.simulation.step();
+        slow.read();
+        assert_eq!((&slow.storage, slow.lost_storages), (&None, 1));
+        assert!(!game.player(&slow).lacks_changes());
+    }
+
+    #[test]
+    fn a_kill_never_separates_what_is_stored_from_what_is_carried() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let chest = game.add_storage();
+        let wood = game.number("wood");
+        game.give(&client, &[("wood", 9)]);
+        let stock = game.stock();
+        game.run(&mut client, open(chest));
+        for (saved, lost, left) in [
+            (put(chest, wood, 6), put(chest, wood, 3), 3),
+            (take(chest, wood, 6), put(chest, wood, 9), 9),
+        ] {
+            game.run(&mut client, open(chest));
+            game.run(&mut client, saved);
+            game.wait_until_saved();
+            // Too late to be saved.
+            game.simulation.next_save = u64::MAX;
+            game.run(&mut client, lost);
+            assert_ne!(game.player(&client).inventory.count("wood"), left);
+            game.kill();
+
+            game = Game::open(&path);
+            assert_eq!(game.stock(), stock);
+            client = game.join("Ann");
+            game.load(&mut client);
+            assert_eq!(game.player(&client).inventory.count("wood"), left);
+        }
+
+        // A failed write is tried again with the contents, also at the end.
+        game.run(&mut client, open(chest));
+        game.wait_until_saved();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch(FILL_DISK).unwrap();
+        game.run(&mut client, put(chest, wood, 5));
+        game.wait_until("a failed write", |simulation| {
+            simulation.saver.as_ref().unwrap().failures() > 0
+        });
+        other.execute_batch("DROP TRIGGER full").unwrap();
+        game.simulation.stop().unwrap();
+        let mut game = Game::open(&path);
+        assert_eq!(game.stored(chest), owned([("wood", 5)]));
+        assert_eq!(game.stock(), stock);
+    }
+
     /// The same stock with a quarter of each item turned back into what it is made of. Crafting
     /// never changes this.
     fn uncrafted(game: &Game, stock: &Stock) -> Stock {
@@ -2916,13 +3421,21 @@ mod tests {
         game.give(&clients[2], &[("glass", 1500)]);
         let supplies = ["wood", "stone", "ore", "fiber", "coal"].map(|id| (id, 90));
         game.give(&clients[3], &supplies);
+        // Where the players start, and where they come back to.
+        let ground = ground(&game);
+        let block = game.number("storage");
+        for (x, z) in (-2..=2).flat_map(|x| (-2..=2).map(move |z| (x, z))) {
+            if x % 2 == 0 && z % 2 == 0 {
+                game.simulation.change_block(beside(ground, x, 0, z), block);
+            }
+        }
         let mut stock = game.stock();
         let start = uncrafted(&game, &stock);
         let recipes = game.simulation.catalog.recipes().len() as u32;
         let mut plans = [(DOWN, 0); 4];
-        let (mut dug, mut placed, mut crafted) = (0, 0, 0);
+        let (mut dug, mut placed, mut crafted, mut stored) = (0, 0, 0, 0);
         for round in 0..6 {
-            for _ in 0..500 {
+            for _ in 0..600 {
                 for (client, (input, left)) in clients.iter_mut().zip(&mut plans) {
                     if *left == 0 {
                         *left = below(50) + 1;
@@ -2945,6 +3458,8 @@ mod tests {
                         .iter()
                         .find(|player| player.id == id);
                     let target = game.simulation.target(player.unwrap());
+                    let storage = player.unwrap().open_storage;
+                    let contents = storage.and_then(|pos| game.simulation.contents(pos));
                     let [x, y, z] = body.position.map(|value| value as i32);
                     let anywhere = BlockPos::new(
                         x + below(9) as i32 - 4,
@@ -2959,7 +3474,19 @@ mod tests {
                         n => (carried.get(n as usize % carried.len().max(1)))
                             .map_or(0, |&item| item as u16),
                     };
-                    input.action = match below(20) {
+                    let mut kept: Vec<_> = (contents.iter())
+                        .flat_map(|contents| contents.counts())
+                        .map(|(id, _)| game.simulation.numbers.number(id).unwrap())
+                        .collect();
+                    kept.push(item);
+                    let kept = kept[below(kept.len() as u32) as usize];
+                    let amount = [0, 1, 1, 5, 10, 40, 400, 990, u32::MAX][below(9) as usize];
+                    input.action = match below(26) {
+                        20..22 => target.and_then(|target| open(target.block)),
+                        22..24 => storage.and_then(|pos| put(pos, item, amount)),
+                        24 => storage.and_then(|pos| take(pos, kept, amount)),
+                        25 if below(20) == 0 => Some(Action::CloseStorage(CloseStorage {})),
+                        25 => storage.and_then(|pos| take(pos, kept, amount)),
                         0 => anywhere.and_then(dig),
                         1 => anywhere.and_then(|pos| place(item, pos)),
                         2 if below(2) == 0 => None,
@@ -2995,6 +3522,8 @@ mod tests {
             }
             let now = game.stock();
             assert_eq!(uncrafted(&game, &now), start, "{round}");
+            let totals = game.simulation.storages.values().map(Inventory::total);
+            stored += totals.sum::<u32>();
             crafted += u32::from(now != stock);
             stock = now;
             for client in &mut clients {
@@ -3036,5 +3565,6 @@ mod tests {
         }
         assert!(dug > 20 && placed > 20, "{dug} {placed}");
         assert!(crafted > 2, "{crafted}");
+        assert!(stored > 100, "{stored}");
     }
 }
