@@ -25,13 +25,9 @@ const VARIANTS: usize = 6;
 const NEAR: f32 = 5.0;
 /// From here on, nothing is heard.
 const FAR: f32 = 32.0;
-const FAR_STEPS: f32 = 20.0;
-/// How loud the steps of others are compared with the player's own.
-const STEPS_OF_OTHERS: f32 = 0.6;
 
-/// The most sounds at the same time, and how many of them can be steps of others.
+/// The most sounds at the same time.
 const MOST: usize = 24;
-const MOST_STEPS: usize = 4;
 
 /// Leaves room for many sounds at the same time.
 const VOLUME: Decibels = Decibels(-6.0);
@@ -180,8 +176,6 @@ fn delay(sound: Sound, random: &mut Random) -> Duration {
 struct Heard {
     /// In blocks, and 0 for the player's own body.
     distance: f32,
-    /// A step of someone else, which is less important than all other sounds.
-    background: bool,
     /// Above 0 and at most 1.
     volume: f32,
     /// From -1 for the left to 1 for the right.
@@ -193,27 +187,19 @@ fn hear(noise: &Noise, listener: &Listener) -> Option<Heard> {
     let Some(at) = noise.at else {
         return Some(Heard {
             distance: 0.0,
-            background: false,
-            volume: 1.0,
+            volume: noise.volume,
             panning: 0.0,
         });
     };
-    let background = matches!(noise.sound, Sound::Step(_));
-    let (far, loudest) = if background {
-        (FAR_STEPS, STEPS_OF_OTHERS)
-    } else {
-        (FAR, 1.0)
-    };
     let way = at - listener.position;
     let distance = way.length();
-    if distance >= far {
+    if distance >= FAR {
         return None;
     }
     let beyond = (distance - NEAR).max(0.0);
-    let volume = loudest * NEAR / (NEAR + beyond) * (1.0 - beyond / (far - NEAR));
+    let volume = noise.volume * NEAR / (NEAR + beyond) * (1.0 - beyond / (FAR - NEAR));
     Some(Heard {
         distance,
-        background,
         volume,
         // Never only in one ear, which is unpleasant with headphones.
         panning: 0.8 * way.dot(listener.right) / distance.max(1.0),
@@ -225,7 +211,7 @@ fn choose(noises: &[Noise], listener: &Listener) -> Vec<(Sound, Heard)> {
     let mut all: Vec<_> = (noises.iter())
         .filter_map(|noise| Some((noise, hear(noise, listener)?)))
         .collect();
-    all.sort_by(|(_, a), (_, b)| a.importance().total_cmp(&b.importance()));
+    all.sort_by(|(_, a), (_, b)| a.distance.total_cmp(&b.distance));
     let mut chosen: Vec<(&Noise, Heard)> = Vec::new();
     for (noise, heard) in all {
         if chosen.len() == MOST {
@@ -240,13 +226,6 @@ fn choose(noises: &[Noise], listener: &Listener) -> Vec<(Sound, Heard)> {
         .collect()
 }
 
-impl Heard {
-    /// Smaller is more important.
-    fn importance(&self) -> f32 {
-        self.distance + if self.background { 1000.0 } else { 0.0 }
-    }
-}
-
 struct Playing<H> {
     /// When it ends.
     until: Instant,
@@ -254,21 +233,19 @@ struct Playing<H> {
     handle: H,
 }
 
-/// Decides whether there is room for a new sound. If a less important one has to stop for it,
+/// Decides whether there is room for a new sound. If one farther away has to stop for it,
 /// that is taken out and returned.
 fn make_room<H>(playing: &mut Vec<Playing<H>>, new: &Heard, now: Instant) -> Option<Option<H>> {
     playing.retain(|sound| sound.until > now);
-    let steps = playing.iter().filter(|sound| sound.heard.background);
-    let too_many_steps = new.background && steps.count() >= MOST_STEPS;
-    if playing.len() < MOST && !too_many_steps {
+    if playing.len() < MOST {
         return Some(None);
     }
-    let importance = |index: &usize| playing[*index].heard.importance();
-    let least = (0..playing.len()).max_by(|a, b| importance(a).total_cmp(&importance(b)))?;
-    if importance(&least) <= new.importance() {
+    let distance = |index: &usize| playing[*index].heard.distance;
+    let farthest = (0..playing.len()).max_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+    if distance(&farthest) <= new.distance {
         return None;
     }
-    Some(Some(playing.swap_remove(least).handle))
+    Some(Some(playing.swap_remove(farthest).handle))
 }
 
 /// All sounds, ready to play.
@@ -315,6 +292,8 @@ mod tests {
 
     use super::*;
     use crate::limiter::{HIGHEST, START};
+    use crate::noise::tests::walk_over_hills;
+    use crate::sound::tests::{Levels, levels};
 
     const HIT: Sound = Sound::Hit(Material::Stone);
     const STEP: Sound = Sound::Step(Material::Stone);
@@ -327,8 +306,8 @@ mod tests {
 
     fn at(sound: Sound, x: f32) -> Noise {
         Noise {
-            sound,
             at: Some(Vec3::new(x, 0.0, 0.0)),
+            ..Noise::own(sound)
         }
     }
 
@@ -342,18 +321,21 @@ mod tests {
         // Nothing stops suddenly at the farthest distance.
         assert!(volume(31.0) < 0.01);
         assert_eq!(hear(&at(HIT, FAR), &LISTENER), None);
-        assert_eq!(hear(&at(STEP, FAR_STEPS), &LISTENER), None);
 
         // The player's own steps have no place.
         let own = hear(&Noise::own(STEP), &LISTENER).unwrap();
-        assert_eq!((own.volume, own.panning, own.background), (1.0, 0.0, false));
+        assert_eq!((own.volume, own.panning), (1.0, 0.0));
     }
 
     #[test]
     fn sounds_come_from_their_side() {
         let panning = |x: f32, y: f32, z: f32| {
             let at = Some(Vec3::new(x, y, z));
-            hear(&Noise { sound: HIT, at }, &LISTENER).unwrap().panning
+            let noise = Noise {
+                at,
+                ..Noise::own(HIT)
+            };
+            hear(&noise, &LISTENER).unwrap().panning
         };
         assert!((0.7..0.9).contains(&panning(8.0, 0.0, 0.0)));
         assert!((-0.9..-0.7).contains(&panning(-8.0, 0.0, 0.0)));
@@ -371,21 +353,19 @@ mod tests {
         let noises: Vec<_> = (0..40)
             .rev()
             .flat_map(|x| [at(HIT, x as f32 * 0.5); 2])
-            .chain([at(STEP, 0.0), Noise::own(STEP)])
+            .chain([Noise::own(STEP)])
             .collect();
         let chosen = choose(&noises, &LISTENER);
         let distances: Vec<_> = chosen.iter().map(|(_, heard)| heard.distance).collect();
         assert_eq!(chosen.len(), MOST);
-        // Two are at 0: the player's own step and a hit. The step of someone else has to wait.
+        // Two are at 0: the player's own step and a hit.
         assert_eq!(distances[..4], [0.0, 0.0, 0.5, 1.0]);
         assert_eq!(distances[MOST - 1], (MOST - 2) as f32 * 0.5);
-        assert!(!chosen.iter().any(|(_, heard)| heard.background));
     }
 
-    fn heard(distance: f32, background: bool) -> Heard {
+    fn heard(distance: f32) -> Heard {
         Heard {
             distance,
-            background,
             volume: 1.0,
             panning: 0.0,
         }
@@ -409,43 +389,17 @@ mod tests {
     }
 
     #[test]
-    fn steps_of_a_crowd_take_little_room() {
-        let now = Instant::now();
-        let mut playing = fill((1..=20).rev().map(|n| heard(n as f32, true)), now);
-        // The nearest replaced the others.
-        let mut left: Vec<_> = playing.iter().map(|sound| sound.handle).collect();
-        left.sort_by(f32::total_cmp);
-        assert_eq!(left, [1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(make_room(&mut playing, &heard(9.0, true), now), None);
-        // There is still room for everything else.
-        let new = heard(30.0, false);
-        assert_eq!(make_room(&mut playing, &new, now), Some(None));
-    }
-
-    #[test]
-    fn a_step_of_someone_else_never_stops_another_sound() {
-        let now = Instant::now();
-        let mut playing = fill((0..MOST).map(|_| heard(30.0, false)), now);
-        assert_eq!(make_room(&mut playing, &heard(1.0, true), now), None);
-        assert_eq!(playing.len(), MOST);
-    }
-
-    #[test]
     fn a_new_sound_replaces_a_less_important_one() {
         let now = Instant::now();
-        let others = (1..MOST).map(|n| heard(n as f32, false));
-        let mut playing = fill(others.chain([heard(0.5, true)]), now);
+        let mut playing = fill((1..=MOST).map(|n| heard(n as f32)), now);
         assert_eq!(playing.len(), MOST);
-        // First the step, although it is near, and then the farthest.
-        let new = heard(10.0, false);
-        assert_eq!(make_room(&mut playing, &new, now), Some(Some(0.5)));
-        playing.extend(fill([new], now));
-        let farthest = (MOST - 1) as f32;
+        let new = heard(10.0);
+        let farthest = MOST as f32;
         assert_eq!(make_room(&mut playing, &new, now), Some(Some(farthest)));
         assert_eq!(playing.len(), MOST - 1);
 
-        let mut playing = fill((0..MOST).map(|_| heard(3.0, false)), now);
-        let new = heard(3.5, false);
+        let mut playing = fill((0..MOST).map(|_| heard(3.0)), now);
+        let new = heard(3.5);
         assert_eq!(make_room(&mut playing, &new, now), None);
         // There is room again once they have ended.
         assert_eq!(make_room(&mut playing, &new, now + SECOND), Some(None));
@@ -554,55 +508,6 @@ mod tests {
         assert!((0.11..0.14).contains(&play(Sound::PickUp).0));
     }
 
-    #[test]
-    fn a_crowd_does_not_hide_what_the_player_does() {
-        let mut recorder = Recorder::new();
-        // Plays this every `pause` for a second.
-        let mut play_often = |noises: &[Noise], pause: Duration| {
-            let start = Instant::now();
-            let mut total = 0.0;
-            for round in 0..SECOND.div_duration_f32(pause) as u32 {
-                recorder
-                    .player
-                    .play(noises, &LISTENER, start + pause * round);
-                let [left, right] = recorder.record(pause);
-                total += energy(&left) + energy(&right);
-            }
-            recorder.record(2 * SECOND);
-            recorder.player.playing.clear();
-            total
-        };
-        // 20 people around the player, who step more often than anyone can.
-        let steps: Vec<_> = (0..20).map(|n| at(STEP, 1.0 + 0.1 * n as f32)).collect();
-        let crowd = play_often(&steps, Duration::from_millis(50));
-        let digging = play_often(&[at(HIT, 2.0)], Duration::from_millis(250));
-        println!("crowd {crowd}, digging {digging}");
-        assert!(crowd > 0.0 && 1.5 * crowd < digging, "{crowd} {digging}");
-    }
-
-    #[test]
-    fn steps_of_others_are_quieter_than_own_ones_but_not_lost() {
-        let mut recorder = Recorder::new();
-        let mut average = |noise| {
-            let one = |_| {
-                // The clock hardly goes on here, so the last one would still count.
-                recorder.player.playing.clear();
-                recorder.play(&[noise]).map(|side| energy(&side))
-            };
-            (0..30)
-                .map(one)
-                .map(|[left, right]| left + right)
-                .sum::<f32>()
-        };
-        let own = average(Noise::own(STEP));
-        let mut part = |distance| average(at(STEP, distance)) / own;
-        let beside = part(1.5);
-        assert!((0.25..0.5).contains(&beside), "{beside}");
-        let (near, far) = (part(8.0), part(15.0));
-        assert!((0.1..0.5).contains(&(near / beside)), "{near} {beside}");
-        assert!((0.001..0.1).contains(&(far / beside)), "{far} {beside}");
-    }
-
     /// The highest value when this many blocks break around the player at the same moment.
     fn highest_of(recorder: &mut Recorder, material: Material, count: usize) -> f32 {
         let place = |n| 0.5 + 0.1 * (n / 2) as f32;
@@ -643,7 +548,7 @@ mod tests {
 
     #[test]
     fn normal_play_is_hardly_turned_down() {
-        // Someone digs and builds while walking next to someone else. All of it falls together
+        // Someone digs and builds while walking. All of it falls together
         // more often than in the game.
         for material in Material::ALL {
             let mut recorder = Recorder::new();
@@ -654,7 +559,6 @@ mod tests {
                 let mut noises = vec![at(Sound::Hit(material), 2.0)];
                 if round % 2 == 0 {
                     noises.push(Noise::own(Sound::Step(material)));
-                    noises.push(at(Sound::Step(material), -3.0));
                 }
                 match round % 4 {
                     0 => {
@@ -742,5 +646,70 @@ mod tests {
         };
         assert!(is_heard(Instant::now()));
         assert!(!is_heard(Instant::now() - SECOND));
+    }
+
+    /// The average of what comes out for each of these.
+    fn average_levels(recorder: &mut Recorder, noise: Noise) -> Levels {
+        const COUNT: usize = 24;
+        let mut sum = Levels::default();
+        for _ in 0..COUNT {
+            recorder.player.playing.clear();
+            let [left, _] = recorder.play(&[noise]);
+            let one = levels(&left);
+            sum.heard += one.heard / COUNT as f32;
+            sum.power += one.power / COUNT as f32;
+            sum.sharp += one.sharp / COUNT as f32;
+        }
+        sum
+    }
+
+    #[test]
+    fn nothing_on_a_walk_over_hills_is_louder_than_a_step() {
+        /// So little is hardly noticed, in decibels.
+        const MARGIN: f32 = 2.0;
+        let mut recorder = Recorder::new();
+        let mut heard: Vec<(Noise, usize)> = Vec::new();
+        for yaw in [0.4, 2.0, 3.6, 5.2] {
+            for noise in walk_over_hills(1, yaw, 30) {
+                match heard.iter_mut().find(|(other, _)| *other == noise) {
+                    Some((_, count)) => *count += 1,
+                    None => heard.push((noise, 1)),
+                }
+            }
+        }
+        let is_step = |noise: &Noise| matches!(noise.sound, Sound::Step(_));
+        let steps = heard.iter().filter(|(noise, _)| is_step(noise));
+        let steps: usize = steps.map(|(_, count)| count).sum();
+        assert!(steps > 300, "{heard:?}");
+        let step = average_levels(&mut recorder, Noise::own(Sound::Step(Material::Earth)));
+        for (noise, count) in heard {
+            let one = average_levels(&mut recorder, noise);
+            println!("{count} in 2 minutes: {noise:?} {one:.1?}");
+            assert!(one.heard < step.heard + MARGIN, "{noise:?}: {one:?}");
+            assert!(one.power < step.power + MARGIN, "{noise:?}: {one:?}");
+        }
+    }
+
+    #[test]
+    fn steps_are_dull_and_stay_far_behind_digging_and_placing() {
+        let mut recorder = Recorder::new();
+        for material in Material::ALL {
+            let mut of = |sound| average_levels(&mut recorder, Noise::own(sound));
+            let step = of(Sound::Step(material));
+            for sound in [Sound::Hit(material), Sound::Place(material)] {
+                let other = of(sound);
+                println!("{sound:?} {other:.1?}, step {step:.1?}");
+                assert!(
+                    step.heard < other.heard - 15.0,
+                    "{sound:?}: {other:?} {step:?}"
+                );
+                assert!(
+                    step.power < other.power - 12.0,
+                    "{sound:?}: {other:?} {step:?}"
+                );
+            }
+            // Little of it is above 1 kHz.
+            assert!(step.sharp < step.power - 12.0, "{material:?}: {step:?}");
+        }
     }
 }
