@@ -464,7 +464,7 @@ pub enum CatalogError {
     /// It shines too far, or not at all.
     Light {
         item: String,
-        },
+    },
     /// An item cannot be a storage, or not with this limit.
     Storage {
         item: String,
