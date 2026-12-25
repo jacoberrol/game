@@ -266,3 +266,24 @@ impl fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fewer_kinds_of_blocks_are_stored_in_fewer_bits() {
+        let bits = |chunk: &Chunk| match chunk.blocks {
+            Blocks::Same(_) => 0,
+            Blocks::Half { .. } => 4,
+            Blocks::Byte { .. } => 8,
+            Blocks::Full(_) => 16,
+        };
+        for (kinds, expected) in [(1, 0), (2, 4), (16, 4), (17, 8), (256, 8), (257, 16)] {
+            let chunk = Chunk::from_numbers((0..VOLUME as u16).map(|i| i % kinds).collect());
+            assert_eq!(bits(&chunk), expected, "{kinds} kinds");
+            let decoded = Chunk::decode(&chunk.encode()).unwrap();
+            assert_eq!(bits(&decoded), expected, "{kinds} kinds, decoded");
+        }
+    }
+}
