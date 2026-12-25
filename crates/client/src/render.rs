@@ -25,6 +25,8 @@ use crate::people::Look;
 use crate::terrain::{self, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
 use crate::world::Material;
 
+/// Also for the shadow maps. With 16 bits, they would take half the memory, but small shadows
+/// on people and dark edges of walls get ragged.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// How many places in each pixel are looked at, for smooth edges.
 const SAMPLES: u32 = 4;
@@ -116,20 +118,33 @@ impl Piece {
         let height = f32::from(height.unwrap_or(0)) / Vertex::STEPS;
         let middle = CHUNK_SIZE as f32 / 2.0;
         let vertices: &[u8] = bytemuck::cast_slice(&mesh.vertices);
-        let contents = [
+        let contents: [&[u8]; 4] = [
             bytemuck::bytes_of(&position),
             vertices,
             bytemuck::cast_slice(&mesh.indices),
             bytemuck::cast_slice(&mesh.glass),
         ];
+        let size: usize = contents.iter().map(|part| part.len()).sum();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk"),
+            size: (size as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
+            mapped_at_creation: true,
+        });
+        // Each part goes straight to its place, without a joined copy.
+        let mut mapped = (buffer.get_mapped_range_mut(..)).expect("a new buffer is mapped");
+        let mut start = 0;
+        for part in contents {
+            let end = start + part.len();
+            mapped.slice(start..end).copy_from_slice(part);
+            start = end;
+        }
+        drop(mapped);
+        buffer.unmap();
         Self {
             origin,
             top: origin + Vec3::new(middle, height, middle),
-            buffer: device.create_buffer_init(&BufferInitDescriptor {
-                label: Some("chunk"),
-                contents: &contents.concat(),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
-            }),
+            buffer,
             indices: ORIGIN_SIZE + vertices.len() as u64,
             solid_count: mesh.indices.len() as u32,
             index_count: (mesh.indices.len() + mesh.glass.len()) as u32,
@@ -269,6 +284,8 @@ pub struct Scene {
     bodies: HashMap<Look, [Body; 2]>,
     sky: wgpu::RenderPipeline,
     view: wgpu::Buffer,
+    view_layout: wgpu::BindGroupLayout,
+    /// The view and the materials.
     view_group: wgpu::BindGroup,
     shadow_maps: Vec<ShadowMap>,
     shadow_group: wgpu::BindGroup,
@@ -282,9 +299,8 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// `format` must be sRGB, because the shader works with linear colors. `materials` has
-    /// the colors of each block number, and must not be empty.
-    pub fn new(gpu: &Gpu, format: wgpu::TextureFormat, materials: &[Material]) -> Self {
+    /// An empty scene. `format` must be sRGB, because the shader works with linear colors.
+    pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
         let device = &gpu.device;
         let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let buffer = |ty| wgpu::BindingType::Buffer {
@@ -389,11 +405,6 @@ impl Scene {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let materials = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("materials"),
-            contents: bytemuck::cast_slice(materials),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow maps"),
             size: wgpu::Extent3d {
@@ -444,11 +455,8 @@ impl Scene {
             figure_layout,
             bodies: HashMap::new(),
             sky: create_pipeline(device, format, &layouts, &sky_shader, &[], Stage::Solid),
-            view_group: create_group(
-                device,
-                &view_layout,
-                &[view.as_entire_binding(), materials.as_entire_binding()],
-            ),
+            view_group: create_view_group(device, &view_layout, &view, &[Material::zeroed()]),
+            view_layout,
             view,
             shadow_maps: shadow_maps.collect(),
             shadow_group: create_group(
@@ -464,6 +472,15 @@ impl Scene {
             columns: HashMap::new(),
             upload: None,
         }
+    }
+
+    /// Forgets the terrain of the world before. `materials` has the colors of each block number
+    /// in the new one, and must not be empty.
+    pub fn start_world(&mut self, gpu: &Gpu, materials: &[Material]) {
+        self.view_group = create_view_group(&gpu.device, &self.view_layout, &self.view, materials);
+        self.shadow_steps = None;
+        self.columns.clear();
+        self.upload = None;
     }
 
     /// Builds the terrain around the camera and forgets what is far away. Stops taking new
@@ -778,6 +795,22 @@ fn create_group(
         layout,
         entries: &entries.collect::<Vec<_>>(),
     })
+}
+
+/// What all shaders can read. `materials` must not be empty.
+fn create_view_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::Buffer,
+    materials: &[Material],
+) -> wgpu::BindGroup {
+    let materials = device.create_buffer_init(&BufferInitDescriptor {
+        label: Some("materials"),
+        contents: bytemuck::cast_slice(materials),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let resources = [view.as_entire_binding(), materials.as_entire_binding()];
+    create_group(device, layout, &resources)
 }
 
 /// A texture for the pass with antialiasing, which is not kept after it.
