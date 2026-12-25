@@ -14,6 +14,7 @@ use game_core::catalog::{AIR, Catalog, ItemCounts, ItemNumbers};
 use game_core::inventory::Inventory;
 use game_core::movement::{self, Spaces};
 use game_core::position::BlockPos;
+use game_core::slope;
 use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
 use game_proto::{
@@ -379,7 +380,7 @@ impl Simulation {
         }
         if player.allowance < MAX_ALLOWANCE {
             player.allowance += 1;
-        } else if player.waiting.is_empty() {
+        } else if player.waiting.is_empty() && !player.arriving {
             // Without inputs for this long, the player still falls. This uses up the step
             // that did not fit in the allowance.
             player.body = movement::step(&self.movement, player.body, player.look, space);
@@ -389,7 +390,10 @@ impl Simulation {
             self.act(index, action);
             let space = |pos| self.spaces.space(pos, |pos| self.world.block(pos));
             let player = &mut self.players[index];
-            player.body = movement::step(&self.movement, player.body, input, space);
+            // Until the land is here, slopes can have another shape and lift the player.
+            if !player.arriving {
+                player.body = movement::step(&self.movement, player.body, input, space);
+            }
         }
         self.players[index].skip_inputs();
     }
@@ -1133,10 +1137,11 @@ impl Player {
     }
 }
 
-/// Whether it is known what a player at `position` stands in, which can be up to four columns.
+/// Whether it is known what is around a player at `position`, which can be up to four columns: the
+/// blocks they are in and those next to them, and all that have a say in the shape of slopes there.
 fn has_land(settings: &movement::Settings, world: &World, position: [f64; 3]) -> bool {
     let [x, y, z] = position;
-    let side = settings.width() / 2.0;
+    let side = settings.width() / 2.0 + 1.0 + f64::from(slope::REACH);
     [(-side, -side), (-side, side), (side, -side), (side, side)]
         .map(|(right, back)| ColumnPos::at([x + right, y, z + back]))
         .into_iter()
@@ -1182,9 +1187,9 @@ fn vector([x, y, z]: [f64; 3]) -> Vector {
 
 #[cfg(test)]
 mod tests {
-    use game_core::WORLD_HEIGHT;
     use game_core::block::{BlockState, Facing};
     use game_core::chunk::Chunk;
+    use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use game_proto::server_message::Message;
     use game_proto::{ChunkColumn, CloseStorage, ServerMessage};
     use prost::Message as _;
@@ -1724,6 +1729,56 @@ mod tests {
         game.visit("Ben");
         assert_eq!(sent_block(&mut game, pos), 7);
         assert_eq!(sent_block(&mut game, above), 8);
+    }
+
+    /// The next column arrives later than their own, and a roof goes on in it.
+    #[test]
+    fn a_player_who_joins_on_a_roof_stays_there_until_all_of_it_is_loaded() {
+        let folder = TempDir::new().unwrap();
+        let mut game = Game::open(&folder.path().join("world.db"));
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let own = game.player(&client).column();
+        let next = ColumnPos {
+            x: own.x + 1,
+            ..own
+        };
+        let edge = next.x * CHUNK_SIZE as i32 - 1;
+        let z = own.z * CHUNK_SIZE as i32 + 16;
+        let numbers = game.simulation.numbers.clone();
+        let [tile, stone] = ["roof_tile", "stone"].map(|name| numbers.number(name).unwrap());
+        let place = [f64::from(edge) - 0.2, 110.1, f64::from(z) + 0.5];
+        // Without a ceiling, a player could jump up, and with one end on top of it.
+        for ceiling in [AIR, stone] {
+            let roof = (0..3).map(|step| (edge + step, 110 + step, tile));
+            for (x, y, block) in roof.chain([(edge - 1, 112, ceiling), (edge, 112, ceiling)]) {
+                for z in z - 2..=z + 2 {
+                    let pos = BlockPos::new(x, y, z).unwrap();
+                    assert!(game.simulation.world.set_block(pos, block));
+                }
+            }
+            game.wait_until_saved();
+
+            game.simulation.world.retain(|column| column != next);
+            assert!(!game.simulation.world.is_settled(next));
+            let player = game.player(&client);
+            player.body.position = place;
+            player.arriving = true;
+            player.allowance = MAX_ALLOWANCE;
+            player.columns.remove(&next);
+            game.wait_until("the player to stand", |simulation| {
+                let player = &simulation.players[0];
+                let away = [0, 1, 2].map(|axis| player.body.position[axis] - place[axis]);
+                assert!(away.iter().all(|away| away.abs() < 1e-6), "{away:?}");
+                !player.arriving
+            });
+            for _ in 0..5 {
+                game.simulation.step();
+                assert!((game.player(&client).body.position[1] - place[1]).abs() < 1e-6);
+            }
+            client.columns.clear();
+            client.read();
+        }
     }
 
     #[test]
