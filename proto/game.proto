@@ -45,6 +45,21 @@ message Welcome {
   string movement = 5;
   // The item ID for each block number used in chunks. 0 is air and not listed.
   map<uint32, string> item_numbers = 6;
+  // The date and time when this was sent.
+  Clock clock = 7;
+}
+
+// A moment in the world, and how fast time moves on from there.
+message Clock {
+  // The part of the year since the start of spring, and of the day since midnight. From 0 to
+  // below 1.
+  double season = 1;
+  double time = 2;
+  // Real seconds in a year and in a day.
+  double year_length = 3;
+  double day_length = 4;
+  // Degrees north.
+  double latitude = 5;
 }
 
 // In blocks, or blocks per second. y is up.
@@ -89,6 +104,8 @@ message Positions {
   bool on_ground = 4;
   // Every other player near enough to see. One who is missing is out of sight.
   repeated OtherPlayer others = 5;
+  // The date and time when this was sent. Only in some, every few seconds.
+  Clock clock = 6;
 }
 
 message OtherPlayer {

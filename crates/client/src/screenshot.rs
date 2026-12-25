@@ -4,12 +4,14 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
+use game_core::clock::{self, Clock, Date};
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
-use glam::{IVec2, IVec3, Quat, Vec2, Vec3};
+use glam::{IVec2, IVec3, Vec2, Vec3};
 use serde::Deserialize;
 
 use crate::camera::Camera;
@@ -24,6 +26,7 @@ const ITEMS: &str = include_str!("../../../data/items.toml");
 const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
+const CLOCK: &str = include_str!("../../../data/clock.toml");
 const SEED: u64 = 1;
 const CLOSE_SCENE: &str = include_str!("close_scene.toml");
 
@@ -41,13 +44,10 @@ const SERIES: u32 = 60;
 const SERIES_RATE: f32 = 60.0;
 /// How fast the camera moves, in blocks a second. Players walk this fast.
 const WALK_SPEED: f32 = 4.5;
-/// How fast the camera and the sun turn, in degrees a second.
+/// How fast the camera turns, in degrees a second.
 const TURN_SPEED: f32 = 20.0;
-const SUN_SPEED: f32 = 3.0 / 60.0;
-/// Seconds between the pictures of a turning sun, because it is so slow.
-const SUN_TIME: f32 = 0.2;
-/// How far north the world is, in degrees, which says what the sun turns around.
-const LATITUDE: f32 = 55.0;
+/// Time between the pictures of a moving sun, because it is so slow.
+const SUN_TIME: Duration = Duration::from_millis(200);
 
 /// What to draw.
 #[derive(clap::Args)]
@@ -58,21 +58,47 @@ pub struct Options {
     /// Draw what a player sees who stands on the ground
     #[arg(long, requires = "screenshot", conflicts_with = "close")]
     eye: bool,
-    /// How high the sun is, in degrees
-    #[arg(long, value_name = "DEGREES", requires = "screenshot", value_parser = parse_height)]
-    sun: Option<f32>,
+    /// The month and day, such as 06-21
+    #[arg(
+        long,
+        value_name = "DATE",
+        requires = "screenshot",
+        default_value = "05-10"
+    )]
+    date: Date,
+    /// The time of day from 00:00 to 23:59, where the sun is in the south at 12:00
+    #[arg(long, value_name = "TIME", requires = "screenshot", default_value = "13:54",
+        value_parser = parse_time)]
+    time: f64,
+    /// Where to look, in degrees: 0 is north and 90 is east
+    #[arg(
+        long,
+        value_name = "DEGREES",
+        requires = "screenshot",
+        allow_negative_numbers = true, value_parser = parse_look
+    )]
+    look: Option<f32>,
     /// Draw a series of 60 files, with their number in the name
     #[arg(long, requires = "screenshot")]
     motion: Option<Motion>,
 }
 
-fn parse_height(text: &str) -> Result<f32, String> {
-    let height = text.parse().map_err(|_| "not a number")?;
-    if height > 0.0 && height <= 90.0 {
-        Ok(height)
-    } else {
-        Err("must be above 0 and at most 90".into())
-    }
+fn parse_look(text: &str) -> Result<f32, &'static str> {
+    let degrees = text
+        .parse()
+        .ok()
+        .filter(|degrees: &f32| degrees.is_finite());
+    degrees.ok_or("must be a number")
+}
+
+/// Returns the part of the day since midnight.
+fn parse_time(text: &str) -> Result<f64, &'static str> {
+    let read = || {
+        let (hours, minutes) = text.split_once(':')?;
+        let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+        (hours < 24 && minutes < 60).then(|| f64::from(hours * 60 + minutes) / (24.0 * 60.0))
+    };
+    read().ok_or("must be from 00:00 to 23:59")
 }
 
 /// What changes in a series. All but the last are at 60 pictures a second.
@@ -95,21 +121,14 @@ pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     };
     for number in 0..SERIES {
         write(&numbered(path, number), &studio.draw()?)?;
-        let Studio {
-            camera, daylight, ..
-        } = &mut studio;
+        let Studio { camera, clock, .. } = &mut studio;
         let (sin, cos) = camera.yaw.sin_cos();
         let step = WALK_SPEED / SERIES_RATE;
         match motion {
             Motion::Forward => camera.position += Vec3::new(sin, 0.0, -cos) * step,
             Motion::Sideways => camera.position += Vec3::new(cos, 0.0, sin) * step,
             Motion::Turn => camera.yaw += (TURN_SPEED / SERIES_RATE).to_radians(),
-            Motion::Sun => {
-                let (up, north) = LATITUDE.to_radians().sin_cos();
-                let turn = -(SUN_SPEED * SUN_TIME).to_radians();
-                let turn = Quat::from_axis_angle(Vec3::new(0.0, up, -north), turn);
-                daylight.direction = (turn * daylight.direction).normalize();
-            }
+            Motion::Sun => *clock = clock.after(SUN_TIME),
         }
     }
     Ok(())
@@ -141,7 +160,7 @@ struct Studio {
     context: egui::Context,
     overlay: egui_wgpu::Renderer,
     camera: Camera,
-    daylight: Daylight,
+    clock: Clock,
     player: Option<Figure>,
 }
 
@@ -228,12 +247,13 @@ impl Studio {
             player = None;
         }
 
-        let mut daylight = Daylight::default();
-        if let Some(height) = options.sun {
-            let along = daylight.direction.with_y(0.0).normalize();
-            let (sin, cos) = height.to_radians().sin_cos();
-            daylight.direction = along * cos + Vec3::Y * sin;
+        if let Some(degrees) = options.look {
+            camera.yaw = degrees.to_radians();
         }
+        let clock = Clock {
+            time: options.time,
+            ..clock::Settings::parse(CLOCK)?.test_clock(options.date, None, None)
+        };
         Ok(Self {
             scene: Scene::new(&gpu, target.format(), &world.materials),
             context: egui::Context::default(),
@@ -243,7 +263,7 @@ impl Studio {
             pixels,
             terrain,
             camera,
-            daylight,
+            clock,
             player,
         })
     }
@@ -271,7 +291,14 @@ impl Studio {
         let players = self.player.as_slice();
         let names =
             (players.iter()).filter_map(|player| Name::above(player, "Player", camera, terrain));
-        scene.draw(gpu, &mut encoder, target, camera, &self.daylight, players);
+        scene.draw(
+            gpu,
+            &mut encoder,
+            target,
+            camera,
+            &Daylight::at(&self.clock),
+            players,
+        );
         let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32);
         overlay::draw(
             &self.context,

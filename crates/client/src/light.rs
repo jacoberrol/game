@@ -1,7 +1,9 @@
 //! Where light comes from, its colors, and the maps for shadows. Makes no graphics calls.
 
+use bytemuck::{Pod, Zeroable};
+use game_core::clock::Clock;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
-use glam::{Mat4, Vec3, Vec3Swizzles, Vec4};
+use glam::{DVec3, Mat4, Vec3, Vec3Swizzles, Vec4};
 
 use crate::terrain::VIEW_DISTANCE;
 
@@ -19,34 +21,197 @@ const SHADOW_STEP: f32 = 0.03;
 /// The light at one time of the day.
 #[derive(Clone, Copy, Debug)]
 pub struct Daylight {
-    /// To the sun, with a length of 1. Must be above the horizon.
+    /// To the sun, with a length of 1. Below the horizon at night.
     pub direction: Vec3,
-    /// What sunlight and shade do to colors. These and all others are linear.
+    /// How strong the light of the sun is, from 0 to 1. It fades out as the sun comes to the
+    /// horizon, and with it the shadows and all else that depends on where the sun is.
+    pub direct: f32,
+    pub colors: Colors,
+}
+
+/// What the height of the sun decides. All colors are linear.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Colors {
+    /// What sunlight and shade do to colors.
     pub sunlit: Vec3,
     pub shade: Vec3,
+    /// Added to shade for what faces up, when there is little or no sun. Throws no shadows.
+    pub above: Vec3,
     /// What everything far away tends to.
     pub haze: Vec3,
     /// The sky just above the ground and high up.
     pub horizon: Vec3,
     pub zenith: Vec3,
+    /// The sky around a low sun, and how much of it there is.
+    pub glow: Vec3,
+    pub glow_part: f32,
+    pub sun: Vec3,
     pub cloud: Vec3,
     /// The lower part of clouds.
     pub cloud_foot: Vec3,
+    /// How bright ink is, where 1 is as on a clear day.
+    pub ink: f32,
+    /// How well stars can be seen.
+    pub stars: f32,
 }
 
-impl Default for Daylight {
-    /// A clear day.
-    fn default() -> Self {
-        Self {
-            direction: Vec3::new(-0.42, 0.68, 0.46).normalize(),
-            sunlit: Vec3::new(1.0, 0.97, 0.90),
-            shade: Vec3::new(0.50, 0.50, 0.66),
-            haze: Vec3::new(0.90, 0.80, 0.62),
-            horizon: Vec3::new(0.93, 0.83, 0.64),
-            zenith: Vec3::new(0.42, 0.66, 0.68),
-            cloud: Vec3::new(0.97, 0.91, 0.78),
-            cloud_foot: Vec3::new(0.80, 0.78, 0.70),
+impl Colors {
+    fn mix(&self, other: &Self, part: f32) -> Self {
+        let mut mixed = *self;
+        let numbers: &mut [f32] = bytemuck::cast_slice_mut(std::slice::from_mut(&mut mixed));
+        let others: &[f32] = bytemuck::cast_slice(std::slice::from_ref(other));
+        for (number, other) in numbers.iter_mut().zip(others) {
+            *number += (other - *number) * part;
         }
+        mixed
+    }
+}
+
+/// The colors for some heights of the sun in degrees, from low to high.
+const COLORS: [(f32, Colors); 7] = [
+    (-16.0, NIGHT),
+    (-10.0, LATE_DUSK),
+    (-5.0, DUSK),
+    (0.0, SUNSET),
+    (5.0, GOLDEN),
+    (13.0, LOW_SUN),
+    (22.0, DAY),
+];
+
+const DAY: Colors = Colors {
+    sunlit: Vec3::new(1.0, 0.97, 0.90),
+    shade: Vec3::new(0.50, 0.50, 0.66),
+    above: Vec3::ZERO,
+    haze: Vec3::new(0.90, 0.80, 0.62),
+    horizon: Vec3::new(0.93, 0.83, 0.64),
+    zenith: Vec3::new(0.42, 0.66, 0.68),
+    glow: Vec3::new(1.0, 0.80, 0.48),
+    glow_part: 0.0,
+    sun: Vec3::new(1.0, 0.88, 0.50),
+    cloud: Vec3::new(0.97, 0.91, 0.78),
+    cloud_foot: Vec3::new(0.80, 0.78, 0.70),
+    ink: 1.0,
+    stars: 0.0,
+};
+
+const LOW_SUN: Colors = Colors {
+    sunlit: Vec3::new(1.0, 0.92, 0.76),
+    shade: Vec3::new(0.47, 0.47, 0.66),
+    horizon: Vec3::new(0.93, 0.80, 0.60),
+    zenith: Vec3::new(0.40, 0.60, 0.68),
+    glow_part: 0.35,
+    sun: Vec3::new(1.0, 0.84, 0.44),
+    ..DAY
+};
+
+const GOLDEN: Colors = Colors {
+    sunlit: Vec3::new(1.06, 0.84, 0.52),
+    shade: Vec3::new(0.40, 0.37, 0.58),
+    haze: Vec3::new(0.86, 0.66, 0.46),
+    horizon: Vec3::new(0.88, 0.68, 0.50),
+    zenith: Vec3::new(0.32, 0.46, 0.60),
+    glow: Vec3::new(0.98, 0.60, 0.27),
+    glow_part: 0.8,
+    sun: Vec3::new(1.0, 0.82, 0.40),
+    cloud: Vec3::new(0.95, 0.78, 0.60),
+    cloud_foot: Vec3::new(0.68, 0.54, 0.56),
+    ..DAY
+};
+
+const SUNSET: Colors = Colors {
+    sunlit: Vec3::new(1.0, 0.66, 0.38),
+    shade: Vec3::new(0.32, 0.29, 0.46),
+    above: Vec3::new(0.13, 0.09, 0.10),
+    haze: Vec3::new(0.55, 0.38, 0.38),
+    horizon: Vec3::new(0.60, 0.42, 0.44),
+    zenith: Vec3::new(0.19, 0.25, 0.43),
+    glow: Vec3::new(0.95, 0.38, 0.15),
+    glow_part: 0.95,
+    sun: Vec3::new(1.0, 0.68, 0.26),
+    cloud: Vec3::new(0.66, 0.46, 0.46),
+    cloud_foot: Vec3::new(0.42, 0.32, 0.42),
+    ink: 0.8,
+    stars: 0.0,
+};
+
+const DUSK: Colors = Colors {
+    shade: Vec3::new(0.18, 0.19, 0.35),
+    above: Vec3::new(0.09, 0.09, 0.13),
+    haze: Vec3::new(0.24, 0.20, 0.32),
+    horizon: Vec3::new(0.27, 0.24, 0.38),
+    zenith: Vec3::new(0.075, 0.11, 0.26),
+    glow: Vec3::new(0.80, 0.33, 0.22),
+    glow_part: 0.8,
+    cloud: Vec3::new(0.27, 0.23, 0.36),
+    cloud_foot: Vec3::new(0.18, 0.16, 0.29),
+    ink: 0.45,
+    stars: 0.15,
+    ..SUNSET
+};
+
+const LATE_DUSK: Colors = Colors {
+    shade: Vec3::new(0.11, 0.135, 0.27),
+    above: Vec3::new(0.075, 0.09, 0.14),
+    haze: Vec3::new(0.10, 0.12, 0.23),
+    horizon: Vec3::new(0.135, 0.165, 0.30),
+    zenith: Vec3::new(0.035, 0.055, 0.15),
+    glow: Vec3::new(0.34, 0.28, 0.36),
+    glow_part: 0.65,
+    cloud: Vec3::new(0.14, 0.155, 0.28),
+    cloud_foot: Vec3::new(0.095, 0.11, 0.22),
+    ink: 0.28,
+    stars: 0.7,
+    ..DUSK
+};
+
+const NIGHT: Colors = Colors {
+    shade: Vec3::new(0.075, 0.10, 0.215),
+    above: Vec3::new(0.065, 0.085, 0.135),
+    haze: Vec3::new(0.050, 0.072, 0.155),
+    horizon: Vec3::new(0.060, 0.085, 0.18),
+    zenith: Vec3::new(0.016, 0.027, 0.085),
+    glow: Vec3::new(0.12, 0.15, 0.27),
+    glow_part: 0.0,
+    cloud: Vec3::new(0.085, 0.105, 0.20),
+    cloud_foot: Vec3::new(0.060, 0.078, 0.16),
+    ink: 0.18,
+    stars: 1.0,
+    ..LATE_DUSK
+};
+
+impl Daylight {
+    /// `sun` is the direction to it, with a length of 1.
+    pub fn new(sun: Vec3) -> Self {
+        /// The sun has its full strength from this height, in degrees.
+        const FULL: f32 = 3.0;
+        let height = sun.y.clamp(-1.0, 1.0).asin().to_degrees();
+        let next = COLORS.partition_point(|(at, _)| *at <= height);
+        let (low, colors) = COLORS[next.saturating_sub(1)];
+        let (high, others) = COLORS[next.min(COLORS.len() - 1)];
+        let part = if high > low {
+            ((height - low) / (high - low)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let strength = (height / FULL).clamp(0.0, 1.0);
+        Self {
+            direction: sun,
+            direct: strength * strength * (3.0 - 2.0 * strength),
+            colors: colors.mix(&others, part),
+        }
+    }
+
+    /// The light in the world at the time that a clock shows.
+    pub fn at(clock: &Clock) -> Self {
+        Self::new(DVec3::from(clock.sun()).as_vec3().normalize())
+    }
+}
+
+/// A clear afternoon.
+impl Default for Daylight {
+    fn default() -> Self {
+        Self::new(Vec3::new(-0.42, 0.68, 0.46).normalize())
     }
 }
 
@@ -71,9 +236,19 @@ impl ShadowSteps {
         }
     }
 
-    pub fn follow(&mut self, sun: Vec3) {
+    /// Follows the sun through a day. There are no steps while the sun gives no light.
+    pub fn update(steps: &mut Option<Self>, daylight: &Daylight) {
+        if daylight.direct > 0.0 {
+            let sun = daylight.direction;
+            steps.get_or_insert_with(|| Self::new(sun)).follow(sun);
+        } else {
+            *steps = None;
+        }
+    }
+
+    fn follow(&mut self, sun: Vec3) {
         // The lower the sun, the faster its shadows move.
-        let step = SHADOW_STEP * sun.y.powi(2).max(0.002);
+        let step = SHADOW_STEP * sun.y.powi(2).max(0.01);
         let turned = self.new.distance(sun);
         if turned > 3.0 * step {
             // Too fast to look steady anyway, and each frame has only one direction to draw.
@@ -108,8 +283,9 @@ pub fn shadow_center(camera: Vec3, tops: impl Iterator<Item = Vec3>) -> Vec3 {
 }
 
 /// Maps world space to a shadow map of [`SHADOW_SIZE`] that shows `reach` blocks to each side
-/// of `center`, as seen from the sun.
+/// of `center`, as seen from the sun, which must be above the horizon.
 pub fn shadow_projection(center: Vec3, sun: Vec3, reach: f32) -> Mat4 {
+    debug_assert!(sun.y > 0.0, "a sun below the horizon throws no shadows");
     let right = sun.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X);
     let up = right.cross(sun);
     // From a low sun, land looks flat, and shadows are so long that they need finer texels.
@@ -127,6 +303,8 @@ pub fn shadow_projection(center: Vec3, sun: Vec3, reach: f32) -> Mat4 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// Suns from just above the horizon to straight up, all around.
@@ -258,6 +436,54 @@ mod tests {
                 steps.follow(sun);
                 assert_eq!((steps.new, steps.part), (sun, 1.0), "{degree}");
             }
+        }
+    }
+
+    #[test]
+    fn there_are_no_shadows_while_the_sun_is_down() {
+        let settings = include_str!("../../../data/clock.toml");
+        let settings = game_core::clock::Settings::parse(settings).unwrap();
+        for date in ["06-21", "09-22", "12-21"] {
+            // One step a second.
+            let clock = settings.test_clock(date.parse().unwrap(), None, None);
+            let mut steps = None;
+            let mut without = 0;
+            for second in 0..7200 {
+                let daylight = Daylight::at(&clock.after(Duration::from_secs(second)));
+                ShadowSteps::update(&mut steps, &daylight);
+                assert_eq!(steps.is_some(), daylight.direction.y > 0.0);
+                match &steps {
+                    Some(steps) => assert!(steps.new.y > 0.0 && steps.old.y > 0.0),
+                    None => without += 1,
+                }
+            }
+            assert!(without > 1000, "{date}");
+        }
+    }
+
+    #[test]
+    fn light_changes_smoothly_and_fades_from_day_to_night() {
+        let numbers = |height: f32| {
+            let light = Daylight::new(sun(height, 0.0));
+            let colors: [f32; size_of::<Colors>() / 4] = bytemuck::cast(light.colors);
+            (light.direct, colors)
+        };
+        let mut last = numbers(-90.0);
+        for step in 1..=1800 {
+            let next = numbers(-90.0 + 0.1 * step as f32);
+            assert!((next.0 - last.0).abs() < 0.05);
+            for (a, b) in last.1.into_iter().zip(next.1) {
+                assert!((a - b).abs() < 0.02, "{step}: {a} {b}");
+            }
+            last = next;
+        }
+
+        let light = |height| Daylight::new(sun(height, 0.0));
+        assert_eq!((light(-0.1).direct, light(20.0).direct), (0.0, 1.0));
+        let shade = |height| light(height).colors.shade.element_sum();
+        assert!(shade(-59.0) > 0.1);
+        for (dark, light) in [(-59.0, -12.0), (-12.0, -6.0), (-6.0, 0.0), (0.0, 47.0)] {
+            assert!(shade(dark) < shade(light));
         }
     }
 }

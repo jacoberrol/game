@@ -21,9 +21,9 @@ later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
 
 ```
 proto/game.proto     network protocol
-data/                blocks, recipes, world generation, economy numbers
+data/                blocks, recipes, world generation, clock, economy numbers
 assets/              the saved pixel art set: finished textures and their prompts
-crates/core/         chunks, world generation, movement, recipes, economy; no I/O
+crates/core/         chunks, world generation, movement, clock, recipes, economy; no I/O
 crates/proto/        generated protocol code
 crates/server/       simulation loop, network, SQLite
 crates/client/       window, rendering, input, UI
@@ -94,6 +94,33 @@ inputs = { ore = 1, coal = 1 }
 
 Catalog changes take effect when the server restarts.
 
+## Clock
+
+- `crates/core/src/clock.rs` works out the date, the time and the direction to the sun from the
+  time it is given. Latitude and the length of a day are in `data/clock.toml`.
+- North is towards negative z, east towards positive x, and up is positive y.
+- **The server owns the time and takes it from its system clock.** Nothing is saved, so a
+  restart changes nothing, and the sun moves on while the server is down. Midnight is at each
+  multiple of the length of a day since 1970, in UTC.
+- The season is the part of the year since the start of spring. It grows evenly, with an average
+  year of 365.2425 days, so it does not jump at midnight, at New Year or in leap years.
+- `Welcome` holds the season, the time of day, how long a year and a day last, and the latitude.
+  The client goes on from there with its own timer and never reads its system clock.
+- The server sends the same numbers again with a position update every 2 seconds, because the
+  timer of a computer can stop while it sleeps and is never quite exact. The client takes over a
+  clock that is ahead of its own, and one that is more than 5 seconds behind. Smaller delays are
+  most likely the network, and following them would make the sun twitch. In 5 seconds the sun
+  turns by a quarter of a degree.
+- **For testing,** `cargo serve` and `cargo solo` take `--day-length`, `--year-length` and
+  `--start-date`, together or alone. Lengths look like `20s`, `10m`, `2h` or `365d`. The clock
+  then starts at noon on that date, or on today's date, each time the server starts. What is not
+  given keeps its real length. A year without a day length keeps days of 2 hours, so give both to
+  watch a year.
+- Test clocks have years of exactly 365 days unless a length is given. This differs from a real
+  year, which is how the client knows to show the date, time and hours of daylight.
+- Upkeep, auctions, machines and other economic rules must not use this clock. They count real
+  days, and upkeep and machines only while the server runs.
+
 ## Server
 
 - One simulation thread owns all world state in memory and runs 20 ticks a second.
@@ -130,7 +157,8 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 
 - The first client message must be `Hello` with the server's protocol version and a name of
   1 to 24 characters. The server answers with `Welcome`: the player's ID, the spawn point,
-  the text of the catalog and movement files, and the world's block numbers.
+  the text of the catalog and movement files, the world's block numbers, and the
+  [clock](#clock).
 - Position updates name the last input they include and hold the player's own exact state,
   so that the client can predict its movement.
 - A client message can be at most 64 KiB and a server message at most 4 MiB. Larger ones are
@@ -199,8 +227,12 @@ only as a hash.
 - A frame starts with shadow maps, which show the scene as the sun sees it. Then one pass with
   antialiasing draws all that is solid, the sky, the outlines, and glass from far to near.
 - Light has flat steps, with pen strokes in the shade. The direction of the sun and the colors
-  of light, shade and sky are one value, `Daylight`, given to every frame. The sun can be
-  anywhere above the horizon.
+  of light, shade and sky are one value, `Daylight`, given to every frame. The
+  colors depend on the height of the sun, and are mixed from a few sets in
+  `crates/client/src/light.rs`.
+- The light of the sun and its shadows fade out as it reaches the horizon. While it is down,
+  there are no shadow maps, and soft light from above still shows the shape of things. Dusk lasts
+  until the sun is 16 degrees below the horizon, which it never is at midsummer.
 - Outlines are the back of the same triangles, moved outwards a little. They get thinner and
   more see-through further away. The shader fades every pattern before it is finer than a
   pixel, or it would flicker.
@@ -223,7 +255,8 @@ only as a hash.
 - `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player
-  sees. `--sun 5` puts the sun 5 degrees above the horizon.
+  sees. `--date 12-21 --time 15:15` chooses the date and the time of day,
+  and `--look 225` turns the camera to the southwest.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
 

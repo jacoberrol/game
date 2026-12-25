@@ -309,7 +309,11 @@ impl GameWindow {
         }
         let mut players = Vec::new();
         let mut names = Vec::new();
+        let mut daylight = Daylight::default();
         if let Some(game) = self.session.game_mut() {
+            let clock = game.clock(now);
+            daylight = Daylight::at(&clock);
+            status.extend(overlay::clock_lines(&clock));
             (self.scene).update(&self.gpu, &mut game.terrain, &self.camera, UPLOAD_LIMIT);
             let size = Vec2::new(game.movement.width() as f32, game.movement.height() as f32);
             for (other, name) in game.others(now) {
@@ -330,7 +334,7 @@ impl GameWindow {
             &mut encoder,
             &frame.texture,
             &self.camera,
-            &Daylight::default(),
+            &daylight,
             &players,
         );
         let platform_output = overlay::draw(

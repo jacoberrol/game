@@ -10,6 +10,14 @@ You need [Rust](https://rustup.rs). From anywhere in this folder:
 There, F switches a flying camera on and off, for testing graphics. Fly with W, A, S and D, go
 up with space and down with Shift, and faster with Control. The player stays behind.
 
+A day in the world lasts 2 hours, and the season is that of the real date. To see more, let time
+run faster. The date, time and hours of daylight are then on screen:
+
+    cargo solo --day-length 20s                       # watch one day
+    cargo solo --day-length 10s --year-length 10m     # watch one year
+
+`--start-date 06-21` starts in midsummer. `cargo serve` takes the same options.
+
 Or play with others on a server:
 
     cargo serve    # start a server

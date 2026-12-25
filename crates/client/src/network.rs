@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use game_core::chunk::Chunk;
+use game_core::clock::Clock;
 use game_core::movement;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{
@@ -27,6 +28,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
+use crate::server_clock::ServerClock;
 use crate::terrain::{Column, in_world};
 use crate::world::World;
 
@@ -81,6 +83,7 @@ pub struct Joined {
     pub player_id: u32,
     pub world: World,
     pub spawn: movement::Player,
+    pub clock: ServerClock,
     /// Where to send the inputs of this connection.
     pub inputs: UnboundedSender<Input>,
 }
@@ -94,6 +97,8 @@ pub struct Update {
     /// The player's own state after that input.
     pub body: movement::Player,
     pub others: Vec<OtherPlayer>,
+    /// Only in some updates.
+    pub clock: Option<ServerClock>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -321,6 +326,7 @@ fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Join
         .collect::<Result<BTreeMap<_, _>, &str>>()?;
     let world = World::parse(&welcome.items, &welcome.recipes, &welcome.movement, numbers)
         .map_err(|error| error.to_string())?;
+    let clock = read_clock(welcome.clock.ok_or("a missing clock")?)?;
     Ok(Joined {
         player_id: welcome.player_id,
         world,
@@ -329,6 +335,7 @@ fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Join
             velocity: [0.0; 3],
             on_ground: true,
         },
+        clock,
         inputs,
     })
 }
@@ -399,7 +406,22 @@ fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String>
             on_ground: positions.on_ground,
         },
         others,
+        clock: positions.clock.map(read_clock).transpose()?,
     }))
+}
+
+fn read_clock(clock: game_proto::Clock) -> Result<ServerClock, &'static str> {
+    let clock = Clock {
+        season: clock.season,
+        time: clock.time,
+        year_length: clock.year_length,
+        day_length: clock.day_length,
+        latitude: clock.latitude,
+    };
+    Ok(ServerClock {
+        clock: clock.check()?,
+        received: Instant::now(),
+    })
 }
 
 fn read_column(message: &ChunkColumn) -> Result<Event, String> {
@@ -448,6 +470,17 @@ mod tests {
             recipes: RECIPES.to_owned(),
             movement: MOVEMENT.to_owned(),
             item_numbers: [(1, "something new".to_owned())].into(),
+            clock: Some(clock()),
+        }
+    }
+
+    fn clock() -> game_proto::Clock {
+        game_proto::Clock {
+            season: 0.2,
+            time: 0.4,
+            year_length: 600.0,
+            day_length: 10.0,
+            latitude: 54.0,
         }
     }
 
@@ -483,6 +516,12 @@ mod tests {
         invalid(|welcome| welcome.spawn.as_mut().unwrap().y = f64::NAN);
         invalid(|welcome| welcome.items = "[[item]]".to_owned());
         invalid(|welcome| welcome.movement = String::new());
+        invalid(|welcome| welcome.clock = None);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().time = f64::NAN);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().season = 1.5);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().day_length = 0.0);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().year_length = f64::INFINITY);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().latitude = 1e300);
         invalid(|welcome| drop(welcome.item_numbers.insert(70_000, "large".to_owned())));
         invalid(|welcome| drop(welcome.item_numbers.insert(3, "after a gap".to_owned())));
     }
@@ -504,6 +543,12 @@ mod tests {
             assert!(read(Message::Positions(positions)).is_err());
         };
         invalid(|positions| positions.last_input = 6);
+        invalid(|positions| {
+            positions.clock = Some(game_proto::Clock {
+                time: f64::NAN,
+                ..clock()
+            });
+        });
         invalid(|positions| positions.position = None);
         invalid(|positions| positions.velocity = None);
         invalid(|positions| positions.position.as_mut().unwrap().x = f64::INFINITY);

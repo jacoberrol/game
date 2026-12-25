@@ -4,10 +4,10 @@ use std::error::Error;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::mpsc::channel;
 
-use game_server::Config;
+use game_server::{ClockOptions, Config};
 
 /// Starts a world of its own and returns the address to join. It runs until the program ends.
-pub fn start(seed: u64) -> Result<String, Box<dyn Error>> {
+pub fn start(seed: u64, clock: ClockOptions) -> Result<String, Box<dyn Error>> {
     // The system chooses a free port.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|error| format!("cannot start the world: {error}"))?;
@@ -26,6 +26,7 @@ pub fn start(seed: u64) -> Result<String, Box<dyn Error>> {
                     .expect("the listener can be used by the runtime");
                 let config = Config {
                     seed,
+                    clock,
                     step_times: Some(step_times),
                     ..Config::default()
                 };

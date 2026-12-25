@@ -394,8 +394,11 @@ fn small_color(input: VertexOutput, paint: u32, normal: vec3f) -> vec3f {
     if paint == LUMPS {
         let color = color_of(input, LUMPS);
         // A glint towards the sun.
-        let is_glint = dot(normal, view.sun.xyz) > 0.8;
-        return select(color, min(color * 1.6 + 0.06, vec3f(1.0)), is_glint);
+        var glint = 0.0;
+        if view.shade.w > 0.0 && dot(normal, view.sun.xyz) > 0.8 {
+            glint = view.shade.w * sunlight(input.world, normal, 0);
+        }
+        return mix(color, min(color * 1.6 + 0.06, vec3f(1.0)), glint);
     }
     if paint == FLOWER_CENTER {
         return FLOWER_CENTER_COLOR;

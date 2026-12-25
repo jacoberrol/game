@@ -12,6 +12,7 @@ mod players;
 mod prediction;
 mod render;
 mod screenshot;
+mod server_clock;
 mod session;
 mod solo;
 mod terrain;
@@ -22,8 +23,9 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
-use game_server::Config;
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
+use game_server::{ClockOptions, Config};
 
 /// The game client. Joins a server and opens a window, unless asked for a screenshot.
 #[derive(Parser)]
@@ -43,6 +45,8 @@ struct Args {
     /// Number the solo world is generated from
     #[arg(long, requires = "solo", default_value_t = Config::default().seed)]
     seed: u64,
+    #[command(flatten)]
+    clock: ClockOptions,
     /// Name that other players see, up to 24 characters
     #[arg(long, default_value = "Player")]
     name: String,
@@ -55,6 +59,11 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if !args.solo && !args.clock.is_empty() {
+        let problem = "only a solo game can change the clock; for others, the server does";
+        let error = Args::command().error(ErrorKind::MissingRequiredArgument, problem);
+        error.exit();
+    }
     let result = match &args.screenshot {
         Some(path) => screenshot::save(path, &args.options),
         None => play(args),
@@ -70,7 +79,7 @@ fn main() -> ExitCode {
 
 fn play(args: Args) -> Result<(), Box<dyn Error>> {
     let server = if args.solo {
-        solo::start(args.seed)?
+        solo::start(args.seed, args.clock)?
     } else {
         args.server
     };

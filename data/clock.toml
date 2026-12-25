@@ -1,0 +1,8 @@
+# The day and the year. The season always follows the real date.
+
+# Degrees north, between the Netherlands and Denmark. Sets how high the sun gets
+# and how long the days are.
+latitude = 54.0
+
+# Real seconds in a day of the world: 2 hours.
+day_length = 7200
