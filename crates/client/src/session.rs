@@ -553,6 +553,31 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_position_follows_the_player() {
+        let mut session = join(start_server().await, "Player");
+        let position = session.position();
+        play_until(&mut session, "land", can_walk).await;
+        let has_position = |_: &Session| position.borrow().is_some();
+        play_until(&mut session, "a position", has_position).await;
+        let start = position.borrow().unwrap();
+
+        let input = Input {
+            forward: 1.0,
+            jump: true,
+            yaw: 0.4,
+            ..Input::default()
+        };
+        let mut walk = Walk::default();
+        walk.go(&mut session, input, Duration::from_secs(1)).await;
+        Walk::settle(&mut session).await;
+
+        let [x, _, z] = session.game.as_ref().unwrap().prediction.body().position;
+        let now = DVec2::new(x, z);
+        assert!(now.distance(start) > 1.0, "from {start} to {now}");
+        assert_eq!(*position.borrow(), Some(now));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn people_walk_around_in_a_solo_world() {
         let url = crate::solo::start(1, ClockOptions::default()).unwrap();
         // One of the names that they would use.
