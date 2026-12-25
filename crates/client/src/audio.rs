@@ -278,7 +278,7 @@ impl Shelf {
     fn take(&mut self, sound: Sound, random: &mut Random) -> StaticSoundData {
         let (variants, last) = self.sounds.get_mut(&sound).expect("all sounds are made");
         let others = variants.len() - 1;
-        *last = (*last + 1 + (random.next() * others as f32) as usize) % variants.len();
+        *last = (*last + 1 + (random.fraction() * others as f32) as usize) % variants.len();
         variants[*last].clone()
     }
 }

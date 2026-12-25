@@ -138,11 +138,11 @@ impl People {
             top: random.pick(&self.tops),
             extra: {
                 let extra = random.pick(&self.extras);
-                (random.next() < self.extra_chance).then_some(extra)
+                (random.fraction() < self.extra_chance).then_some(extra)
             },
             trousers: random.pick(&self.trousers),
             boots: random.pick(&self.boots),
-            bearing: std::array::from_fn(|_| (random.next() * 256.0) as u8),
+            bearing: std::array::from_fn(|_| (random.fraction() * 256.0) as u8),
         }
     }
 }

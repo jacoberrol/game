@@ -111,7 +111,7 @@ fn material(look: &Look) -> Material {
 /// Three colors that are always the same for an ID, and most likely unlike those of others.
 pub fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
     let mut random = Random::from_text(id);
-    let mut random = || random.next();
+    let mut random = || random.fraction();
     let color = |hue: f32, saturation: f32, brightness: f32| {
         Color([0.0, 4.0, 2.0].map(|offset| {
             let strength = ((hue * 6.0 + offset) % 6.0 - 3.0).abs() - 1.0;

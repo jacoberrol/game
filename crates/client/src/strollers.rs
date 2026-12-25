@@ -183,7 +183,7 @@ impl Stroller {
     fn new(name: &str) -> Self {
         let mut random = Random::from_text(name);
         Self {
-            yaw: f64::from(random.next()) * TAU,
+            yaw: f64::from(random.fraction()) * TAU,
             random,
             doing: Doing::Standing { left: 0 },
             position: None,
@@ -250,7 +250,7 @@ impl Stroller {
             } => {
                 let is_outdated = !*detour && to.distance(center) > TOO_FAR;
                 if *left == 0 || is_outdated || position.distance(*to) < ARRIVED {
-                    if is_far || self.random.next() < 0.3 {
+                    if is_far || self.random.fraction() < 0.3 {
                         self.walk_near(center, is_far);
                     } else {
                         let left = self.updates(2.0, 7.0);
@@ -267,7 +267,7 @@ impl Stroller {
                 self.blocked += 1;
                 if self.blocked > PATIENCE {
                     let side = self.random.pick(&[-1.0, 1.0]);
-                    let turn = side * f64::from(1.5 + self.random.next());
+                    let turn = side * f64::from(1.5 + self.random.fraction());
                     self.detour(position, turn, LONGEST_DETOUR, is_far);
                 }
             }
@@ -276,24 +276,24 @@ impl Stroller {
 
     /// Walks to some place around the player.
     fn walk_near(&mut self, center: DVec2, hurry: bool) {
-        let angle = f64::from(self.random.next()) * TAU;
+        let angle = f64::from(self.random.fraction()) * TAU;
         // Every spot in the ring is equally likely.
         let (near, far) = (NEAREST * NEAREST, FARTHEST * FARTHEST);
-        let distance = (near + self.random.next() * (far - near)).sqrt();
+        let distance = (near + self.random.fraction() * (far - near)).sqrt();
         let to = center + direction(angle) * f64::from(distance);
         self.walk(to, hurry, false);
     }
 
     /// Walks away for some distance, turned from where this person looks.
     fn detour(&mut self, position: DVec2, turn: f64, longest: f32, hurry: bool) {
-        let distance = SHORTEST_DETOUR + self.random.next() * (longest - SHORTEST_DETOUR);
+        let distance = SHORTEST_DETOUR + self.random.fraction() * (longest - SHORTEST_DETOUR);
         let to = position + direction(self.yaw + turn) * f64::from(distance);
         self.blocked = 0;
         self.walk(to, hurry, true);
     }
 
     fn walk(&mut self, to: DVec2, hurry: bool, detour: bool) {
-        let pace = 0.35 + 0.25 * f64::from(self.random.next());
+        let pace = 0.35 + 0.25 * f64::from(self.random.fraction());
         self.doing = Doing::Walking {
             to,
             pace: if hurry { 1.0 } else { pace },
@@ -304,7 +304,7 @@ impl Stroller {
 
     /// A random number of position updates that take from `min` to `max` seconds.
     fn updates(&mut self, min: f32, max: f32) -> u32 {
-        ((min + self.random.next() * (max - min)) * RATE) as u32
+        ((min + self.random.fraction() * (max - min)) * RATE) as u32
     }
 
     /// The input for the next step, without its number.
