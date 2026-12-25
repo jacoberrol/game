@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use game_core::movement::Input;
 use game_core::position::BlockPos;
-use game_proto::Craft;
+use game_proto::{Craft, TurnDoor};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -326,8 +326,8 @@ impl GameWindow {
         self.window.set_cursor_visible(true);
     }
 
-    /// Opens the storage that the player looks at, or otherwise the crafting menu. Nothing
-    /// happens if the player flies or is in no game yet.
+    /// Turns the door or opens the storage that the player looks at, or otherwise opens the
+    /// crafting menu. Nothing happens if the player flies or is in no game yet.
     fn open_page(&mut self) {
         if !self.flight.is_on()
             && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
@@ -338,7 +338,12 @@ impl GameWindow {
                 pitch,
                 ..
             } = self.camera;
-            let storage = game.target_storage(position.as_dvec3(), yaw.into(), pitch.into());
+            let (eye, yaw, pitch) = (position.as_dvec3(), yaw.into(), pitch.into());
+            if let Some(door) = game.target_door(eye, yaw, pitch) {
+                self.controls.door = Some(door);
+                return;
+            }
+            let storage = game.target_storage(eye, yaw, pitch);
             if let Some(block) = storage {
                 // The page opens once the server has sent the contents.
                 self.controls.open_storage(block);
@@ -612,6 +617,8 @@ pub struct Controls {
     craft: Option<Craft>,
     /// The same for a storage.
     storage: Option<StorageUse>,
+    /// The door to open or close in the next tick.
+    pub door: Option<TurnDoor>,
     /// What the wheel turned that is not a whole place yet.
     turned: f64,
 }
@@ -650,7 +657,7 @@ impl Controls {
     pub fn forget_taps(&mut self) {
         self.tapped.clear();
         (self.dig_tapped, self.place_tapped) = (false, false);
-        (self.craft, self.storage) = (None, None);
+        (self.craft, self.storage, self.door) = (None, None, None);
     }
 
     fn mouse(&mut self, button: MouseButton, pressed: bool) {
@@ -683,6 +690,7 @@ impl Controls {
             place: item.filter(|_| self.place_tapped),
             craft: self.craft,
             storage: self.storage,
+            door: self.door,
         }
     }
 

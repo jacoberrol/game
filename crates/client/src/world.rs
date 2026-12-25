@@ -5,7 +5,7 @@ use std::error::Error;
 
 use bytemuck::{Pod, Zeroable};
 use game_core::catalog::{Catalog, Color, ItemNumbers, Look, MAX_COLORS, Pattern, Sprinkle};
-use game_core::movement::{Settings, SolidBlocks};
+use game_core::movement::{Settings, Spaces};
 
 use crate::mesh::{BlockLook, Chance, Looks, Shape};
 use crate::random::Random;
@@ -14,7 +14,7 @@ pub struct World {
     pub catalog: Catalog,
     pub numbers: ItemNumbers,
     pub movement: Settings,
-    pub solid: SolidBlocks,
+    pub spaces: Spaces,
     pub looks: Looks,
     /// For the same numbers as `looks`.
     pub materials: Vec<Material>,
@@ -49,7 +49,7 @@ impl World {
         let (looks, materials) = looks(&catalog, &numbers);
         Ok(Self {
             movement: Settings::parse(movement)?,
-            solid: SolidBlocks::new(&catalog, &numbers),
+            spaces: Spaces::new(&catalog, &numbers),
             looks,
             materials,
             catalog,
@@ -95,6 +95,8 @@ fn block_look(look: &Look) -> BlockLook {
             Pattern::Leaves => Shape::Clump,
             Pattern::Plant => Shape::Plant,
             Pattern::Glass => Shape::Pane,
+            Pattern::Door => Shape::Door,
+            Pattern::Ladder => Shape::Ladder,
             _ => Shape::Cube,
         },
         rounding: look.rounding,

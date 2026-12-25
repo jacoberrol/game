@@ -46,7 +46,7 @@ example `cargo play --name Ann` or `cargo play --help`. You can also
 Click the window to play. Look with the mouse, walk with W, A, S and D, and jump with space.
 Hold the left button to dig, and click the right one to place the chosen block. The number
 keys and the wheel choose it. E opens the storage you look at, or otherwise the crafting menu,
-and closes them again. Escape gives the mouse back. M switches the sound off and on.
+and closes them again. It also opens and closes doors. Hold space to climb a ladder. Escape gives the mouse back. M switches the sound off and on.
 
 - [Game design](docs/design.md)
 - [Architecture](docs/architecture.md)

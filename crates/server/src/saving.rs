@@ -68,6 +68,9 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (x, y, z, item)
     ) STRICT, WITHOUT ROWID;
 ",
+    // The tables stay. Blocks can now say how they were placed, which older games would take for
+    // unknown blocks, so they must refuse the file.
+    "",
 ];
 
 /// Marks the file as a world of this game. Spells "game".
@@ -611,6 +614,7 @@ impl Saver {
 
 #[cfg(test)]
 mod tests {
+    use game_core::block::{BlockState, Facing};
     use game_core::position::LocalPos;
     use tempfile::TempDir;
 
@@ -622,6 +626,7 @@ mod tests {
     /// The same for later versions.
     const VERSION_2: &str = include_str!("../tests/worlds/version-2.sql");
     const VERSION_3: &str = include_str!("../tests/worlds/version-3.sql");
+    const VERSION_4: &str = include_str!("../tests/worlds/version-4.sql");
 
     fn catalog(ids: &[&str]) -> CatalogText {
         let item = |id| {
@@ -759,7 +764,13 @@ mod tests {
 
         assert_eq!(
             files(&folder),
-            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+            [
+                "world.db",
+                "world.db-shm",
+                "world.db-wal",
+                "world.db.lock",
+                "world.db.v3-backup"
+            ]
         );
         let carried = &world.players["Ann"].inventory;
         assert_eq!(
@@ -773,6 +784,54 @@ mod tests {
         assert_eq!(world.storages.len(), 2);
         assert_eq!(stored(993, 32, 1024), [("gone", 9000), ("stone", 12)]);
         assert_eq!(stored(0, 127, 2047), [("wood", 1)]);
+    }
+
+    /// All that is left in a chunk without air, by position.
+    fn blocks_in(world: &WorldFile, chunk: ChunkPos) -> Vec<([i32; 3], u16)> {
+        let (x, z) = (chunk.x() as i32, chunk.z() as i32);
+        let chunks = read_column(&world.readers[0], x, z).unwrap();
+        let places = (0..32).flat_map(|y| (0..32).map(move |z| (y, z)));
+        let places = places.flat_map(|(y, z)| (0..32).map(move |x| [x, y, z]));
+        let block = |[x, y, z]: [i32; 3]| chunks[&chunk].get(LocalPos::new(x, y, z).unwrap());
+        places
+            .map(|place| (place, block(place)))
+            .filter(|(_, block)| *block != 0)
+            .collect()
+    }
+
+    #[test]
+    fn every_block_from_before_doors_is_closed_and_faces_south() {
+        for sql in [VERSION_1, VERSION_2, VERSION_3] {
+            let (_folder, path) = world_from(sql);
+            let world = WorldFile::open(&path, None).unwrap();
+            let chunk = ChunkPos::new(31, 1, 32).unwrap();
+            assert_eq!(blocks_in(&world, chunk), [([1, 0, 0], 2)]);
+            let state = BlockState::of(2);
+            assert_eq!((state.number, state.facing), (2, Facing::South));
+            assert!(!state.open);
+        }
+    }
+
+    #[test]
+    fn a_world_of_version_4_opens_with_its_doors() {
+        let (folder, path) = world_from(VERSION_4);
+
+        let world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(
+            files(&folder),
+            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+        );
+        assert_eq!(world.numbers.id(4), Some("door"));
+        let open_door = BlockState {
+            number: 4,
+            facing: Facing::East,
+            open: true,
+        };
+        let chunk = ChunkPos::new(31, 1, 32).unwrap();
+        let expected = [([1, 0, 0], 2), ([2, 0, 0], open_door.value())];
+        assert_eq!(blocks_in(&world, chunk), expected);
+        assert_eq!(world.storages.len(), 2);
     }
 
     #[test]
@@ -838,6 +897,7 @@ mod tests {
             MIGRATIONS[0],
             MIGRATIONS[1],
             MIGRATIONS[2],
+            MIGRATIONS[3],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
         let open = |seed| WorldFile::open_with(&path, seed, catalog(&["stone"]), &newer);
@@ -866,6 +926,7 @@ mod tests {
             MIGRATIONS[0],
             MIGRATIONS[1],
             MIGRATIONS[2],
+            MIGRATIONS[3],
             "DROP TABLE players; DROP TABLE missing",
         ];
 

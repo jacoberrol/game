@@ -1,11 +1,12 @@
 //! Turns the blocks of a chunk into the triangles to draw. Makes no graphics calls.
 //!
 //! Blocks have rounded outer edges. Leaves are in `foliage.rs`, and what sticks out of other
-//! blocks is in `decorations.rs`. Random choices use the place in the world, so they do not
+//! blocks is in `decorations.rs`. Doors and ladders are in `joinery.rs`. Random choices use the place in the world, so they do not
 //! depend on the chunk or on what was built before.
 
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
+use game_core::block::{BlockState, Facing};
 use game_core::catalog::AIR;
 use glam::{BVec3, I16Vec3, IVec3, Vec3};
 
@@ -32,6 +33,9 @@ pub enum Shape {
     /// Leaves.
     Clump,
     Plant,
+    /// One tall door with those of the same kind above and below.
+    Door,
+    Ladder,
 }
 
 /// What a kind of block needs for its mesh. The colors are only known to the shader.
@@ -72,8 +76,9 @@ pub struct Looks(pub Vec<BlockLook>);
 impl Looks {
     /// The number of the look for a block. `None` for air.
     fn number(&self, block: u16) -> Option<u16> {
-        let known = usize::from(block) < self.0.len();
-        (block != AIR).then_some(if known { block } else { 0 })
+        let look = BlockState::of(block).number;
+        let known = usize::from(look) < self.0.len();
+        (block != AIR).then_some(if known { look } else { 0 })
     }
 
     /// How many blocks far a block shines, or 0.
@@ -98,7 +103,7 @@ pub struct Vertex {
     pub normal: [i8; 4],
     /// From the lowest bit: the block's x, y and z in the chunk with 5 bits each, the side
     /// with 3, whether the edges at the start and end of its two directions are rounded with
-    /// 1 each, and the [`Paint`] with 4.
+    /// 1 each, the [`Paint`] with 4, and with 6 which way a cube faces or a random number.
     packed: u32,
     /// The place on the side along its two directions, a random number, and how high up on
     /// the whole thing this is, all times 255.
@@ -124,6 +129,8 @@ pub enum Paint {
     Autumn(u32),
     /// Like `Own`, for what fills the notch next to a rounded edge.
     Notch,
+    /// Of a door or ladder.
+    Part(u8),
 }
 
 impl Paint {
@@ -136,6 +143,7 @@ impl Paint {
             Self::Autumn(color) => 7 + color,
             Self::Center => 10,
             Self::Notch => 11,
+            Self::Part(number) => number.into(),
         }
     }
 }
@@ -185,9 +193,9 @@ impl Mesh {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Full,
-    /// Without lumps, tufts and flowers.
+    /// Without lumps, tufts and flowers, and with sharp boards.
     Bare,
-    /// The same with sharp cubes and the simplest leaves and plants. No blocks at all can
+    /// The same with sharp cubes and the simplest leaves, plants, doors and ladders. No blocks at all can
     /// make this larger than [`CHUNK_LIMIT`].
     Plain,
 }
@@ -221,7 +229,7 @@ pub fn build(
             cells.extend(range().map(|x| match block(IVec3::new(x, y, z)) {
                 None => Cell::Outside,
                 Some(block) => looks.number(block).map_or(Cell::Air, |look| {
-                    Cell::Block(look, looks.0[usize::from(look)].shape)
+                    Cell::Block(look, looks.0[usize::from(look)].shape, Turn::of(block))
                 }),
             }));
         }
@@ -253,13 +261,27 @@ pub fn build(
     builder.add_blocks(usize::MAX).unwrap_or_default()
 }
 
+/// How a block was placed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+    pub facing: Facing,
+    pub open: bool,
+}
+
+impl Turn {
+    fn of(block: u16) -> Self {
+        let BlockState { facing, open, .. } = BlockState::of(block);
+        Self { facing, open }
+    }
+}
+
 /// What is at a position.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Cell {
     Outside,
     Air,
     /// The number of its look, and the shape from there.
-    Block(u16, Shape),
+    Block(u16, Shape, Turn),
 }
 
 pub struct Builder<'a> {
@@ -282,7 +304,7 @@ impl Builder<'_> {
             for z in 0..SIZE {
                 for x in 0..SIZE {
                     let pos = IVec3::new(x, y, z);
-                    let Cell::Block(look, shape) = self.cell(pos) else {
+                    let Cell::Block(look, shape, state) = self.cell(pos) else {
                         continue;
                     };
                     if self.mesh.vertices.len() >= FULL_MESH {
@@ -296,6 +318,8 @@ impl Builder<'_> {
                         Shape::Cube | Shape::Pane => self.add_cube(pos, look),
                         Shape::Clump => self.add_foliage(pos, look),
                         Shape::Plant => self.add_plant(pos, look),
+                        Shape::Door => self.add_door(pos, look, state.facing, state.open),
+                        Shape::Ladder => self.add_ladder(pos, look, state.facing),
                     }
                 }
             }
@@ -313,7 +337,7 @@ impl Builder<'_> {
     }
 
     pub fn has_shape(&self, pos: IVec3, shape: Shape) -> bool {
-        matches!(self.cell(pos), Cell::Block(_, there) if there == shape)
+        matches!(self.cell(pos), Cell::Block(_, there, _) if there == shape)
     }
 
     /// Whether nothing can be seen through this.
@@ -341,7 +365,7 @@ impl Builder<'_> {
         // The next chunk may have another style, so its blocks keep their edges here.
         let is_inside = (pos & (SIZE - 1)) == pos;
         match self.cell(pos) {
-            Cell::Block(look, _) if self.style != Style::Plain || !is_inside => {
+            Cell::Block(look, ..) if self.style != Style::Plain || !is_inside => {
                 self.looks.0[usize::from(look)].rounding
             }
             _ => 0.0,
@@ -418,7 +442,11 @@ impl Builder<'_> {
         let along_v = self.steps(pos, normal, v, u, radius);
         let shades = self.corner_shades(front, u, v);
         let edges = [-u, u, -v, v].map(|edge| self.is_rounded(pos, normal, edge));
-        let kind = Kind::new(pos, look, Side::Cube(side), edges, Paint::Own);
+        let facing = match self.cell(pos) {
+            Cell::Block(.., state) => state.facing as u32,
+            _ => 0,
+        };
+        let kind = Kind::new(pos, look, Side::Cube(side), edges, Paint::Own).with_extra(facing);
         let random = hash(self.origin + pos, 0);
 
         let first = self.mesh.vertices.len() as u16;
@@ -639,6 +667,12 @@ impl Kind {
             | paint.number() << 22;
         Self { look, packed }
     }
+
+    /// With a number below 64 that the shader uses.
+    pub fn with_extra(self, number: u32) -> Self {
+        let packed = self.packed | number.min(63) << 26;
+        Self { packed, ..self }
+    }
 }
 
 /// A number from 0 to less than 1 that looks random and is always the same for a place. Each
@@ -667,6 +701,8 @@ mod tests {
     const PLANT: u16 = 6;
     const ORE: u16 = 7;
     const GRASS: u16 = 8;
+    const DOOR: u16 = 9;
+    const LADDER: u16 = 10;
     const UNKNOWN: u16 = 999;
 
     const FULL_BRIGHTNESS: i8 = 127;
@@ -705,6 +741,8 @@ mod tests {
                 flowers: half,
                 ..look(Shape::Cube, 0.1)
             },
+            look(Shape::Door, 0.0),
+            look(Shape::Ladder, 0.0),
         ])
     }
 
@@ -837,6 +875,11 @@ mod tests {
 
     /// Whether a ray first meets the back of a triangle, which is not drawn.
     fn sees_a_back(triangles: &[[Vec3; 3]], from: Vec3, direction: Vec3) -> bool {
+        first_hit(triangles, from, direction).is_some_and(|(_, is_back)| is_back)
+    }
+
+    /// How many times `direction` it is to the first triangle, and whether that shows its back.
+    fn first_hit(triangles: &[[Vec3; 3]], from: Vec3, direction: Vec3) -> Option<(f32, bool)> {
         let mut nearest = (f32::MAX, false);
         for &[a, b, c] in triangles {
             let normal = (b - a).cross(c - a);
@@ -852,7 +895,120 @@ mod tests {
                 }
             }
         }
-        nearest.1
+        (nearest.0 < f32::MAX).then_some(nearest)
+    }
+
+    /// Doors of some height in the middle of a chunk, turned and next to each other from left to
+    /// right as seen from their front.
+    fn doors(facing: Facing, open: bool, height: i32, count: i32) -> Vec<[Vec3; 3]> {
+        let door = BlockState {
+            number: DOOR,
+            facing,
+            open,
+        };
+        let right = right_of(facing).as_ivec3();
+        let blocks: Vec<_> = (0..count)
+            .flat_map(|x| (0..height).map(move |y| (x, y)))
+            .map(|(x, y)| {
+                let pos = IVec3::splat(10) + right * x + IVec3::Y * y;
+                (pos.to_array(), door.value())
+            })
+            .collect();
+        triangles(&[build_blocks(&blocks)], IVec3::ZERO).collect()
+    }
+
+    /// Where the front is.
+    fn front_of(facing: Facing) -> Vec3 {
+        [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X][facing as usize]
+    }
+
+    /// Right as seen by someone who looks at the front.
+    fn right_of(facing: Facing) -> Vec3 {
+        Vec3::Y.cross(front_of(facing))
+    }
+
+    #[test]
+    fn a_closed_door_fills_its_opening_and_an_open_one_leaves_it_free() {
+        for facing in Facing::ALL {
+            let (front, right) = (front_of(facing), right_of(facing));
+            for height in 1..=4 {
+                for open in [false, true] {
+                    let door = doors(facing, open, height, 1);
+                    for (from, side) in [(front, 1.0), (-front, -1.0)] {
+                        for step in 0..height * 10 {
+                            let up = (step as f32 + 0.5) / 10.0;
+                            for x in [-0.33, -0.12, 0.05, 0.23, 0.33] {
+                                let foot = Vec3::new(10.5, 10.0, 10.5);
+                                let start = foot + Vec3::Y * up + right * x + from * 3.0;
+                                let hit = first_hit(&door, start, -from);
+                                assert!(hit.is_none_or(|(_, is_back)| !is_back));
+                                let is_lintel = up > height as f32 - 0.11;
+                                // Open, only its edge and a handle are in the way on the left.
+                                if !open || is_lintel {
+                                    let (away, _) = hit.unwrap_or_else(|| {
+                                        panic!("hole at {x} {up} of {height} {facing:?}")
+                                    });
+                                    // The door is at the front of its block.
+                                    let plane = 3.0 - side * away;
+                                    let plane = if side < 0.0 { away - 3.0 } else { plane };
+                                    assert!((0.3..0.62).contains(&plane), "{plane}");
+                                } else if x > -0.2 {
+                                    assert!(hit.is_none(), "{x} {up} of {height} {facing:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_doors_side_by_side_mirror_each_other() {
+        // How far it is to the doors, at places from the middle between the two.
+        let away = |doors: &[[Vec3; 3]], facing, x: f32, up: f32| {
+            let middle = Vec3::new(10.5, 10.0 + up, 10.5) + right_of(facing) * (0.5 + x);
+            let front = front_of(facing);
+            first_hit(doors, middle + front * 3.0, -front).map(|(away, _)| away)
+        };
+        for facing in Facing::ALL {
+            let two = doors(facing, false, 2, 2);
+            let three = doors(facing, false, 2, 3);
+            let mut handles = 0;
+            for step in 0..400 {
+                let (x, up) = (
+                    (step % 20) as f32 * 0.0497 + 0.011,
+                    (step / 20) as f32 * 0.0993,
+                );
+                let [left, right] = [-x, x].map(|x| away(&two, facing, x, up).unwrap_or(9.0));
+                assert!(
+                    (left - right).abs() < 0.02,
+                    "{facing:?} {x} {up}: {left} {right}"
+                );
+                // The handles meet in the middle.
+                handles += u32::from(left < 2.45 && x < 0.3 && (0.8..1.1).contains(&up));
+                // Of three, the one in the middle is like the first.
+                let [first, second] =
+                    [x - 1.0, x].map(|x| away(&three, facing, x, up).unwrap_or(9.0));
+                assert!((first - second).abs() < 0.02, "{facing:?} {x} {up}");
+            }
+            assert!(handles > 0);
+        }
+    }
+
+    #[test]
+    fn a_ladder_is_at_the_back_of_its_block() {
+        for facing in Facing::ALL {
+            let block = BlockState {
+                facing,
+                ..BlockState::of(LADDER)
+            };
+            let mesh = build_blocks(&[([10, 10, 10], block.value())]);
+            for vertex in &mesh.vertices {
+                let from_middle = position(vertex) - Vec3::new(10.5, 10.5, 10.5);
+                assert!(from_middle.dot(front_of(facing)) < 0.0, "{facing:?}");
+            }
+        }
     }
 
     #[test]
@@ -1256,6 +1412,13 @@ mod tests {
             ..looks.0[usize::from(GLASS)].clone()
         });
         let other_glass = looks.0.len() as u16 - 1;
+        // Not one tall door with the first kind.
+        let other_door = BlockState {
+            facing: Facing::East,
+            open: true,
+            ..BlockState::of(DOOR)
+        };
+        let other_door = other_door.value();
 
         for [even, odd, outside] in [
             [worst, AIR, AIR],
@@ -1266,6 +1429,14 @@ mod tests {
             [GLASS, other_glass, AIR],
             [PLANT, PLANT, AIR],
             [LEAVES, AIR, AIR],
+            [DOOR, DOOR, AIR],
+            [DOOR, other_door, AIR],
+            [DOOR, AIR, AIR],
+            [LADDER, LADDER, AIR],
+            [DOOR, LADDER, AIR],
+            [worst, DOOR, AIR],
+            [LEAVES, DOOR, AIR],
+            [PLANT, LADDER, AIR],
         ] {
             let block = |pos: IVec3| {
                 let is_inside = (pos & (SIZE - 1)) == pos;

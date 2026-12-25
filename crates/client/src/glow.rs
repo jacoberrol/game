@@ -39,11 +39,13 @@ pub enum Passing {
 }
 
 impl Passing {
-    pub fn through(shape: Shape) -> Self {
+    /// `is_open` is only for doors.
+    pub fn through(shape: Shape, is_open: bool) -> Self {
         match shape {
-            Shape::Cube => Self::Never,
+            Shape::Door if is_open => Self::Free,
+            Shape::Cube | Shape::Door => Self::Never,
             Shape::Clump => Self::Slowly,
-            Shape::Pane | Shape::Plant => Self::Free,
+            Shape::Pane | Shape::Plant | Shape::Ladder => Self::Free,
         }
     }
 }
@@ -462,10 +464,13 @@ mod tests {
         // One block of leaves counts as three.
         assert!(is_close(at(Passing::Slowly), 5.0));
 
-        assert_eq!(Passing::through(Shape::Cube), Passing::Never);
-        assert_eq!(Passing::through(Shape::Clump), Passing::Slowly);
-        assert_eq!(Passing::through(Shape::Pane), Passing::Free);
-        assert_eq!(Passing::through(Shape::Plant), Passing::Free);
+        assert_eq!(Passing::through(Shape::Cube, false), Passing::Never);
+        assert_eq!(Passing::through(Shape::Clump, false), Passing::Slowly);
+        assert_eq!(Passing::through(Shape::Pane, false), Passing::Free);
+        assert_eq!(Passing::through(Shape::Plant, false), Passing::Free);
+        assert_eq!(Passing::through(Shape::Ladder, false), Passing::Free);
+        assert_eq!(Passing::through(Shape::Door, false), Passing::Never);
+        assert_eq!(Passing::through(Shape::Door, true), Passing::Free);
     }
 
     #[test]

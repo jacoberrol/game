@@ -4,10 +4,11 @@
 struct VertexOutput {
     @builtin(position) position: vec4f,
     @location(0) world: vec3f,
-    // From 0 to 1 in the block.
+    // From 0 to 1 in the box.
     @location(1) at: vec3f,
     @location(2) @interpolate(flat) normal: vec3f,
     @location(3) @interpolate(flat) cracks: f32,
+    @location(4) @interpolate(flat) size: vec3f,
 }
 
 const PAPER = vec3f(0.98, 0.86, 0.62);
@@ -21,30 +22,32 @@ const SIDE_V = array(vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 1, 0), vec3f(0, 1,
 @vertex
 fn vertex(
     @builtin(vertex_index) index: u32,
-    @location(0) block: vec3f,
-    @location(1) cracks: f32,
-    @location(2) lift: f32,
+    @location(0) low: vec3f,
+    @location(1) size: vec3f,
+    @location(2) cracks: f32,
+    @location(3) lift: f32,
 ) -> VertexOutput {
     let corner = CORNERS[index % 6];
     let u = SIDE_U[index / 6];
     let v = SIDE_V[index / 6];
     let normal = cross(u, v);
     let at = u * corner.x + v * corner.y + max(normal, vec3f());
-    let away = distance(block + 0.5, view.camera.xyz);
-    let world = block + 0.5 + (at - 0.5) * (1.008 + 0.002 * away);
+    let middle = low + 0.5 * size;
+    let away = distance(middle, view.camera.xyz);
+    let world = middle + (at - 0.5) * (size + 0.008 + 0.002 * away);
     var position = on_screen(world);
     if lift > 0.0 {
         let nearer = on_screen(world - normalize(world - view.camera.xyz) * min(lift, 0.8 * away));
         position.z = nearer.z / nearer.w * position.w;
     }
-    return VertexOutput(position, world, at, normal, cracks);
+    return VertexOutput(position, world, at, normal, cracks, size);
 }
 
 @fragment
 fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let pixel = length(fwidth(input.world)) * 0.7;
     let away = distance(input.world, view.camera.xyz);
-    let to_edges = min(input.at, 1.0 - input.at) + 9.0 * abs(input.normal);
+    let to_edges = min(input.at, 1.0 - input.at) * input.size + 9.0 * abs(input.normal);
     let edge = min(to_edges.x, min(to_edges.y, to_edges.z));
     let wave = noise3(input.world * 5.0) - 0.5;
     // A thin paper line with ink on its inner side, to be seen on anything. `fine` is how much
@@ -60,8 +63,10 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     // is the one that is neither the normal nor the way to the edge.
     let across = select(select(vec3f(0, 0, 1), vec3f(0, 1, 0), to_edges.y <= to_edges.z),
         vec3f(1, 0, 0), to_edges.x <= min(to_edges.y, to_edges.z));
-    let along = dot(input.at, 1.0 - across - abs(input.normal));
-    let from_dash = abs(fract(along * 6.0 + 0.5) - 0.5) / 6.0;
+    let is_along = 1.0 - across - abs(input.normal);
+    let long = dot(input.size, is_along);
+    let dashes = max(round(6.0 * long), 1.0);
+    let from_dash = abs(fract(dot(input.at, is_along) * dashes + 0.5) - 0.5) * long / dashes;
     let end = 0.052 + 0.012 * wave;
     paper = max(paper, soft_step(end - (ink_end - paper_end), from_dash, 0.6 * pixel));
     line *= 1.0 - soft_step(end, from_dash, 0.6 * pixel);

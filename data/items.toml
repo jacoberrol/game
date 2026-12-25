@@ -3,6 +3,8 @@
 # `retired = true` instead of deleting it.
 # `block.dig` has the seconds it takes to dig by hand and what that gives. A block without it
 # cannot be dug.
+# `door` lets players open and close a solid block, and `ladder` lets them climb one that is not
+# solid.
 # `storage` lets players put items into a block. Its limit counts all kinds together.
 # `material` is what an item sounds like: earth, stone, wood, metal, glass, cloth or leaves.
 
@@ -322,6 +324,12 @@ name = "Door"
 category = "building"
 texture = "door"
 material = "wood"
+door = true
+block.solid = true
+block.dig = { seconds = 1.0, gives = { door = 1 } }
+[item.block.look]
+pattern = "door"
+colors = ["#a5653f", "#bd7d50", "#54484c"]
 
 [[item]]
 id = "ladder"
@@ -329,6 +337,12 @@ name = "Ladder"
 category = "building"
 texture = "ladder"
 material = "wood"
+ladder = true
+block.solid = false
+block.dig = { seconds = 0.5, gives = { ladder = 1 } }
+[item.block.look]
+pattern = "ladder"
+colors = ["#a87148", "#ecc98f"]
 
 [[item]]
 id = "better_tools"

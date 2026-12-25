@@ -13,8 +13,7 @@ pub(crate) const VOLUME: usize = (CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize
 /// First byte of the compact form. Change it whenever the format changes.
 const FORMAT_VERSION: u8 = 1;
 
-/// The blocks of one chunk, as numbers from the world's
-/// [`ItemNumbers`](crate::catalog::ItemNumbers).
+/// The blocks of one chunk, as the values that [`BlockState`](crate::block::BlockState) splits.
 #[derive(Debug, Clone)]
 pub struct Chunk {
     blocks: Blocks,

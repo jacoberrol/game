@@ -12,6 +12,7 @@ mod glow;
 mod hair;
 mod hud;
 mod icons;
+mod joinery;
 mod light;
 mod limiter;
 mod menu;

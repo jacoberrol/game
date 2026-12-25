@@ -9,7 +9,8 @@ use std::error::Error;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use game_core::catalog::MAX_LIGHT;
+use game_core::block::BlockState;
+use game_core::catalog::{AIR, MAX_LIGHT};
 use game_core::position::BlockPos;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec3, Mat4, Vec3, Vec4};
@@ -19,6 +20,7 @@ use crate::body::{self, Corner};
 use crate::camera::Camera;
 use crate::figure::{Figure, Placed};
 use crate::glow::{self, BRICK, Brick, INDEX_HEIGHT, INDEX_WIDTH, PADDED_BRICK, Slots};
+use crate::joinery::ladder_bounds;
 use crate::light::{
     Daylight, SHADOW_REACH, SHADOW_SIZE, ShadowSteps, shadow_center, shadow_projection,
     shadow_region,
@@ -341,8 +343,9 @@ impl People<'_> {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Highlight {
-    /// The lowest corner.
-    pub block: Vec3,
+    /// The lowest corner of what is outlined, and its size.
+    pub corner: Vec3,
+    pub size: Vec3,
     /// How far cracks have spread, from 0 to 1.
     pub cracks: f32,
     /// How far the block can stick out of its place, in blocks.
@@ -352,13 +355,25 @@ pub struct Highlight {
 impl Highlight {
     /// For the block at `pos`, which is dug by this part.
     pub fn new(terrain: &Terrain, pos: BlockPos, dug: f32) -> Self {
-        let shape = terrain.block(pos).and_then(|block| terrain.shape(block));
+        let block = terrain.block(pos).unwrap_or(AIR);
+        let shape = terrain.shape(block);
         // The others are not flat enough for cracks.
         let is_cube = matches!(shape, Some(Shape::Cube | Shape::Pane));
+        let (low, high) = if shape == Some(Shape::Ladder) {
+            ladder_bounds(BlockState::of(block).facing)
+        } else {
+            (Vec3::ZERO, Vec3::ONE)
+        };
         Self {
-            block: Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32),
+            corner: Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32) + low,
+            size: high - low,
             cracks: if is_cube { dug } else { 0.0 },
-            lift: if is_cube { 0.0 } else { 0.6 },
+            lift: match shape {
+                Some(Shape::Cube | Shape::Pane) => 0.0,
+                // Only a frame and handles stick out, and what is behind them stays behind.
+                Some(Shape::Door | Shape::Ladder) => 0.12,
+                _ => 0.6,
+            },
         }
     }
 }
@@ -599,7 +614,9 @@ impl Scene {
         let highlight_buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<Highlight>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32],
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32
+            ],
         })];
         let for_blocks = |stage| {
             create_pipeline(

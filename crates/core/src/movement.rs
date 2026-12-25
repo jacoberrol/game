@@ -7,6 +7,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
+use crate::block::BlockState;
 use crate::catalog::{AIR, Catalog, ItemNumbers};
 use crate::position::BlockPos;
 use crate::{TICKS_PER_SECOND, WORLD_HEIGHT, WORLD_SIZE};
@@ -37,6 +38,7 @@ pub struct Settings {
     gravity: f64,
     top_fall_speed: f64,
     jump_height: f64,
+    climb_speed: f64,
 }
 
 impl Settings {
@@ -83,6 +85,10 @@ impl Settings {
         check(
             self.jump_height > 1.0 && self.jump_height < 2.0,
             "jump_height must be above 1 and below 2, to jump one block and not two",
+        )?;
+        check(
+            self.climb_speed > 0.0 && self.climb_speed <= 100.0,
+            "climb_speed must be above 0 and at most 100",
         )
     }
 
@@ -152,30 +158,51 @@ impl fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
-/// Which of one world's block numbers players collide with.
-#[derive(Debug, Clone)]
-pub struct SolidBlocks {
-    /// Indexed by block number.
-    solid: Vec<bool>,
+/// How a player can move in the place of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Space {
+    Free,
+    Solid,
+    /// Free, and players can climb there.
+    Ladder,
 }
 
-impl SolidBlocks {
+/// How players can move through one world's blocks.
+#[derive(Debug, Clone)]
+pub struct Spaces {
+    /// Indexed by item number. Each is that of a closed and of an open block.
+    spaces: Vec<[Space; 2]>,
+}
+
+impl Spaces {
     pub fn new(catalog: &Catalog, numbers: &ItemNumbers) -> Self {
-        let mut solid = vec![false; usize::from(AIR) + 1];
-        solid.extend(numbers.entries().map(|(_, id)| {
-            let block = catalog.item(id).and_then(|item| item.block.as_ref());
-            block.is_none_or(|block| block.solid)
+        let mut spaces = vec![[Space::Free; 2]; usize::from(AIR) + 1];
+        spaces.extend(numbers.entries().map(|(_, id)| {
+            let item = catalog.item(id);
+            let is_solid = (item.and_then(|item| item.block.as_ref())).is_none_or(|b| b.solid);
+            match item {
+                Some(item) if item.door => [Space::Solid, Space::Free],
+                Some(item) if item.ladder => [Space::Ladder; 2],
+                _ if is_solid => [Space::Solid; 2],
+                _ => [Space::Free; 2],
+            }
         }));
-        Self { solid }
+        Self { spaces }
     }
 
     /// `block` is `None` where the chunk is not loaded, which counts as solid. So does a
     /// block that is not in the catalog.
+    pub fn at(&self, block: Option<u16>) -> Space {
+        let find = |block| {
+            let BlockState { number, open, .. } = BlockState::of(block);
+            let spaces = self.spaces.get(usize::from(number))?;
+            Some(spaces[usize::from(open)])
+        };
+        block.and_then(find).unwrap_or(Space::Solid)
+    }
+
     pub fn is_solid(&self, block: Option<u16>) -> bool {
-        block
-            .and_then(|number| self.solid.get(usize::from(number)))
-            .copied()
-            .unwrap_or(true)
+        self.at(block) == Space::Solid
     }
 }
 
@@ -218,30 +245,41 @@ pub struct Player {
     pub on_ground: bool,
 }
 
-/// Moves a player by one tick. `is_solid` must return true for blocks that are not loaded,
-/// as [`SolidBlocks::is_solid`] does.
+/// Moves a player by one tick. `space` must be solid for blocks that are not loaded, as in
+/// [`Spaces::at`].
+///
+/// With the feet in a ladder, holding jump climbs, and otherwise the player sinks slowly.
 ///
 /// A player who starts inside something solid does not fall and can only move out of it.
 pub fn step(
     settings: &Settings,
     player: Player,
     input: Input,
-    is_solid: impl Fn(BlockPos) -> bool,
+    space: impl Fn(BlockPos) -> Space,
 ) -> Player {
     let input = input.limited();
     let mut body = Body {
         settings,
         position: player.position,
-        is_solid,
+        is_solid: |pos| space(pos) == Space::Solid,
     };
 
     let stuck = body.is_stuck();
-    let rise = if input.jump && (player.on_ground || stuck) {
+    let [x, y, z] = player.position.map(|value| value.floor() as i32);
+    let on_ladder = BlockPos::new(x, y, z).is_some_and(|feet| space(feet) == Space::Ladder);
+    let top_fall_speed = if on_ladder {
+        settings.climb_speed
+    } else {
+        settings.top_fall_speed
+    };
+    let rise = if on_ladder && input.jump && !stuck {
+        settings.climb_speed
+    } else if input.jump && (player.on_ground || stuck) {
         settings.jump_speed()
     } else if stuck {
         0.0
     } else {
-        (player.velocity[Y] - settings.gravity * TICK).max(-settings.top_fall_speed)
+        (player.velocity[Y] - settings.gravity * TICK).max(-top_fall_speed)
     };
     let (sin, cos) = input.yaw.sin_cos();
     let mut velocity = [

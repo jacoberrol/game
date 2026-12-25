@@ -12,15 +12,15 @@ use game_core::TICKS_PER_SECOND;
 use game_core::building::{self, BlockRules, Target};
 use game_core::catalog::{AIR, Catalog, ItemCounts, ItemNumbers};
 use game_core::inventory::Inventory;
-use game_core::movement::{self, SolidBlocks};
+use game_core::movement::{self, Space, Spaces};
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
 use game_proto::{
     BlockPosition, ChangedBlock, ChangedBlocks, ColumnPosition, Craft, DropColumns, Input,
     ListedPlayer, MAX_CHANGED_BLOCKS, MoveAnswer, MoveItems, MoveRefusal, MoveTo, OtherPlayer,
-    Place, PlayerList, Positions, StorageClosed, StorageContents, Vector, Welcome, move_answer,
-    server_message,
+    Place, PlayerList, Positions, StorageClosed, StorageContents, TurnDoor, Vector, Welcome,
+    move_answer, server_message,
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -136,7 +136,7 @@ struct Simulation {
     numbers: ItemNumbers,
     rules: BlockRules,
     movement: movement::Settings,
-    solid: SolidBlocks,
+    spaces: Spaces,
     world: World,
     clock: WorldClock,
     /// Whether players may move to any free place at once.
@@ -240,7 +240,7 @@ impl Simulation {
             no_items: Inventory::new(building.carry_limit()),
             rules: BlockRules::new(building, &catalog, &numbers),
             movement,
-            solid: SolidBlocks::new(&catalog, &numbers),
+            spaces: Spaces::new(&catalog, &numbers),
             catalog,
             numbers,
             world: World::new(generator, readers),
@@ -351,13 +351,14 @@ impl Simulation {
         if !has_land(&self.movement, &self.world, place) {
             return Err(MoveRefusal::NotLoaded);
         }
-        let is_solid = |pos| self.solid.is_solid(self.world.block(pos));
+        let is_solid = |pos| self.spaces.is_solid(self.world.block(pos));
         movement::fit(&self.movement, place, is_solid).ok_or(MoveRefusal::InBlock)
     }
 
     /// Runs as many of a player's inputs as real time allows.
     fn run_inputs(&mut self, index: usize) {
-        let is_solid = |pos| self.solid.is_solid(self.world.block(pos));
+        let space = |pos| self.spaces.at(self.world.block(pos));
+        let is_solid = |pos| space(pos) == Space::Solid;
         let player = &mut self.players[index];
         if player.arriving && has_land(&self.movement, &self.world, player.body.position) {
             player.body = movement::raise(&self.movement, player.body, is_solid);
@@ -368,14 +369,14 @@ impl Simulation {
         } else if player.waiting.is_empty() {
             // Without inputs for this long, the player still falls. This uses up the step
             // that did not fit in the allowance.
-            player.body = movement::step(&self.movement, player.body, player.look, is_solid);
+            player.body = movement::step(&self.movement, player.body, player.look, space);
         }
         while let Some((input, action)) = self.players[index].next_input() {
             // First, because the player chose it before moving.
             self.act(index, action);
-            let is_solid = |pos| self.solid.is_solid(self.world.block(pos));
+            let space = |pos| self.spaces.at(self.world.block(pos));
             let player = &mut self.players[index];
-            player.body = movement::step(&self.movement, player.body, input, is_solid);
+            player.body = movement::step(&self.movement, player.body, input, space);
         }
         self.players[index].skip_inputs();
     }
@@ -391,6 +392,7 @@ impl Simulation {
             Some(Action::OpenStorage(block)) => self.open_storage(index, block),
             Some(Action::MoveItems(items)) => self.move_items(index, items),
             Some(Action::CloseStorage(_)) => self.players[index].open_storage = None,
+            Some(Action::TurnDoor(door)) => self.turn_door(index, door),
             None => {}
         }
     }
@@ -431,29 +433,54 @@ impl Simulation {
 
     fn place(&mut self, index: usize, Place { item, position }: Place) {
         let player = &self.players[index];
-        let place = self.target(player).and_then(|target| target.in_front());
-        let Some(place) = place.filter(|&place| position.and_then(block_pos) == Some(place)) else {
+        let yaw = player.look.yaw;
+        let Some(target) = self.target(player) else {
             return;
         };
+        let (Some(place), Some(side)) = (target.in_front(), target.side) else {
+            return;
+        };
+        if position.and_then(block_pos) != Some(place) {
+            return;
+        }
         let Ok(block) = u16::try_from(item) else {
             return;
         };
         let Some(id) = self.numbers.id(block) else {
             return;
         };
-        let players: Vec<_> = (self.players.iter())
-            .map(|player| player.body.position)
-            .collect();
+        let players = self.positions();
         let builder = player.body.position;
         let block_at = |pos| self.world.block(pos);
         if !(self.rules).can_place(&self.movement, block, place, builder, &players, block_at) {
             return;
         }
+        let block = self.rules.placed(block, yaw, side, place, block_at);
         let one = ItemCounts::from([(id.to_owned(), NonZeroU32::MIN)]);
         let player = &mut self.players[index];
         if player.inventory.take(&one).is_ok() {
             player.needs_inventory = true;
             self.change_block(place, block);
+        }
+    }
+
+    /// Where all players are.
+    fn positions(&self) -> Vec<[f64; 3]> {
+        let positions = self.players.iter().map(|player| player.body.position);
+        positions.collect()
+    }
+
+    fn turn_door(&mut self, index: usize, TurnDoor { position, open }: TurnDoor) {
+        let target = self.target(&self.players[index]).map(|target| target.block);
+        let Some(pos) = target.filter(|&pos| position.and_then(block_pos) == Some(pos)) else {
+            return;
+        };
+        let (players, block_at) = (self.positions(), |pos| self.world.block(pos));
+        let parts = (self.rules).turn_door(&self.movement, pos, open, &players, block_at);
+        for (part, block) in parts.into_iter().flatten() {
+            if self.world.block(part) != Some(block) {
+                self.change_block(part, block);
+            }
         }
     }
 
@@ -1094,6 +1121,7 @@ fn vector([x, y, z]: [f64; 3]) -> Vector {
 #[cfg(test)]
 mod tests {
     use game_core::WORLD_HEIGHT;
+    use game_core::block::{BlockState, Facing};
     use game_core::chunk::Chunk;
     use game_proto::server_message::Message;
     use game_proto::{ChunkColumn, CloseStorage, ServerMessage};
@@ -1643,7 +1671,7 @@ mod tests {
             assert_eq!(game.simulation.world.block(pos), None);
             assert!(!game.simulation.world.set_block(pos, 7));
             let sent = sent_block(&mut game, pos);
-            assert!(game.simulation.solid.is_solid(Some(sent)));
+            assert!(game.simulation.spaces.is_solid(Some(sent)));
         }
         let beside = BlockPos::new(ground.x() as i32, 0, ground.z() as i32 - 32).unwrap();
         assert_ne!(
@@ -1859,6 +1887,11 @@ mod tests {
 
     fn open(pos: BlockPos) -> Option<Action> {
         Some(Action::OpenStorage(position(pos)))
+    }
+
+    fn turn(pos: BlockPos, open: bool) -> Option<Action> {
+        let position = Some(position(pos));
+        Some(Action::TurnDoor(TurnDoor { position, open }))
     }
 
     fn put(pos: BlockPos, item: u16, count: u32) -> Option<Action> {
@@ -2271,6 +2304,8 @@ mod tests {
             (level, place(brick, in_front)),
             (level, place(wood, in_front)),
             (level, place(AIR, in_front)),
+            // Turned already.
+            (level, place(dirt | 1 << 13, in_front)),
             (level, odd(999, none(5))),
             (level, odd(70_000, Some(position(in_front)))),
             (
@@ -2320,6 +2355,241 @@ mod tests {
         assert_eq!(game.block(in_front), dirt);
     }
 
+    /// Looks at a door that is one block above the feet, 2 blocks to the east.
+    const EAST: Input = Input {
+        yaw: std::f64::consts::FRAC_PI_2,
+        pitch: 0.0,
+        ..DOWN
+    };
+
+    /// A door of three blocks, 2 blocks to the east of the spawn. Nothing else is around. Returns
+    /// where its lowest block is.
+    fn build_door(game: &mut Game) -> BlockPos {
+        let feet = beside(ground(game), 0, 1, 0);
+        let door = BlockState {
+            number: game.number("door"),
+            facing: Facing::West,
+            open: false,
+        };
+        for (x, z) in (-1..=6).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+            for y in 0..5 {
+                let is_door = (x, z) == (2, 0) && y < 3;
+                let block = if is_door { door.value() } else { AIR };
+                game.simulation.change_block(beside(feet, x, y, z), block);
+            }
+        }
+        beside(feet, 2, 0, 0)
+    }
+
+    fn parts(game: &Game, door: BlockPos) -> [bool; 3] {
+        [0, 1, 2].map(|up| {
+            let state = BlockState::of(game.block(beside(door, 0, up, 0)));
+            assert_eq!(state.number, game.number("door"));
+            assert_eq!(state.facing, Facing::West);
+            state.open
+        })
+    }
+
+    #[test]
+    fn a_door_turns_as_a_whole_and_everyone_near_sees_it() {
+        let mut game = Game::start();
+        let (mut ann, mut ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        game.load(&mut ben);
+        let door = build_door(&mut game);
+        let looked_at = beside(door, 0, 1, 0);
+        let stock = game.stock();
+
+        for open in [true, true, false, false, true] {
+            ann.send(Input {
+                action: turn(looked_at, open),
+                ..EAST
+            });
+            game.simulation.step();
+            assert_eq!(parts(&game, door), [open; 3]);
+        }
+        assert_eq!(game.stock(), stock);
+        game.assert_knows_everything(&mut ann);
+        game.assert_knows_everything(&mut ben);
+        for up in 0..3 {
+            let part = beside(door, 0, up, 0);
+            assert_eq!(ben.changed[&part], game.block(part));
+        }
+    }
+
+    #[test]
+    fn a_door_stays_if_the_player_cannot_turn_it() {
+        let mut game = Game::start();
+        let mut ann = game.join("Ann");
+        game.load(&mut ann);
+        let door = build_door(&mut game);
+        let looked_at = beside(door, 0, 1, 0);
+        let mut check = |game: &mut Game, input: Input, action, expected| {
+            ann.send(Input { action, ..input });
+            game.simulation.step();
+            assert_eq!(parts(game, door), [expected; 3], "{action:?}");
+        };
+
+        // Another part than the one looked at, behind it, nowhere, and while looking elsewhere.
+        check(&mut game, EAST, turn(door, true), false);
+        check(
+            &mut game,
+            EAST,
+            turn(beside(looked_at, 1, 0, 0), true),
+            false,
+        );
+        let nowhere = Some(Action::TurnDoor(TurnDoor {
+            position: None,
+            open: true,
+        }));
+        check(&mut game, EAST, nowhere, false);
+        check(&mut game, DOWN, turn(looked_at, true), false);
+        // Something that is no door.
+        let below = beside(door, -2, -1, 0);
+        let block = game.block(below);
+        check(&mut game, DOWN, turn(below, true), false);
+        assert_eq!(game.block(below), block);
+        // A wall in between, and too far away.
+        let between = beside(looked_at, -1, 0, 0);
+        game.simulation.change_block(between, block);
+        check(&mut game, EAST, turn(looked_at, true), false);
+        game.simulation.change_block(between, AIR);
+        let id = game.simulation.players[0].id;
+        let place = |game: &mut Game, x: f64, y: f64| {
+            let player = (game.simulation.players.iter_mut()).find(|player| player.id == id);
+            let body = &mut player.unwrap().body;
+            let feet = [door.x(), door.y(), door.z()].map(f64::from);
+            body.position = [feet[0] + x, feet[1] + y, feet[2] + 0.5];
+            body.velocity = [0.0; 3];
+        };
+        place(&mut game, -9.0, 0.0);
+        check(&mut game, EAST, turn(looked_at, true), false);
+        place(&mut game, -1.5, 0.0);
+        check(&mut game, EAST, turn(looked_at, true), true);
+    }
+
+    #[test]
+    fn a_door_does_not_close_while_a_player_is_in_any_part_of_it() {
+        let mut game = Game::start();
+        let (mut ann, ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        let door = build_door(&mut game);
+        let looked_at = beside(door, 0, 1, 0);
+        let mut close = |game: &mut Game, open| {
+            ann.send(Input {
+                action: turn(looked_at, open),
+                ..EAST
+            });
+            game.simulation.step();
+            parts(game, door)
+        };
+        assert_eq!(close(&mut game, true), [true; 3]);
+        let feet = [door.x(), door.y(), door.z()].map(f64::from);
+        // In the middle, with one shoulder, only with the head from below, and with the feet from
+        // above. Ann still looks at the second block.
+        for (x, y) in [(0.5, 0.0), (1.2, 0.0), (0.5, 2.5)] {
+            let hold = |game: &mut Game| {
+                let body = &mut game.player(&ben).body;
+                body.position = [feet[0] + x, feet[1] + y, feet[2] + 0.5];
+                body.velocity = [0.0; 3];
+            };
+            hold(&mut game);
+            assert_eq!(close(&mut game, false), [true; 3], "{x} {y}");
+        }
+        // Right beside it is not in it.
+        game.player(&ben).body.position = [feet[0] + 1.31, feet[1], feet[2] + 0.5];
+        assert_eq!(close(&mut game, false), [false; 3]);
+        // Nobody is moved, and opening works with someone there.
+        game.player(&ben).body.position = [feet[0] + 0.5, feet[1], feet[2] + 0.5];
+        assert_eq!(close(&mut game, true), [true; 3]);
+    }
+
+    #[test]
+    fn blocks_are_placed_the_way_the_player_looks() {
+        let mut game = Game::start();
+        let mut ann = game.join("Ann");
+        game.load(&mut ann);
+        let [door, ladder, storage, dirt] =
+            ["door", "ladder", "storage", "dirt"].map(|id| game.number(id));
+        let feet = beside(ground(&game), 0, 1, 0);
+        // Four walls around the player, with room for a block in front of each.
+        for (x, z) in (-2_i32..=2).flat_map(|x| (-2_i32..=2).map(move |z| (x, z))) {
+            for y in 0..4 {
+                let is_wall = x.abs().max(z.abs()) == 2;
+                let block = if is_wall { dirt } else { AIR };
+                game.simulation.change_block(beside(feet, x, y, z), block);
+            }
+        }
+        let quarter = std::f64::consts::FRAC_PI_2;
+        for (turns, (x, z), facing) in [
+            (0.0, (0, -1), Facing::South),
+            (1.0, (1, 0), Facing::West),
+            (2.0, (0, 1), Facing::North),
+            (3.0, (-1, 0), Facing::East),
+        ] {
+            let ahead = Input {
+                yaw: turns * quarter,
+                ..EAST
+            };
+            let front = beside(feet, x, 1, z);
+            for item in [door, ladder, storage, dirt] {
+                game.give(
+                    &ann,
+                    &[("door", 2), ("ladder", 2), ("storage", 1), ("dirt", 2)],
+                );
+                let stock = game.stock();
+                let action = place(item, front);
+                assert!(game.act(&mut ann, Input { action, ..ahead }, front));
+                let facing = if item == dirt { Facing::South } else { facing };
+                let expected = BlockState {
+                    number: item,
+                    facing,
+                    open: false,
+                };
+                assert_eq!(BlockState::of(game.block(front)), expected);
+                assert_eq!(game.stock(), stock);
+                assert_eq!(ann.changed[&front], expected.value());
+                if item == storage {
+                    // It is one, whatever way it faces.
+                    let action = open(front);
+                    ann.send(Input { action, ..ahead });
+                    game.simulation.step();
+                    ann.read();
+                    assert_eq!(ann.storage, Some((front, HashMap::new())));
+                }
+                game.simulation.change_block(front, AIR);
+                game.simulation.step();
+                ann.read();
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_block_gives_back_the_item_it_was_placed_with() {
+        let mut game = Game::start();
+        let mut ann = game.join("Ann");
+        game.load(&mut ann);
+        let ground = ground(&game);
+        for id in ["door", "ladder", "storage"] {
+            for facing in Facing::ALL {
+                for open in [false, true] {
+                    let number = game.number(id);
+                    let block = BlockState {
+                        number,
+                        facing,
+                        open: open && id == "door",
+                    };
+                    game.give(&ann, &[]);
+                    game.simulation.change_block(ground, block.value());
+                    let stock = game.stock();
+                    game.dig_down(&mut ann, ground);
+                    assert_eq!(game.carried(&ann), owned([(id, 1)]), "{block:?}");
+                    assert_eq!(game.stock(), stock);
+                }
+            }
+        }
+    }
+
     /// A place on the ground, 40 blocks to the east of the spawn, and the block below.
     fn elsewhere(game: &Game) -> ([f64; 3], BlockPos) {
         let ground = beside(ground(game), 40, 0, 0);
@@ -2327,7 +2597,7 @@ mod tests {
             .rev()
             .find(|&y| {
                 let pos = BlockPos::new(ground.x() as i32, y, ground.z() as i32).unwrap();
-                (game.simulation.solid).is_solid(game.simulation.world.block(pos))
+                (game.simulation.spaces).is_solid(game.simulation.world.block(pos))
             })
             .unwrap();
         let below = BlockPos::new(ground.x() as i32, height, ground.z() as i32).unwrap();
@@ -2532,14 +2802,12 @@ mod tests {
         };
         let Simulation {
             movement,
-            solid,
+            spaces,
             world,
             ..
         } = &game.simulation;
         (0..inputs).fold(body, |body, _| {
-            movement::step(movement, body, input, |pos| {
-                solid.is_solid(world.block(pos))
-            })
+            movement::step(movement, body, input, |pos| spaces.at(world.block(pos)))
         })
     }
 
@@ -3423,7 +3691,12 @@ mod tests {
         }
         game.give(
             &clients[0],
-            &[("better_tools", 1), ("planks", 40), ("lantern", 5)],
+            &[
+                ("better_tools", 1),
+                ("planks", 40),
+                ("door", 40),
+                ("ladder", 30),
+            ],
         );
         game.give(&clients[1], &[("dirt", 995)]);
         game.give(&clients[2], &[("glass", 1500)]);
@@ -3432,11 +3705,15 @@ mod tests {
         // Where the players start, and where they come back to.
         let ground = ground(&game);
         let block = game.number("storage");
+        let door = game.number("door");
         for (x, z) in (-2..=2).flat_map(|x| (-2..=2).map(move |z| (x, z))) {
             if x % 2 == 0 && z % 2 == 0 {
                 game.simulation.change_block(beside(ground, x, 0, z), block);
+            } else if x % 2 != 0 && z % 2 != 0 {
+                game.simulation.change_block(beside(ground, x, 1, z), door);
             }
         }
+        let mut turned = 0;
         let mut stock = game.stock();
         let start = uncrafted(&game, &stock);
         let recipes = game.simulation.catalog.recipes().len() as u32;
@@ -3489,7 +3766,8 @@ mod tests {
                     kept.push(item);
                     let kept = kept[below(kept.len() as u32) as usize];
                     let amount = [0, 1, 1, 5, 10, 40, 400, 990, u32::MAX][below(9) as usize];
-                    input.action = match below(26) {
+                    input.action = match below(29) {
+                        26.. => target.and_then(|target| turn(target.block, below(2) == 0)),
                         20..22 => target.and_then(|target| open(target.block)),
                         22..24 => storage.and_then(|pos| put(pos, item, amount)),
                         24 => storage.and_then(|pos| take(pos, kept, amount)),
@@ -3514,7 +3792,17 @@ mod tests {
                         let _ = client.requests.try_send(PlayerRequest::Input(input));
                     }
                 }
+                let doors = |game: &Game| {
+                    let around = (-3..=3).flat_map(|x| (-3..=3).map(move |z| (x, z)));
+                    around
+                        .flat_map(|(x, z)| (0..4).map(move |y| (x, y, z)))
+                        .map(|(x, y, z)| BlockState::of(game.block(beside(ground, x, y, z))))
+                        .filter(|state| state.number == door && state.open)
+                        .count()
+                };
+                let before = doors(&game);
                 game.simulation.step();
+                turned += u32::from(doors(&game) != before);
                 for client in &mut clients {
                     // Reading less often than the server sends.
                     if below(8) == 0 {
@@ -3574,5 +3862,6 @@ mod tests {
         assert!(dug > 20 && placed > 20, "{dug} {placed}");
         assert!(crafted > 2, "{crafted}");
         assert!(stored > 100, "{stored}");
+        assert!(turned > 5, "{turned}");
     }
 }

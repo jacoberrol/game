@@ -1,0 +1,115 @@
+# What `--screenshot --doors` draws. It is not in the game.
+position = [1005.5, 62.2, 1062.0]
+yaw = 0.0
+pitch = -0.06
+
+# After the item ID come the way it faces and whether it is open.
+[blocks]
+S = "stone_brick"
+L = "log"
+P = "planks"
+a = "door"
+b = "door open"
+c = "door"
+e = "door open"
+f = "door open"
+l = "ladder"
+n = "door north"
+o = "door north open"
+w = "door west"
+v = "door west open"
+r = "door east"
+q = "door east open"
+O = "lantern"
+1 = "storage south"
+2 = "storage east"
+3 = "storage north"
+4 = "storage west"
+5 = "ladder east"
+6 = "ladder north"
+7 = "ladder west"
+
+[[fill]]
+at = [985, 57, 1038]
+size = [50, 2, 34]
+block = "dirt"
+
+[[fill]]
+at = [985, 59, 1038]
+size = [50, 1, 34]
+block = "grass"
+
+[[fill]]
+at = [985, 60, 1038]
+size = [50, 16, 34]
+
+# A wall with single doors, a ladder, and double doors
+[[build]]
+at = [996, 60, 1052]
+layers = [
+"""
+LSaSbSLSSSLSefSccSL
+........l.""",
+"""
+LPaPbPLPPPLPefPccPL
+........l.""",
+"""
+LPPPPPLPPPLPPPPPPPL
+........l.""",
+"""
+LLLLLLLLLLLLLLLLLLL
+........l.""",
+]
+
+# Chests that face all ways
+[[build]]
+at = [1017, 60, 1054]
+layers = [
+"""
+1_2_3_4""",
+]
+
+# A hut with doors and ladders on all four sides
+[[build]]
+at = [1019, 60, 1059]
+layers = [
+"""
+.._6___
+.SnSoS.
+.w___q5
+.S_O_S.
+7v___r.
+.SaSbS.
+.._l___""",
+"""
+.._6___
+.PnPoP.
+.w___q5
+.P___P.
+7v___r.
+.PaPbP.
+.._l___""",
+"""
+.......
+.PPPPP.
+.PPPPP.
+.PPPPP.
+.PPPPP.
+.PPPPP.""",
+]
+
+# One door block, and four above each other
+[[build]]
+at = [1005, 60, 1047]
+layers = [
+"""
+SaSaSbS""",
+"""
+SPSaSbS""",
+"""
+SPSaSbS""",
+"""
+SPSaSbS""",
+"""
+SPSPSPS""",
+]

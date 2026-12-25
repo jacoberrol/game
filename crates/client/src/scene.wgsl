@@ -25,6 +25,14 @@ const CLOTH = 11u;
 const PLATES = 12u;
 const LAMP = 13u;
 const CHEST = 14u;
+const DOOR = 15u;
+const LADDER = 16u;
+
+// The numbers of `Wood` in `joinery.rs`.
+const SECOND_WOOD = 1u;
+const METAL = 2u;
+const DARK_WOOD = 3u;
+const MIXED_WOOD = 4u;
 
 // The numbers of `Side` in `mesh.rs`. Those before are the sides of a cube.
 const UP = 1u;
@@ -41,8 +49,8 @@ const AUTUMN = 7u;
 const FLOWER_CENTER = 10u;
 const NOTCH = 11u;
 
-// The side of a chest with the lock, because blocks have no direction.
-const LOCK_SIDE = SOUTH;
+// The side of a chest with the lock, by the number of `Facing` in the core.
+const FRONT = array(SOUTH, 0u, 5u, 3u);
 
 const FLOWER_CENTER_COLOR = vec3f(0.93, 0.62, 0.16);
 
@@ -499,7 +507,7 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
                 ink = max(ink, pen_line(lid, p, 0.015, pixel));
                 color *= 1.0 - 0.25 * smoothstep(-0.07, 0.0, lid) * step(lid, 0.0) * near;
             }
-            if side == LOCK_SIDE {
+            if side == FRONT[(input.packed >> 26) & 3] {
                 let from_lock = abs(face - vec2f(0.5, 0.60)) - vec2f(0.075, 0.095);
                 let lock = 0.03 - length(max(from_lock, vec2f())) - min(max(from_lock.x, from_lock.y), 0.0);
                 let on_lock = soft_step(0.0, lock, 0.004 + 0.7 * pixel);
@@ -509,6 +517,36 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
                     max(abs(face.x - 0.5) - 0.010, abs(face.y - 0.585) - 0.03));
                 ink = max(ink, smoothstep(pixel, -0.004, hole));
             }
+        }
+        case DOOR, LADDER: {
+            seam_ink = 0.0;
+            let part = paint_of(input.packed);
+            let random = f32(input.packed >> 26) / 63.0;
+            let size = 2.0 * input.place.zw;
+            let ends = to_edges * size.xxyy + 9.0 * (1.0 - outer_edges(input.packed));
+            let edge = min(min(ends.x, ends.y), min(ends.z, ends.w));
+            // Along the board and across it.
+            let upright = select(size, size.yx, swapped);
+            var at = (face - 0.5) * upright + random * 17.0;
+            if materials[input.look].pattern.x == LADDER {
+                at = p;
+            }
+            if upright.y > upright.x {
+                at = at.yx;
+            }
+            switch part {
+                case SECOND_WOOD: { color = b; }
+                case METAL: { color = c; }
+                case DARK_WOOD: { color = a * vec3f(0.62, 0.62, 0.68); }
+                case MIXED_WOOD: { color = mix(a, b, random); }
+                default: { color = a; }
+            }
+            color *= (1.0 + 0.10 * (random - 0.5)) * (1.0 + 1.3 * wash(at * vec2f(0.8, 2.6), pixel * 2.6));
+            if part != METAL {
+                let grain = noise(vec2f(at.x * 1.4, at.y * 16.0)) - 0.62;
+                ink = pen(grain * 0.09, at * vec2f(1.0, 9.0), 0.005, pixel * 0.5) * 0.4;
+            }
+            ink = max(ink, pen_line(edge, at, 0.008, pixel) * 0.8);
         }
         default: {
             color = mix(a, b, patches(0.5, p * 1.1, pixel * 1.1)) * (1.0 + wash(p, pixel));

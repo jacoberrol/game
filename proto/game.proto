@@ -108,6 +108,7 @@ message Input {
     BlockPosition open_storage = 10;
     MoveItems move_items = 11;
     CloseStorage close_storage = 12;
+    TurnDoor turn_door = 13;
   }
 }
 
@@ -140,6 +141,14 @@ message MoveItems {
 
 // The player no longer wants to know what is in the open storage.
 message CloseStorage {}
+
+// Opens or closes the door looked at, with those above and below that belong to it. Nothing
+// happens if a player is in the way of closing it.
+message TurnDoor {
+  BlockPosition position = 1;
+  // How the door should be afterwards.
+  bool open = 2;
+}
 
 message BlockPosition {
   int32 x = 1;
@@ -216,7 +225,8 @@ message OtherPlayer {
 message ChunkColumn {
   int32 x = 1;
   int32 z = 2;
-  // From the bottom up, in the compact form of game-core.
+  // From the bottom up, in the compact form of game-core. A block is an item number in the
+  // lowest 13 bits, then the way it faces in 2, and whether it is an open door in the highest.
   repeated bytes chunks = 3;
 }
 

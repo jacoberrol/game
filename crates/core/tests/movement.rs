@@ -2,10 +2,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use game_core::block::BlockState;
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::movement::{
-    Input, Player, Settings, SettingsError, SolidBlocks, fit, is_in_reach, raise, step,
+    self, Input, Player, Settings, SettingsError, Space, Spaces, fit, is_in_reach, raise,
 };
 use game_core::position::{BlockPos, ChunkPos};
 use game_core::worldgen::{self, WorldGenerator};
@@ -77,10 +78,27 @@ fn flat_with(x: i32, y: i32, z: i32) -> impl Fn(BlockPos) -> bool {
     move |pos| flat(pos) || coordinates(pos) == (x, y, z)
 }
 
+/// Moves for one tick in a world without ladders.
+fn move_once(
+    settings: &Settings,
+    player: Player,
+    input: Input,
+    solid: impl Fn(BlockPos) -> bool,
+) -> Player {
+    let space = |pos| {
+        if solid(pos) {
+            Space::Solid
+        } else {
+            Space::Free
+        }
+    };
+    movement::step(settings, player, input, space)
+}
+
 fn run(mut player: Player, input: Input, ticks: usize, solid: impl Fn(BlockPos) -> bool) -> Player {
     let settings = settings();
     for _ in 0..ticks {
-        player = step(&settings, player, input, &solid);
+        player = move_once(&settings, player, input, &solid);
     }
     player
 }
@@ -144,7 +162,7 @@ fn a_jump_peaks_at_the_configured_height_and_repeats_while_held() {
     let mut player = standing(50.5, 50.5);
     let (mut peak, mut landings) = (0.0_f64, 0);
     for _ in 0..60 {
-        player = step(&settings, player, JUMP, flat);
+        player = move_once(&settings, player, JUMP, flat);
         peak = peak.max(player.position[1] - f64::from(GROUND));
         landings += usize::from(player.on_ground);
     }
@@ -171,7 +189,7 @@ fn falling_speeds_up_to_the_limit_and_never_skips_a_thin_floor() {
         let mut player = at(50.5, 125.0 + f64::from(offset) * 0.05, 50.5);
         let mut fastest = 0.0_f64;
         for _ in 0..200 {
-            player = step(&settings, player, IDLE, floor);
+            player = move_once(&settings, player, IDLE, floor);
             fastest = fastest.min(player.velocity[1]);
             assert!(!is_inside_solid(player, floor));
         }
@@ -292,7 +310,7 @@ fn bad_input_is_harmless() {
                     yaw: angle,
                     pitch: angle,
                 };
-                let end = step(&settings, start, input, flat);
+                let end = move_once(&settings, start, input, flat);
                 let moved = (end.position[0] - 50.5).hypot(end.position[2] - 50.5);
                 assert!(moved <= WALK_PER_TICK + 1e-9, "{input:?} moved {moved}");
                 assert_eq!(end.position[1], 10.0);
@@ -311,11 +329,11 @@ fn bad_input_is_harmless() {
         ..EAST
     };
     assert_eq!(
-        step(&settings, start, sideways, flat),
-        step(&settings, start, EAST, flat)
+        move_once(&settings, start, sideways, flat),
+        move_once(&settings, start, EAST, flat)
     );
     let slow = Input { right: 0.5, ..IDLE };
-    let end = step(&settings, start, slow, flat);
+    let end = move_once(&settings, start, slow, flat);
     assert_close(end.position, [50.5 + WALK_PER_TICK / 2.0, 10.0, 50.5]);
 }
 
@@ -374,7 +392,7 @@ fn catalog() -> Catalog {
 fn solid_blocks_follow_the_catalog() {
     let entries = ["grass", "removed_item", "fiber_plant"];
     let numbers = ItemNumbers::from_entries((1..).zip(entries.map(str::to_owned))).unwrap();
-    let solid = SolidBlocks::new(&catalog(), &numbers);
+    let solid = Spaces::new(&catalog(), &numbers);
     assert!(!solid.is_solid(Some(AIR)));
     assert!(solid.is_solid(Some(1)));
     assert!(solid.is_solid(Some(2)), "left the catalog");
@@ -383,10 +401,106 @@ fn solid_blocks_follow_the_catalog() {
     assert!(solid.is_solid(None), "not loaded");
 }
 
+/// However it was placed, a block is what its item is. Only a door can be open.
+#[test]
+fn doors_and_ladders_leave_room_as_they_were_placed() {
+    let entries = ["stone_brick", "door", "ladder", "storage"];
+    let numbers = ItemNumbers::from_entries((1..).zip(entries.map(str::to_owned))).unwrap();
+    let spaces = Spaces::new(&catalog(), &numbers);
+    for turned in 0..4 {
+        let at = |number: u16, open: u16| spaces.at(Some(number | turned << 13 | open << 15));
+        for (number, closed, open) in [
+            (1, Space::Solid, Space::Solid),
+            (2, Space::Solid, Space::Free),
+            (3, Space::Ladder, Space::Ladder),
+            (4, Space::Solid, Space::Solid),
+            (5, Space::Solid, Space::Solid),
+        ] {
+            assert_eq!((at(number, 0), at(number, 1)), (closed, open), "{number}");
+        }
+    }
+    assert_eq!(BlockState::of(2 | 1 << 15).number, 2);
+    // Land that the server cannot read.
+    assert_eq!(spaces.at(Some(u16::MAX)), Space::Solid);
+}
+
+/// A wall north of z = 50 from the ground up to y = 14, with a ladder on it.
+fn wall_with_ladder(pos: BlockPos) -> Space {
+    match coordinates(pos) {
+        (50, 10..14, 50) => Space::Ladder,
+        (_, y, z) if y < GROUND || (z < 50 && y < 14) => Space::Solid,
+        _ => Space::Free,
+    }
+}
+
+fn climb(mut player: Player, input: Input, ticks: usize) -> Player {
+    let settings = settings();
+    for _ in 0..ticks {
+        player = movement::step(&settings, player, input, wall_with_ladder);
+    }
+    player
+}
+
+#[test]
+fn holding_jump_climbs_a_ladder_and_letting_go_sinks_slowly() {
+    let start = standing(50.5, 50.5);
+    let up = climb(start, JUMP, 20);
+    assert_close(up.position, [50.5, 12.5, 50.5]);
+    let sunk = climb(up, IDLE, 21).position[1];
+    let fastest = 12.5 - 20.0 * 2.5 / 20.0;
+    assert!((fastest - 0.01..11.0).contains(&sunk), "{sunk}");
+    let down = climb(up, IDLE, 60);
+    assert!(down.on_ground);
+    assert_eq!(down.position, start.position);
+
+    // A ladder catches someone who falls.
+    let falling = Player {
+        velocity: [0.0, -50.0, 0.0],
+        ..at(50.5, 13.5, 50.5)
+    };
+    assert_eq!(climb(falling, IDLE, 1).velocity[1], -2.5);
+    // Beside it, everything is as always.
+    assert!(climb(standing(52.5, 50.5), JUMP, 1).velocity[1] > 5.0);
+}
+
+#[test]
+fn a_climber_steps_off_at_the_top_and_can_climb_down_again() {
+    let climb_north = Input {
+        jump: true,
+        ..NORTH
+    };
+    let mut player = standing(50.5, 50.5);
+    // Against the wall all the way, until there is room above it.
+    for _ in 0..60 {
+        player = climb(player, climb_north, 1);
+        if player.position[2] + HALF_WIDTH < 50.0 {
+            break;
+        }
+    }
+    let on_top = climb(player, IDLE, 20);
+    assert!(on_top.on_ground);
+    assert_eq!(on_top.position[1], 14.0);
+
+    // Back over the edge, and down without a hard fall.
+    let mut player = on_top;
+    let mut fastest: f64 = 0.0;
+    for _ in 0..200 {
+        let input = if player.position[2] < 50.5 {
+            SOUTH
+        } else {
+            IDLE
+        };
+        player = climb(player, input, 1);
+        fastest = fastest.min(player.velocity[1]);
+    }
+    assert_eq!((player.position[1], player.on_ground), (10.0, true));
+    assert!(fastest > -10.0, "{fastest}");
+}
+
 /// Chunks of a generated world, loaded on demand up to a limit along `x`.
 struct World {
     generator: WorldGenerator,
-    solid: SolidBlocks,
+    solid: Spaces,
     loaded_below: u32,
     chunks: RefCell<HashMap<ChunkPos, Chunk>>,
 }
@@ -399,7 +513,7 @@ impl World {
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();
         Self {
             generator: WorldGenerator::new(5, &settings, &numbers).unwrap(),
-            solid: SolidBlocks::new(&catalog, &numbers),
+            solid: Spaces::new(&catalog, &numbers),
             loaded_below: u32::MAX,
             chunks: RefCell::default(),
         }
@@ -453,7 +567,7 @@ fn a_long_walk_is_repeatable_and_never_enters_a_block() {
                     yaw: f64::from(tick / 200) * 0.7,
                     pitch: 0.0,
                 };
-                player = step(&settings, player, input, |pos| world.is_solid(pos));
+                player = move_once(&settings, player, input, |pos| world.is_solid(pos));
                 assert!(!is_inside_solid(player, |pos| world.is_solid(pos)));
                 player
             })
@@ -480,6 +594,8 @@ fn settings_out_of_range_are_rejected() {
         ("top_fall_speed = 50.0", "top_fall_speed = inf"),
         ("jump_height = 1.25", "jump_height = 1.0"),
         ("jump_height = 1.25", "jump_height = 2.0"),
+        ("climb_speed = 2.5", "climb_speed = 0.0"),
+        ("climb_speed = 2.5", "climb_speed = nan"),
     ] {
         let text = MOVEMENT.replace(from, to);
         assert_ne!(text, MOVEMENT);

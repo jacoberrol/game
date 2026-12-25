@@ -8,7 +8,7 @@ use game_core::catalog::{Catalog, Item, Look, Pattern};
 use glam::{I16Vec3, IVec3, Mat3, Vec3};
 
 use crate::camera::Camera;
-use crate::mesh::{self, Looks, MAX_DETAIL, Mesh, Vertex};
+use crate::mesh::{self, Looks, MAX_DETAIL, Mesh, Shape, Vertex};
 use crate::render::{Gpu, Picture, PictureView, Scene};
 use crate::world::{colors_from_id, look_of};
 
@@ -46,6 +46,10 @@ const WHOLE: [Placed; 1] = [([0.0, 0.0, 0.0], [1.0; 3], 0.0)];
 /// What is behind the panes of glass. A little smaller, so that all of the glass is in front.
 const INSIDE: [Placed; 1] = [([0.0, 0.02, 0.0], [0.96; 3], 0.0)];
 
+/// Two blocks high, so smaller, and turned to show the front.
+const DOOR: [Placed; 1] = [([-0.13, -0.31, -0.26], [0.72; 3], 0.45)];
+const LADDER: [Placed; 1] = [([0.04, -0.36, 0.15], [0.72; 3], 0.45)];
+
 /// The pictures of all items of a catalog, in one texture.
 pub struct Icons {
     pub texture: egui::TextureId,
@@ -79,7 +83,12 @@ impl Icons {
         let shapes = Looks(shapes);
         for (number, layers) in (0..).zip(layers) {
             let meshes = layers.into_iter().flat_map(|(block, pieces)| {
-                let only = |pos| Some(if pos == PLACE { block } else { 0 });
+                // They look like themselves only from two blocks on.
+                let is_tall = matches!(shapes.shape(block), Some(Shape::Door | Shape::Ladder));
+                let only = |pos| {
+                    let is_here = pos == PLACE || is_tall && pos == PLACE + IVec3::Y;
+                    Some(if is_here { block } else { 0 })
+                };
                 let meshes = mesh::build(&shapes, ORIGIN, MAX_DETAIL, only);
                 meshes.into_iter().map(|mesh| arrange(&mesh, pieces))
             });
@@ -178,6 +187,12 @@ fn layers(catalog: &Catalog, item: &Item) -> Vec<(Look, &'static [Placed])> {
     };
     if let Some(block) = &item.block {
         let look = own(block.look.as_ref(), &item.id);
+        if look.pattern == Pattern::Door {
+            return vec![(look, &DOOR)];
+        }
+        if look.pattern == Pattern::Ladder {
+            return vec![(look, &LADDER)];
+        }
         if look.pattern != Pattern::Glass {
             return vec![(look, &WHOLE)];
         }
