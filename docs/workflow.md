@@ -15,8 +15,8 @@ through a shared conversation.
 | **Worker** | Issue, brief, own git worktree | A pull request |
 | **Reviewer** (changes only its own temporary copy) | Issue, diff, files it touches, relevant doc | Pass, or specific problems |
 
-The reviewer never sees the worker's reasoning or the brief, so it cannot inherit their
-assumptions.
+The reviewer never sees the brief, and judges the code before it reads the pull request's
+description for the measurements in it, so it does not inherit the worker's assumptions.
 
 ## Task flow
 
@@ -24,12 +24,18 @@ assumptions.
 
 1. The coordinator picks up to 3 `ready` issues in different areas and labels them. Only
    the coordinator assigns work, so two agents cannot claim the same task. At most 2
-   workers and reviewers run at once, because builds slow each other down.
+   workers and reviewers run at once, because builds slow each other down. Speed measurements and
+   series of pictures run one at a time, with a lock that all agents share.
 2. The context agent posts its brief.
-3. The worker implements it, runs `./check.sh`, and opens a pull request.
+3. The worker implements it, runs `./check.sh`, and opens a pull request. If it changes how
+   something looks, Jake sees a rough first picture before tests and docs are written.
 4. The reviewer checks it against the issue and tests the risky parts. It does not repeat
    the full checks: the worker ran them on a Mac, and CI runs the same script on Linux.
-   Problems go back to the worker.
+   It reads first and builds only for a screenshot or a specific suspicion, in about 5
+   minutes for a small change and 10 for a large one, and lists what it did not check.
+   Changes to saving, items, coin, trade, the protocol or what the server accepts from
+   clients have no time limit. Problems go back to the worker, and the next review covers
+   only the fix and what was not checked before.
 5. After 3 failed rounds, the issue becomes `blocked` with a summary for Jake.
 6. When both checks are green, the pull request is squash-merged.
 

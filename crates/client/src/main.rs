@@ -5,6 +5,7 @@ mod camera;
 mod decorations;
 mod figure;
 mod flight;
+mod foliage;
 mod hair;
 mod light;
 mod mesh;

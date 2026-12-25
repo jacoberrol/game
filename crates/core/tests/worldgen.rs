@@ -114,7 +114,7 @@ fn fixed_seed_gives_the_expected_world() {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 2_046_182_395_215_783_985);
+    assert_eq!(checksum, 3_182_747_475_531_080_443);
 }
 
 #[test]
@@ -206,42 +206,112 @@ fn land_has_soil_plants_and_underground_seams() {
     assert!(counts["fiber_plant"] > 100);
 }
 
+/// Layers of leaves: the height above the top of the trunk, the middle from there, and the
+/// square of the radius.
+type Crown = &'static [(i32, [i32; 2], i32)];
+
+const CROWNS: [Crown; 5] = [
+    &[(-1, [0, 0], 5), (0, [0, 0], 5), (1, [1, 0], 2)],
+    &[
+        (-1, [0, 0], 2),
+        (0, [0, 0], 5),
+        (1, [0, 0], 4),
+        (2, [1, 0], 1),
+    ],
+    &[(-1, [0, 0], 2), (0, [0, 0], 10), (1, [1, 0], 4)],
+    &[
+        (-1, [1, 0], 4),
+        (0, [1, 0], 5),
+        (1, [1, 0], 2),
+        (1, [0, 1], 1),
+    ],
+    &[(-1, [0, 0], 2), (0, [0, 0], 4), (1, [0, 0], 1)],
+];
+
+/// A place after one of the 8 ways to turn and mirror a crown.
+fn turned([x, z]: [i32; 2], turn: u32) -> [i32; 2] {
+    let [x, z] = if turn & 1 == 0 { [x, z] } else { [z, x] };
+    let sign = |bit| if turn & bit == 0 { 1 } else { -1 };
+    [x * sign(2), z * sign(4)]
+}
+
+/// The places in a layer of leaves, from the trunk.
+fn layer([middle_x, middle_z]: [i32; 2], radius_squared: i32) -> impl Iterator<Item = [i32; 2]> {
+    (-4..=4)
+        .flat_map(|z| (-4..=4).map(move |x| [x, z]))
+        .filter(move |[x, z]| (x - middle_x).pow(2) + (z - middle_z).pow(2) <= radius_squared)
+}
+
 #[test]
 fn trees_are_complete_across_chunk_edges() {
     let mut world = World::new(5);
     let (mut trees, mut crossing) = (0, 0);
-    for z in 300..428 {
-        for x in 300..428 {
-            let ground = world.ground(x, z);
-            if world.block(x, ground + 1, z) != "log" {
+    let mut crowns = HashSet::new();
+    for tree_z in 300..428 {
+        for tree_x in 300..428 {
+            let ground = world.ground(tree_x, tree_z);
+            if world.block(tree_x, ground + 1, tree_z) != "log" {
                 continue;
             }
-            let trunk = (1..).take_while(|i| world.block(x, ground + i, z) == "log");
+            let trunk = (1..).take_while(|i| world.block(tree_x, ground + i, tree_z) == "log");
             let trunk = trunk.count() as u32;
-            assert!((4..=6).contains(&trunk), "trunk of {trunk} at {x}, {z}");
+            assert!(
+                (4..=6).contains(&trunk),
+                "trunk of {trunk} at {tree_x}, {tree_z}"
+            );
 
+            // Every tree has all leaves of one crown, turned in some way.
             let top = ground + trunk;
-            for (y, reach) in [(top - 1, 2), (top, 2), (top + 1, 1)] {
-                for leaf_z in z - reach..=z + reach {
-                    for leaf_x in x - reach..=x + reach {
-                        let corner = leaf_x.abs_diff(x) == reach && leaf_z.abs_diff(z) == reach;
-                        let block = world.block(leaf_x, y, leaf_z);
-                        assert!(
-                            corner || ["log", "leaves"].contains(&block),
-                            "\"{block}\" in the tree at {x}, {z}"
-                        );
-                    }
-                }
-            }
+            let mut leaves = |[x, y, z]: [i32; 3]| {
+                let [x, z] = [(tree_x, x), (tree_z, z)].map(|(at, by)| at.wrapping_add_signed(by));
+                ["log", "leaves"].contains(&world.block(x, top.wrapping_add_signed(y), z))
+            };
+            let whole = CROWNS.iter().position(|crown| {
+                (0..8).any(|turn| {
+                    crown.iter().all(|&(y, middle, radius_squared)| {
+                        layer(turned(middle, turn), radius_squared).all(|[x, z]| leaves([x, y, z]))
+                    })
+                })
+            });
+            let Some(crown) = whole else {
+                panic!("the tree at {tree_x}, {tree_z} has no whole crown");
+            };
+            crowns.insert(crown);
             trees += 1;
-            let crosses = |at: u32| at % 32 < 2 || at % 32 >= 30;
-            crossing += u32::from(crosses(x) || crosses(z));
+            let crosses = |at: u32| at % 32 < 3 || at % 32 >= 29;
+            crossing += u32::from(crosses(tree_x) || crosses(tree_z));
         }
     }
     assert!(
         trees > 20 && crossing > 5,
         "{trees} trees, {crossing} crossing"
     );
+    assert_eq!(crowns.len(), CROWNS.len(), "only {crowns:?}");
+}
+
+#[test]
+fn leaves_stay_close_to_a_trunk() {
+    let mut world = World::new(5);
+    let mut leaves = 0;
+    for z in 300..364 {
+        for x in 300..364 {
+            for y in 32..100 {
+                if world.block(x, y, z) != "leaves" {
+                    continue;
+                }
+                leaves += 1;
+                // The top of a trunk at most 3 away sideways, 1 above and 2 below.
+                let is_top = |world: &mut World, x, y, z| {
+                    world.block(x, y, z) == "log" && world.block(x, y + 1, z) != "log"
+                };
+                let near = (z - 3..=z + 3)
+                    .flat_map(|z| (x - 3..=x + 3).map(move |x| (x, z)))
+                    .any(|(x, z)| (y - 2..=y + 1).any(|y| is_top(&mut world, x, y, z)));
+                assert!(near, "leaves at {x}, {y}, {z} have no trunk");
+            }
+        }
+    }
+    assert!(leaves > 200, "{leaves}");
 }
 
 #[test]
