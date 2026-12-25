@@ -18,8 +18,9 @@ use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
 use game_proto::{
     BlockPosition, ChangedBlock, ChangedBlocks, ColumnPosition, Craft, DropColumns, Input,
-    ListedPlayer, MAX_CHANGED_BLOCKS, MoveAnswer, MoveRefusal, MoveTo, OtherPlayer, Place,
-    PlayerList, Positions, Vector, Welcome, move_answer, server_message,
+    ListedPlayer, MAX_CHANGED_BLOCKS, MoveAnswer, MoveItems, MoveRefusal, MoveTo, OtherPlayer,
+    Place, PlayerList, Positions, StorageClosed, StorageContents, Vector, Welcome, move_answer,
+    server_message,
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -155,6 +156,10 @@ struct Simulation {
     known: HashMap<String, PlayerState>,
     /// Names in `known` that differ from the file.
     unsaved_players: Unsaved<String>,
+    /// What is in storage blocks, without the empty ones. Only `contents` knows the limits.
+    storages: HashMap<BlockPos, Inventory>,
+    /// The storage blocks whose contents differ from the file.
+    unsaved_storages: Unsaved<BlockPos>,
     /// `None` if the world has no file.
     saver: Option<Saver>,
     /// The first step that may write again.
@@ -170,7 +175,7 @@ impl Simulation {
     ///
     /// If the catalog or another file in `data/`, which is built in, is invalid.
     fn new(config: Config, joins: Receiver<Join>) -> Self {
-        let (text, seed, numbers, known, readers, saver) = match config.world {
+        let (text, seed, numbers, known, storages, readers, saver) = match config.world {
             Some(file) => {
                 let saver = Saver::start(file.writer);
                 (
@@ -178,13 +183,15 @@ impl Simulation {
                     file.seed,
                     Some(file.numbers),
                     file.players,
+                    file.storages,
                     file.readers,
                     Some(saver),
                 )
             }
             None => {
                 let text = config.catalog;
-                (text, config.seed, None, HashMap::new(), Vec::new(), None)
+                let (known, storages) = (HashMap::new(), HashMap::new());
+                (text, config.seed, None, known, storages, Vec::new(), None)
             }
         };
         let catalog = text.parse().expect("the catalog is valid");
@@ -245,6 +252,8 @@ impl Simulation {
             players: Vec::new(),
             known,
             unsaved_players: Unsaved::default(),
+            storages,
+            unsaved_storages: Unsaved::default(),
             saver,
             next_save: 0,
             player_list: Bytes::new(),
@@ -273,6 +282,7 @@ impl Simulation {
             self.move_player(index);
             self.run_inputs(index);
         }
+        self.close_storages();
         for index in 0..self.players.len() {
             self.send_changes(index);
         }
@@ -370,7 +380,7 @@ impl Simulation {
         self.players[index].skip_inputs();
     }
 
-    /// Digs or places a block or crafts, if that is allowed. Otherwise nothing changes.
+    /// Does what a player does besides moving, if that is allowed. Otherwise nothing changes.
     fn act(&mut self, index: usize, action: Option<Action>) {
         // Only an input that goes on with it brings this back.
         let digging = self.players[index].digging.take();
@@ -378,6 +388,9 @@ impl Simulation {
             Some(Action::Dig(block)) => self.dig(index, block, digging),
             Some(Action::Place(place)) => self.place(index, place),
             Some(Action::Craft(craft)) => self.craft(index, craft),
+            Some(Action::OpenStorage(block)) => self.open_storage(index, block),
+            Some(Action::MoveItems(items)) => self.move_items(index, items),
+            Some(Action::CloseStorage(_)) => self.players[index].open_storage = None,
             None => {}
         }
     }
@@ -409,7 +422,8 @@ impl Simulation {
         let player = &mut self.players[index];
         if steps < player.inventory.dig_steps(&self.catalog, dig) {
             player.digging = Some(Digging { block: pos, steps });
-        } else if player.inventory.add(&dig.gives).is_ok() {
+        } else if !self.storages.contains_key(&pos) && player.inventory.add(&dig.gives).is_ok() {
+            // What is in a block would be lost, also if it is no storage any more.
             player.needs_inventory = true;
             self.change_block(pos, AIR);
         }
@@ -456,6 +470,81 @@ impl Simulation {
         }
     }
 
+    fn open_storage(&mut self, index: usize, block: BlockPosition) {
+        let player = &self.players[index];
+        let target = self.target(player).map(|target| target.block);
+        let Some(pos) = target.filter(|&pos| block_pos(block) == Some(pos)) else {
+            return;
+        };
+        if self.contents(pos).is_some() {
+            let player = &mut self.players[index];
+            player.open_storage = Some(pos);
+            player.needs_storage = true;
+        }
+    }
+
+    /// Everything in a storage with room up to its limit, or `None` if there is no storage.
+    fn contents(&self, pos: BlockPos) -> Option<Inventory> {
+        let limit = self.rules.storage_limit(self.world.block(pos)?)?;
+        let contents = self.storages.get(&pos).cloned();
+        Some(contents.unwrap_or(Inventory::new(limit)).with_limit(limit))
+    }
+
+    /// The storage that a player has open, if it is still there and in reach.
+    fn usable_storage(&self, player: &Player) -> Option<(BlockPos, Inventory)> {
+        let eye = self.movement.eye(player.body.position);
+        let pos = (player.open_storage).filter(|&pos| self.rules.reaches(eye, pos))?;
+        Some((pos, self.contents(pos)?))
+    }
+
+    fn move_items(&mut self, index: usize, items: MoveItems) {
+        let MoveItems {
+            storage,
+            item,
+            count,
+            put_in,
+        } = items;
+        let Some((pos, mut contents)) = self.usable_storage(&self.players[index]) else {
+            return;
+        };
+        if storage.and_then(block_pos) != Some(pos) {
+            return;
+        }
+        let id = u16::try_from(item).ok().and_then(|n| self.numbers.id(n));
+        let (Some(id), Some(count)) = (id, NonZeroU32::new(count)) else {
+            return;
+        };
+        let player = &mut self.players[index];
+        let moved = if put_in {
+            player.inventory.move_to(&mut contents, id, count)
+        } else {
+            contents.move_to(&mut player.inventory, id, count)
+        };
+        if moved.is_err() {
+            return;
+        }
+        player.needs_inventory = true;
+        if contents.total() == 0 {
+            self.storages.remove(&pos);
+        } else {
+            self.storages.insert(pos, contents);
+        }
+        self.unsaved_storages.add(pos);
+        for player in &mut self.players {
+            player.needs_storage |= player.open_storage == Some(pos);
+        }
+    }
+
+    /// Closes the storages that players can no longer use.
+    fn close_storages(&mut self) {
+        for index in 0..self.players.len() {
+            let player = &self.players[index];
+            if player.open_storage.is_some() && self.usable_storage(player).is_none() {
+                self.players[index].lose_storage();
+            }
+        }
+    }
+
     /// Changes a block that is loaded, for everyone who has its column.
     fn change_block(&mut self, pos: BlockPos, block: u16) {
         let changed = self.world.set_block(pos, block);
@@ -464,6 +553,9 @@ impl Simulation {
         for player in &mut self.players {
             // Even if the next block there is of the same kind, it is a new one.
             player.digging.take_if(|digging| digging.block == pos);
+            if player.open_storage == Some(pos) {
+                player.lose_storage();
+            }
             // Those who get the column later get it with the change.
             if player.columns.contains(&column) {
                 player.changed.insert(pos, block);
@@ -480,6 +572,20 @@ impl Simulation {
             let message = encode(server_message::Message::Inventory(inventory));
             let player = &mut self.players[index];
             player.needs_inventory = player.outbound.try_send(message).is_err();
+        }
+        // First, because the player can have opened it again.
+        self.players[index].send_lost_storage();
+        let player = &self.players[index];
+        if player.needs_storage
+            && let Some(pos) = player.open_storage
+        {
+            let contents = self.contents(pos).expect("an open storage is there");
+            let message = encode(server_message::Message::StorageContents(StorageContents {
+                position: Some(position(pos)),
+                contents: Some(self.inventory_message(&contents)),
+            }));
+            let player = &mut self.players[index];
+            player.needs_storage = player.outbound.try_send(message).is_err();
         }
     }
 
@@ -501,6 +607,7 @@ impl Simulation {
         if let Some(written) = saver.finished() {
             self.world.unsaved.finish_writing(written);
             self.unsaved_players.finish_writing(written);
+            self.unsaved_storages.finish_writing(written);
         }
         if saver.is_writing() || self.steps < self.next_save {
             return;
@@ -527,6 +634,12 @@ impl Simulation {
             players: (self.unsaved_players.start_writing())
                 .map(|name| (name.clone(), self.known[name].clone()))
                 .collect(),
+            storages: (self.unsaved_storages.start_writing())
+                .map(|&pos| {
+                    let contents = self.storages.get(&pos).cloned();
+                    (pos, contents.unwrap_or(Inventory::new(0)))
+                })
+                .collect(),
         }
     }
 
@@ -545,6 +658,7 @@ impl Simulation {
         let written = saver.wait().is_ok();
         self.world.unsaved.finish_writing(written);
         self.unsaved_players.finish_writing(written);
+        self.unsaved_storages.finish_writing(written);
         // This also tries again what failed.
         let changes = self.start_writing();
         if !changes.is_empty() {
@@ -685,6 +799,12 @@ struct Player {
     changed: BTreeMap<BlockPos, u16>,
     /// The player does not know the newest inventory.
     needs_inventory: bool,
+    /// The player gets its contents after each change.
+    open_storage: Option<BlockPos>,
+    /// The player does not know the newest contents of the open storage.
+    needs_storage: bool,
+    /// The storage that was closed for the player, who was not told yet.
+    lost_storage: Option<BlockPos>,
     /// What the player was not told yet about the last move. If moves follow each other faster
     /// than answers can be sent, only the newest gets one.
     move_answer: Option<MoveAnswer>,
@@ -730,6 +850,9 @@ impl Player {
             columns: HashSet::new(),
             changed: BTreeMap::new(),
             needs_inventory: false,
+            open_storage: None,
+            needs_storage: false,
+            lost_storage: None,
             move_answer: None,
         }
     }
@@ -816,7 +939,11 @@ impl Player {
 
     /// Whether something changed that the player was not told yet.
     fn lacks_changes(&self) -> bool {
-        self.needs_inventory || !self.changed.is_empty() || self.move_answer.is_some()
+        self.needs_inventory
+            || !self.changed.is_empty()
+            || (self.needs_storage && self.open_storage.is_some())
+            || self.lost_storage.is_some()
+            || self.move_answer.is_some()
     }
 
     /// Sends the blocks that changed, as far as the queue has room.
@@ -835,6 +962,22 @@ impl Player {
             }
             for _ in 0..sent {
                 self.changed.pop_first();
+            }
+        }
+    }
+
+    /// Closes the open storage, which the player did not ask for.
+    fn lose_storage(&mut self) {
+        self.lost_storage = self.open_storage.take();
+    }
+
+    fn send_lost_storage(&mut self) {
+        if let Some(pos) = self.lost_storage {
+            let message = server_message::Message::StorageClosed(StorageClosed {
+                position: Some(position(pos)),
+            });
+            if self.outbound.try_send(encode(message)).is_ok() {
+                self.lost_storage = None;
             }
         }
     }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use game_core::chunk::Chunk;
 use game_core::inventory::Inventory;
-use game_core::position::{ChunkPos, LocalPos};
+use game_core::position::{BlockPos, ChunkPos, LocalPos};
 use game_server::WorldFile;
 use game_server::saving::{Changes, PlayerState, Saver};
 use rusqlite::Connection;
@@ -26,7 +26,7 @@ fn corner() -> LocalPos {
 }
 
 /// Does nothing in a normal run. The test below runs it in another process and kills that. It
-/// saves chunks and players that all hold the same count, and tells which counts are saved.
+/// saves chunks, players and storages that all hold the same count, and tells which counts are saved.
 #[test]
 fn save_until_killed() {
     let Some(path) = std::env::var_os(WORLD) else {
@@ -38,18 +38,16 @@ fn save_until_killed() {
     for count in first..=u16::MAX {
         let mut chunk = Chunk::default();
         chunk.set(corner(), count);
+        // The number of kinds changes too.
+        let items = ["wood", "stone", "ore"][..1 + usize::from(count % 3)]
+            .iter()
+            .map(|id| ((*id).to_owned(), count.into()));
+        let items = Inventory::with_items(u32::MAX, items).unwrap();
         let player = PlayerState {
             position: [count.into(); 3],
             yaw: 0.0,
             pitch: 0.0,
-            // The number of kinds changes too.
-            inventory: Inventory::with_items(
-                u32::MAX,
-                ["wood", "stone", "ore"][..1 + usize::from(count % 3)]
-                    .iter()
-                    .map(|id| ((*id).to_owned(), count.into())),
-            )
-            .unwrap(),
+            inventory: items.clone(),
         };
         saver.write(Changes {
             chunks: (0..4)
@@ -58,6 +56,7 @@ fn save_until_killed() {
             players: ["Ann", "Ben"]
                 .map(|name| (name.to_owned(), player.clone()))
                 .into(),
+            storages: vec![(BlockPos::new(96, 0, 96).unwrap(), items)],
         });
         saver.wait().unwrap();
         println!("\n{count}");
@@ -83,11 +82,12 @@ fn saved_count(path: &Path) -> u16 {
         return 0;
     }
     assert_eq!(counts.len(), 6);
-    let mut carried = file.prepare("SELECT count FROM inventories").unwrap();
+    let all = "SELECT count FROM inventories UNION ALL SELECT count FROM storages";
+    let mut carried = file.prepare(all).unwrap();
     let carried = carried.query_map([], |row| row.get::<_, u16>(0)).unwrap();
     counts.extend(carried.map(|count| count.unwrap()));
     let kinds = 1 + usize::from(counts[0] % 3);
-    assert_eq!(counts, vec![counts[0]; 6 + 2 * kinds]);
+    assert_eq!(counts, vec![counts[0]; 6 + 3 * kinds]);
     counts[0]
 }
 

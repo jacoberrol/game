@@ -75,6 +75,45 @@ fn adds_and_takes_everything_or_nothing() {
 }
 
 #[test]
+fn moves_everything_or_nothing_between_two() {
+    let mut bag = inventory(10, &[("a", 6), ("b", 2)]);
+    let mut chest = inventory(5, &[("a", 1)]);
+    assert_eq!((bag.room(), chest.room()), (2, 4));
+
+    let before = (bag.clone(), chest.clone());
+    for (item, count, error) in [
+        ("a", 5, Err(InventoryError::Full)),
+        ("a", 7, missing("a")),
+        ("a", u32::MAX, missing("a")),
+        ("b", 3, missing("b")),
+        ("c", 1, missing("c")),
+    ] {
+        assert_eq!(bag.move_to(&mut chest, item, times(count)), error);
+        assert_eq!((&bag, &chest), (&before.0, &before.1), "{item} {count}");
+    }
+
+    bag.move_to(&mut chest, "a", times(4)).unwrap();
+    assert_eq!(bag.counts().collect::<Vec<_>>(), [("a", 2), ("b", 2)]);
+    assert_eq!(chest.counts().collect::<Vec<_>>(), [("a", 5)]);
+    assert_eq!((bag.total(), chest.total(), chest.room()), (4, 5, 0));
+    // The last ones too.
+    chest.move_to(&mut bag, "a", times(5)).unwrap();
+    assert_eq!(chest, Inventory::new(5));
+}
+
+#[test]
+fn a_lower_limit_keeps_everything() {
+    let mut chest = inventory(10, &[("a", 8)]).with_limit(5);
+    assert_eq!((chest.total(), chest.limit(), chest.room()), (8, 5, 0));
+    let mut bag = inventory(10, &[("a", 1)]);
+    let full = Err(InventoryError::Full);
+    assert_eq!(bag.move_to(&mut chest, "a", ONCE), full);
+    chest.move_to(&mut bag, "a", times(4)).unwrap();
+    bag.move_to(&mut chest, "a", ONCE).unwrap();
+    assert_eq!((chest.total(), bag.total()), (5, 4));
+}
+
+#[test]
 fn counts_never_overflow() {
     let mut bag = inventory(u32::MAX, &[("a", u32::MAX - 1)]);
     let before = bag.clone();

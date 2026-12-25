@@ -26,6 +26,7 @@ pub struct Item {
     /// How many blocks far it shines when it is placed, from 1 to [`MAX_LIGHT`].
     pub light: Option<u8>,
     pub tool: Option<Tool>,
+    pub storage: Option<Storage>,
     /// What it sounds like. Without one, it sounds like the default.
     pub material: Option<Material>,
 }
@@ -63,6 +64,14 @@ impl Material {
 pub struct Tool {
     /// How many times as fast as by hand, from 1 to 100.
     pub speed: f64,
+}
+
+/// Behavior of a block that players can put items into.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Storage {
+    /// The most items in one block, all kinds together, from 1 to 1,000,000.
+    pub limit: u32,
 }
 
 /// How many of each item, by item ID.
@@ -285,6 +294,7 @@ impl Catalog {
         catalog.check_digging()?;
         catalog.check_tools()?;
         catalog.check_lights()?;
+        catalog.check_storages()?;
         catalog.check_references()?;
         catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
@@ -343,6 +353,26 @@ impl Catalog {
             }),
             None => Ok(()),
         }
+    }
+
+    fn check_storages(&self) -> Result<(), CatalogError> {
+        for item in &self.items {
+            let Some(storage) = &item.storage else {
+                continue;
+            };
+            let problem = if item.block.is_none() {
+                "only a block can be a storage"
+            } else if !(1..=1_000_000).contains(&storage.limit) {
+                "limit must be from 1 to 1000000"
+            } else {
+                continue;
+            };
+            return Err(CatalogError::Storage {
+                item: item.id.clone(),
+                problem,
+            });
+        }
+        Ok(())
     }
 
     fn check_references(&self) -> Result<(), CatalogError> {
@@ -434,6 +464,11 @@ pub enum CatalogError {
     /// It shines too far, or not at all.
     Light {
         item: String,
+        },
+    /// An item cannot be a storage, or not with this limit.
+    Storage {
+        item: String,
+        problem: &'static str,
     },
     UnknownItem {
         output: String,
@@ -466,6 +501,9 @@ impl fmt::Display for CatalogError {
                     f,
                     "invalid light of \"{item}\": it must be from 1 to {MAX_LIGHT}"
                 )
+            }
+            Self::Storage { item, problem } => {
+                write!(f, "invalid storage \"{item}\": {problem}")
             }
             Self::UnknownItem { output, item } => {
                 write!(

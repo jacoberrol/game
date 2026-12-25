@@ -3,6 +3,7 @@
 # `retired = true` instead of deleting it.
 # `block.dig` has the seconds it takes to dig by hand and what that gives. A block without it
 # cannot be dug.
+# `storage` lets players put items into a block. Its limit counts all kinds together.
 # `material` is what an item sounds like: earth, stone, wood, metal, glass, cloth or leaves.
 
 # Raw resources
@@ -343,6 +344,7 @@ name = "Storage"
 category = "machines"
 texture = "storage"
 material = "wood"
+storage = { limit = 5000 }
 block.solid = true
 block.dig = { seconds = 1.0, gives = { storage = 1 } }
 [item.block.look]

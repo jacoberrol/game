@@ -1,4 +1,4 @@
-//! What a player carries, and crafting from it.
+//! What a player carries or a block stores, and crafting from it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -65,6 +65,31 @@ impl Inventory {
     /// The most items it can hold, unless it was loaded with more.
     pub fn limit(&self) -> u32 {
         self.limit
+    }
+
+    /// How many more items fit.
+    pub fn room(&self) -> u32 {
+        self.limit.saturating_sub(self.total)
+    }
+
+    /// The same items with another limit. All of them stay, even if they are above it.
+    pub fn with_limit(self, limit: u32) -> Self {
+        Self { limit, ..self }
+    }
+
+    /// Moves items of one kind to another inventory: all of them, or none after an error.
+    pub fn move_to(
+        &mut self,
+        other: &mut Self,
+        item: &str,
+        count: NonZeroU32,
+    ) -> Result<(), InventoryError> {
+        let items = ItemCounts::from([(item.to_owned(), count)]);
+        let mut left = self.clone();
+        left.take(&items)?;
+        other.add(&items)?;
+        *self = left;
+        Ok(())
     }
 
     /// Takes the inputs of a recipe this many times and adds as much of its output. The inputs

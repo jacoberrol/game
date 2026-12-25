@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::inventory::Inventory;
-use game_core::position::ChunkPos;
+use game_core::position::{BlockPos, ChunkPos};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
@@ -58,6 +58,16 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (player, item)
     ) STRICT, WITHOUT ROWID;
 ",
+    "
+    CREATE TABLE storages (
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        item INTEGER NOT NULL,
+        count INTEGER NOT NULL CHECK (count > 0),
+        PRIMARY KEY (x, y, z, item)
+    ) STRICT, WITHOUT ROWID;
+",
 ];
 
 /// Marks the file as a world of this game. Spells "game".
@@ -86,11 +96,13 @@ pub struct PlayerState {
 pub struct Changes {
     pub chunks: Vec<(ChunkPos, Chunk)>,
     pub players: Vec<(String, PlayerState)>,
+    /// Everything in these storage blocks, which can be nothing.
+    pub storages: Vec<(BlockPos, Inventory)>,
 }
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.players.is_empty()
+        self.chunks.is_empty() && self.players.is_empty() && self.storages.is_empty()
     }
 }
 
@@ -143,6 +155,8 @@ pub struct WorldFile {
     pub(crate) seed: u64,
     pub(crate) numbers: ItemNumbers,
     pub(crate) players: HashMap<String, PlayerState>,
+    /// What is in storage blocks, without the empty ones. The limit is not known here.
+    pub(crate) storages: HashMap<BlockPos, Inventory>,
     /// One for each generator thread.
     pub(crate) readers: Vec<Connection>,
     pub writer: Writer,
@@ -183,13 +197,34 @@ impl Writer {
                          SELECT ?, number, ? FROM items WHERE id = ?",
                     )?
                     .execute(params![name, count, item])?;
-                // Without a number, the item would be lost.
-                if added != 1 {
-                    return Err(rusqlite::Error::StatementChangedRows(added));
-                }
+                check_added(added)?;
+            }
+        }
+        for (pos, contents) in &changes.storages {
+            let (x, y, z) = (pos.x(), pos.y(), pos.z());
+            transaction
+                .prepare_cached("DELETE FROM storages WHERE x = ? AND y = ? AND z = ?")?
+                .execute([x, y, z])?;
+            for (item, count) in contents.counts() {
+                let added = transaction
+                    .prepare_cached(
+                        "INSERT INTO storages (x, y, z, item, count)
+                         SELECT ?, ?, ?, number, ? FROM items WHERE id = ?",
+                    )?
+                    .execute(params![x, y, z, count, item])?;
+                check_added(added)?;
             }
         }
         transaction.commit()
+    }
+}
+
+/// Without a number, an item would be lost.
+fn check_added(rows: usize) -> rusqlite::Result<()> {
+    if rows == 1 {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::StatementChangedRows(rows))
     }
 }
 
@@ -257,6 +292,7 @@ impl WorldFile {
         let seed = load_seed(&transaction, version == 0, seed)?;
         let numbers = load_numbers(&transaction, &items)?;
         let players = load_players(&transaction, &numbers)?;
+        let storages = load_storages(&transaction, &numbers)?;
         transaction.commit()?;
 
         let readers = (0..GENERATOR_THREADS)
@@ -267,6 +303,7 @@ impl WorldFile {
             seed,
             numbers,
             players,
+            storages,
             readers,
             writer: Writer {
                 path,
@@ -417,6 +454,30 @@ fn load_players(
         .collect()
 }
 
+fn load_storages(
+    transaction: &Transaction,
+    numbers: &ItemNumbers,
+) -> Result<HashMap<BlockPos, Inventory>, Error> {
+    let mut stored: HashMap<BlockPos, Vec<(String, u32)>> = HashMap::new();
+    let mut statement = transaction.prepare("SELECT x, y, z, item, count FROM storages")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let pos = BlockPos::new(row.get(0)?, row.get(1)?, row.get(2)?);
+        let pos = pos.ok_or("it is damaged: a storage is outside the world")?;
+        let item = numbers.id(row.get(3)?);
+        let item = item.ok_or("it is damaged: a storage has an unknown item")?;
+        let items = stored.entry(pos).or_default();
+        items.push((item.to_owned(), row.get(4)?));
+    }
+    (stored.into_iter())
+        .map(|(pos, items)| {
+            let contents = Inventory::with_items(0, items);
+            let contents = contents.ok_or("it is damaged: a storage has too many items")?;
+            Ok((pos, contents))
+        })
+        .collect()
+}
+
 fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let reader = Connection::open_with_flags(path, flags)?;
@@ -558,8 +619,9 @@ mod tests {
     /// A world as version 1 of the format saved it. Never change it, so that later versions are
     /// tested with it.
     const VERSION_1: &str = include_str!("../tests/worlds/version-1.sql");
-    /// The same for version 2.
+    /// The same for later versions.
     const VERSION_2: &str = include_str!("../tests/worlds/version-2.sql");
+    const VERSION_3: &str = include_str!("../tests/worlds/version-3.sql");
 
     fn catalog(ids: &[&str]) -> CatalogText {
         let item = |id| {
@@ -673,12 +735,74 @@ mod tests {
 
         assert_eq!(
             files(&folder),
-            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+            [
+                "world.db",
+                "world.db-shm",
+                "world.db-wal",
+                "world.db.lock",
+                "world.db.v2-backup"
+            ]
         );
+        // Storage blocks from before are empty.
+        assert_eq!(world.storages, HashMap::new());
         let carried = |name| world.players[name].inventory.counts().collect::<Vec<_>>();
         // More than anyone can carry now, and an item that has left the catalog.
         assert_eq!(carried("Ann"), [("gone", 7), ("wood", 5000)]);
         assert_eq!(carried("Ben"), []);
+    }
+
+    #[test]
+    fn a_world_of_version_3_opens_with_everything_that_is_stored() {
+        let (folder, path) = world_from(VERSION_3);
+
+        let world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(
+            files(&folder),
+            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+        );
+        let carried = &world.players["Ann"].inventory;
+        assert_eq!(
+            carried.counts().collect::<Vec<_>>(),
+            [("gone", 7), ("wood", 5000)]
+        );
+        let stored = |x, y, z| {
+            let contents = &world.storages[&BlockPos::new(x, y, z).unwrap()];
+            contents.counts().collect::<Vec<_>>()
+        };
+        assert_eq!(world.storages.len(), 2);
+        assert_eq!(stored(993, 32, 1024), [("gone", 9000), ("stone", 12)]);
+        assert_eq!(stored(0, 127, 2047), [("wood", 1)]);
+    }
+
+    #[test]
+    fn stored_items_without_a_number_or_a_place_are_an_error() {
+        for (row, reason) in [
+            ("1, 1, 1, 99, 1", "unknown item"),
+            ("1, 1, -1, 1, 1", "outside the world"),
+            ("993, 32, 1024, 2, 4294967295", "too many items"),
+        ] {
+            let sql = format!("{VERSION_3}; INSERT INTO storages VALUES ({row})");
+            let (_folder, path) = world_from(&sql);
+            let error = error(WorldFile::open(&path, None));
+            assert!(error.contains(reason), "{error}");
+        }
+
+        let (_folder, path) = world_from(VERSION_3);
+        let mut world = WorldFile::open(&path, None).unwrap();
+        let before = world.storages.clone();
+        let items = [("wood".to_owned(), 1), ("nobody knows".to_owned(), 1)];
+        let contents = Inventory::with_items(10, items).unwrap();
+        let storages = (before.keys())
+            .map(|&pos| (pos, contents.clone()))
+            .collect();
+        let changes = Changes {
+            storages,
+            ..Changes::default()
+        };
+        world.writer.write(&changes).unwrap_err();
+        drop(world);
+        assert_eq!(WorldFile::open(&path, None).unwrap().storages, before);
     }
 
     #[test]
@@ -694,8 +818,11 @@ mod tests {
         let items = [("wood".to_owned(), 1), ("nobody knows".to_owned(), 1)];
         player.inventory = Inventory::with_items(10, items).unwrap();
         let players = vec![("Ann".to_owned(), player)];
-        let chunks = Vec::new();
-        (world.writer.write(&Changes { chunks, players })).unwrap_err();
+        let changes = Changes {
+            players,
+            ..Changes::default()
+        };
+        world.writer.write(&changes).unwrap_err();
         drop(world);
         let world = WorldFile::open(&path, None).unwrap();
         assert_eq!(world.players["Ann"].inventory.count("wood"), 5000);
@@ -709,6 +836,7 @@ mod tests {
         let newer = [
             MIGRATIONS[0],
             MIGRATIONS[1],
+            MIGRATIONS[2],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
         let open = |seed| WorldFile::open_with(&path, seed, catalog(&["stone"]), &newer);
@@ -736,6 +864,7 @@ mod tests {
         let broken = [
             MIGRATIONS[0],
             MIGRATIONS[1],
+            MIGRATIONS[2],
             "DROP TABLE players; DROP TABLE missing",
         ];
 
