@@ -1,5 +1,6 @@
 //! The game client.
 
+mod bar;
 mod body;
 mod camera;
 mod decorations;

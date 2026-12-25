@@ -10,18 +10,19 @@ use std::time::Duration;
 use game_core::building::{self, BlockRules};
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::clock::{self, Clock, Date};
+use game_core::inventory::Inventory;
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3};
 use serde::Deserialize;
 
+use crate::bar::Bar;
 use crate::camera::Camera;
 use crate::figure::Figure;
-use crate::hud::{Hud, Slot};
-use crate::icons;
+use crate::hud::Hud;
+use crate::icons::Icons;
 use crate::light::Daylight;
-use crate::mesh::Shape;
 use crate::overlay::{self, Contents, Name};
 use crate::people::PEOPLE;
 use crate::pose::Walk;
@@ -107,9 +108,6 @@ pub struct Options {
     /// Show what a player sees while building, with a block that is dug this far, from 0 to 1
     #[arg(long, value_name = "PART", requires = "screenshot")]
     building: Option<f32>,
-    /// Show the outline of the block looked at as a whole line, not as pen strokes
-    #[arg(long, requires = "building")]
-    solid_outline: bool,
     /// Look from this place while building, such as 1004.6,61.7,1061.2
     #[arg(
         long,
@@ -119,6 +117,11 @@ pub struct Options {
         num_args = 1
     )]
     from: Option<Vec<f32>>,
+    /// How many pixels each point of the overlay has, as on a screen with small pixels. The
+    /// picture stays as large, so more also shows a smaller window
+    #[arg(long, value_name = "PIXELS", requires = "screenshot", default_value_t = 1.0,
+        value_parser = parse_scale)]
+    scale: f32,
     /// Draw a series of 60 files, with their number in the name
     #[arg(long, requires = "screenshot")]
     motion: Option<Motion>,
@@ -141,6 +144,13 @@ fn parse_look(text: &str) -> Result<f32, &'static str> {
         .ok()
         .filter(|degrees: &f32| degrees.is_finite());
     degrees.ok_or("must be a number")
+}
+
+fn parse_scale(text: &str) -> Result<f32, &'static str> {
+    let scale = text.parse().ok();
+    scale
+        .filter(|scale| (0.5..=8.0).contains(scale))
+        .ok_or("must be from 0.5 to 8")
 }
 
 /// Returns the part of the day since midnight.
@@ -217,6 +227,8 @@ struct Studio {
     /// Shown above the players, if any.
     name: Option<&'static str>,
     hud: Option<Hud>,
+    /// Pixels for each point of the overlay.
+    scale: f32,
 }
 
 impl Studio {
@@ -331,39 +343,26 @@ impl Studio {
         scene.start_world(&gpu, &world.materials);
         let mut overlay =
             egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default());
-        let hud = options.building.map(|progress| {
-            let rules = building::Settings::parse(BUILDING)
-                .map(|settings| BlockRules::new(settings, &catalog, &numbers));
+        let mut hud = None;
+        if let Some(progress) = options.building {
+            let settings = building::Settings::parse(BUILDING)?;
+            let rules = BlockRules::new(settings, &catalog, &numbers);
             let eye = camera.position.as_dvec3().to_array();
-            let look = |rules: BlockRules| {
-                let (yaw, pitch) = (camera.yaw.into(), camera.pitch.into());
-                rules.find_target(eye, yaw, pitch, |pos| terrain.block(pos))
-            };
-            let target = rules.ok().and_then(look);
-            scene.highlighted = target.map(|target| {
-                let pos = target.block;
-                let shape = terrain.block(pos).and_then(|block| terrain.shape(block));
-                let is_cube = matches!(shape, Some(Shape::Cube | Shape::Pane));
-                Highlight {
-                    block: Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32),
-                    cracks: if is_cube { progress } else { 0.0 },
-                    lift: if is_cube { 0.0 } else { 0.6 },
-                    dashed: if options.solid_outline { 0.0 } else { 1.0 },
-                }
-            });
+            let (yaw, pitch) = (camera.yaw.into(), camera.pitch.into());
+            let target = rules.find_target(eye, yaw, pitch, |pos| terrain.block(pos));
+            scene.highlighted =
+                target.map(|target| Highlight::new(&terrain, target.block, progress));
+            let icons = Icons::new(&gpu, &scene, &mut overlay, &catalog);
             // Nothing is dug where nothing is looked at.
-            let progress = target.map_or(0.0, |_| progress);
-            sample_hud(
-                &catalog,
-                &icons::draw(&gpu, &mut overlay, &catalog),
-                progress,
-            )
-        });
+            let progress = target.and((progress > 0.0).then_some(progress));
+            hud = Some(sample_hud(&catalog, &icons, progress));
+        }
         Ok(Self {
             scene,
             context: egui::Context::default(),
             overlay,
             hud,
+            scale: options.scale,
             gpu,
             target,
             pixels,
@@ -409,17 +408,20 @@ impl Studio {
             &Daylight::at(&self.clock),
             players,
         );
-        let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32);
+        let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32) / self.scale;
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(input.viewport_id).or_default();
+        viewport.native_pixels_per_point = Some(self.scale);
         overlay::draw(
             &self.context,
             &mut self.overlay,
             gpu,
             &mut encoder,
             target,
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
-                ..Default::default()
-            },
+            input,
             &Contents {
                 camera,
                 status: Vec::new(),
@@ -451,27 +453,19 @@ impl Studio {
     }
 }
 
-/// Some made-up items: a few of what is dug, and all that is built with.
-fn sample_hud(catalog: &Catalog, icons: &[egui::TextureId], progress: f32) -> Hud {
-    let counts = [64, 7, 120, 23, 5, 212, 48, 16, 9];
-    let items = || catalog.items().iter().zip(icons);
-    let raw = items().filter(|(item, _)| item.raw);
-    let built = items().filter(|(item, _)| {
+/// A bar full of made-up counts of what can be placed and got back.
+fn sample_hud(catalog: &Catalog, icons: &Icons, progress: Option<f32>) -> Hud {
+    let counts = [64, 7, 120, 23, 5, 212, 48, 16, 999];
+    let built = catalog.items().iter().filter(|item| {
         (item.block.as_ref().and_then(|block| block.dig.as_ref()))
             .is_some_and(|dig| dig.gives.contains_key(&item.id))
     });
-    let slots = built.take(6).chain(raw.take(3)).zip(counts);
-    Hud {
-        items: slots
-            .map(|((item, icon), count)| Slot {
-                name: item.name.clone(),
-                count,
-                icon: *icon,
-            })
-            .collect(),
-        chosen: 2,
-        progress: (progress > 0.0).then_some(progress),
-    }
+    let items = built.map(|item| item.id.clone()).zip(counts);
+    let inventory = Inventory::with_items(u32::MAX, items).expect("the counts are small");
+    let mut bar = Bar::default();
+    bar.update(catalog, &inventory);
+    bar.choose(2);
+    Hud::new(&bar, icons, catalog, &inventory, progress)
 }
 
 /// Twelve people on three steps: from the front, the side and the back.
@@ -625,6 +619,90 @@ mod tests {
         for scene in [CLOSE_SCENE, LINE_UP] {
             let blocks = BuiltScene::parse(scene).unwrap().blocks(&numbers);
             assert!(blocks.unwrap().values().any(|block| *block != AIR));
+        }
+    }
+
+    /// How long a changed block takes to appear with 120 frames a second, and how long the frames
+    /// work on it. The frames are not drawn.
+    /// Run it alone, with `cargo test -p game-client -- --ignored --nocapture change_times`.
+    #[test]
+    #[ignore = "measures how fast changes appear, and needs a graphics device"]
+    fn change_times() {
+        use clap::Parser;
+        use std::time::Instant;
+
+        #[derive(Parser)]
+        struct Args {
+            #[arg(long)]
+            screenshot: bool,
+            #[command(flatten)]
+            options: Options,
+        }
+        let args = Args::parse_from(["test", "--screenshot", "--eye"]);
+        let mut studio = Studio::new(&args.options).unwrap();
+        studio.draw().unwrap();
+        let near = studio.camera.position.floor().as_ivec3();
+        // The highest block at places around, which are ground and tree tops.
+        let mut places = Vec::new();
+        for (x, z) in (-24..24).flat_map(|x| (-24..24).map(move |z| (near.x + x, near.z + z))) {
+            let top = (0..WORLD_HEIGHT as i32).rev().find_map(|y| {
+                let pos = BlockPos::new(x, y, z)?;
+                let block = studio.terrain.block(pos).filter(|block| *block != AIR)?;
+                Some((pos, block))
+            });
+            places.extend(top);
+        }
+        let at_border = |(pos, _): &(BlockPos, u16)| {
+            [pos.x(), pos.z()]
+                .iter()
+                .all(|at| matches!(at % CHUNK_SIZE, 0 | 31))
+        };
+        let is_leaf = |(_, block): &(BlockPos, u16)| {
+            studio.terrain.shape(*block) == Some(crate::mesh::Shape::Clump)
+        };
+        let (leaves, ground): (Vec<_>, Vec<_>) = places.iter().copied().partition(is_leaf);
+        let corners: Vec<_> = places.iter().copied().filter(at_border).collect();
+        let frame = Duration::from_secs(1) / 120;
+        for (name, places) in [("ground", ground), ("leaves", leaves), ("corners", corners)] {
+            let (mut shown, mut updates) = (Vec::new(), Vec::new());
+            let step = (places.len() / 50).max(1);
+            for &(pos, block) in places.iter().step_by(step).cycle().take(100) {
+                let new = if studio.terrain.block(pos) == Some(AIR) {
+                    block
+                } else {
+                    AIR
+                };
+                let start = Instant::now();
+                studio.terrain.set_block(pos, new);
+                loop {
+                    let update = Instant::now();
+                    let Studio {
+                        gpu,
+                        terrain,
+                        camera,
+                        scene,
+                        ..
+                    } = &mut studio;
+                    scene.update(gpu, terrain, camera, 512 * 1024);
+                    gpu.queue.submit([]);
+                    updates.push(update.elapsed());
+                    if terrain.is_complete() {
+                        break;
+                    }
+                    std::thread::sleep(frame.saturating_sub(update.elapsed()));
+                }
+                shown.push(start.elapsed());
+            }
+            let show = |what: &str, mut times: Vec<Duration>| {
+                times.sort_unstable();
+                println!(
+                    "{name}: {what} median {:?}, worst {:?}",
+                    times[times.len() / 2],
+                    times[times.len() - 1]
+                );
+            };
+            show("until all is new", shown);
+            show("work in a frame", updates);
         }
     }
 }

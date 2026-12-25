@@ -4,12 +4,14 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use game_core::building::BlockRules;
+use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::Inventory;
 use game_core::movement::{Input, Settings, SolidBlocks};
 use game_core::position::BlockPos;
+use game_proto::input::Action;
+use game_proto::{BlockPosition, Place};
 use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
@@ -55,22 +57,35 @@ pub struct Game {
     pub movement: Settings,
     solid: SolidBlocks,
     /// What can be dug and placed, as the server decides it.
-    #[expect(dead_code, reason = "the controls for digging and placing use it")]
     pub rules: BlockRules,
-    #[expect(dead_code, reason = "the controls for digging and placing use it")]
     pub catalog: Catalog,
-    #[expect(dead_code, reason = "the controls for digging and placing use it")]
     pub numbers: ItemNumbers,
     /// What the player carries, as the server last said.
     pub inventory: Inventory,
     clock: ServerClock,
     prediction: Prediction,
+    digging: Option<Digging>,
     others: Players,
     names: HashMap<u32, String>,
     inputs: UnboundedSender<game_proto::Input>,
     /// How far off the prediction was at each update, in blocks.
     #[cfg(test)]
     corrections: Vec<f64>,
+}
+
+/// What the player does besides moving.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hands {
+    pub dig: bool,
+    /// The number of the item to place once.
+    pub place: Option<u16>,
+}
+
+/// What the player digs. Only the server decides when it is gone.
+struct Digging {
+    block: BlockPos,
+    /// The number of the first input that dug it.
+    first: u64,
 }
 
 /// Something to tell the player about the connection.
@@ -177,12 +192,13 @@ impl Session {
     }
 
     /// Moves the player by the ticks that are due. Returns whether there were any.
-    pub fn tick(&mut self, now: Instant, input: Input) -> bool {
+    pub fn tick(&mut self, now: Instant, input: Input, mut hands: Hands) -> bool {
         let due = self.clock.take_due(now);
         if let Some(game) = &mut self.game {
             let playing = matches!(self.status, Status::Playing);
             for _ in 0..due {
-                game.tick(playing, input);
+                game.tick(playing, input, hands);
+                hands.place = None;
             }
         }
         due > 0
@@ -193,6 +209,17 @@ impl Session {
         let game = self.game.as_ref()?;
         let feet = game.prediction.view(&self.clock, now);
         Some((feet + DVec3::Y * game.movement.eye_height()).as_vec3())
+    }
+
+    /// The block that the player digs, and how far that is, from 0 to 1.
+    pub fn digging(&self, now: Instant) -> Option<(BlockPos, f32)> {
+        let game = self.game.as_ref()?;
+        let Digging { block, first } = game.digging.as_ref()?;
+        // After a refusal, the first one may still have to come.
+        let sent = game.prediction.last_number().saturating_sub(*first);
+        let steps = sent as f64 + self.clock.progress(now);
+        let part = steps / f64::from(game.dig_steps(*block)?);
+        Some((*block, part.min(1.0) as f32))
     }
 
     /// What to show over the view, or `None` while playing.
@@ -246,6 +273,7 @@ impl Game {
             inventory: joined.inventory,
             clock: joined.clock,
             prediction: Prediction::new(joined.spawn, Instant::now()),
+            digging: None,
             others: Players::default(),
             names: HashMap::new(),
             inputs: joined.inputs,
@@ -266,6 +294,8 @@ impl Game {
             }
             Event::ChangedBlocks(blocks) => {
                 for (pos, block) in blocks {
+                    // The server starts again, even if the next block is of the same kind.
+                    self.digging.take_if(|digging| digging.block == pos);
                     self.terrain.set_block(pos, block);
                 }
             }
@@ -287,15 +317,64 @@ impl Game {
         #[cfg(test)]
         self.corrections.push(_correction);
         self.others.update(update.received, &update.others);
+        // What an input changed always arrives before this. So if the last input for a block
+        // changed nothing, the server refused it, such as without room for the items, and the
+        // player starts again.
+        if let Some(block) = self.digging.as_ref().map(|digging| digging.block)
+            && let (Some(steps), Some(digging)) = (self.dig_steps(block), &mut self.digging)
+            && let Some(done) = (update.last_input + 1).checked_sub(digging.first)
+        {
+            digging.first += done / u64::from(steps) * u64::from(steps);
+        }
     }
 
-    fn tick(&mut self, playing: bool, input: Input) {
+    /// How many inputs in a row dig a block, or `None` if it cannot be dug.
+    fn dig_steps(&self, block: BlockPos) -> Option<u32> {
+        let dig = self.rules.dig(self.terrain.block(block)?)?;
+        Some(self.inventory.dig_steps(&self.catalog, dig))
+    }
+
+    /// The block that someone looks at whose eyes are here.
+    pub fn target(&self, eye: DVec3, yaw: f64, pitch: f64) -> Option<Target> {
+        let block_at = |pos| self.terrain.block(pos);
+        (self.rules).find_target(eye.to_array(), yaw, pitch, block_at)
+    }
+
+    /// What the hands do in the next input. The server looks for the block from where the player
+    /// is before moving.
+    fn act(&mut self, input: Input, hands: Hands) -> Option<Action> {
+        let before = self.digging.take();
+        if hands == Hands::default() {
+            return None;
+        }
+        let eye = self.movement.eye(self.prediction.body().position);
+        let target = self.target(eye.into(), input.yaw, input.pitch)?;
+        if let (Some(item), Some(place)) = (hands.place, target.in_front()) {
+            return Some(Action::Place(Place {
+                item: item.into(),
+                position: Some(position(place)),
+            }));
+        }
+        let block = target.block;
+        if !hands.dig || self.dig_steps(block).is_none() {
+            return None;
+        }
+        let first = self.prediction.last_number() + 1;
+        self.digging = before
+            .filter(|digging| digging.block == block)
+            .or(Some(Digging { block, first }));
+        Some(Action::Dig(position(block)))
+    }
+
+    fn tick(&mut self, playing: bool, input: Input, hands: Hands) {
         let position = DVec3::from(self.prediction.body().position).as_vec3();
         // Missing land would stop the player here and not on the server, so wait for it.
         if !playing || !self.terrain.has_land_around(position) {
             self.prediction.rest();
+            self.digging = None;
             return;
         }
+        let action = self.act(input, hands);
         let is_solid = |pos: BlockPos| self.solid.is_solid(self.terrain.block(pos));
         let number = self.prediction.tick(&self.movement, input, is_solid);
         // If the connection is gone, an event says so soon.
@@ -306,7 +385,7 @@ impl Game {
             jump: input.jump,
             yaw: input.yaw,
             pitch: input.pitch,
-            action: None,
+            action,
         });
     }
 
@@ -349,6 +428,14 @@ impl Game {
     }
 }
 
+fn position(pos: BlockPos) -> BlockPosition {
+    BlockPosition {
+        x: pos.x() as i32,
+        y: pos.y() as i32,
+        z: pos.z() as i32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -356,6 +443,7 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use game_core::WORLD_HEIGHT;
+    use game_core::catalog::AIR;
     use game_core::chunk::Chunk;
     use game_proto::{
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
@@ -453,7 +541,7 @@ mod tests {
         while !done(session) {
             assert!(Instant::now() < deadline, "not in time: {what}");
             session.receive();
-            session.tick(Instant::now(), Input::default());
+            session.tick(Instant::now(), Input::default(), Hands::default());
             sleep(Duration::from_millis(5)).await;
         }
     }
@@ -491,7 +579,7 @@ mod tests {
                 session.receive();
                 let game = session.game.as_mut().unwrap();
                 self.corrections.append(&mut game.corrections);
-                let ticked = session.tick(Instant::now(), input);
+                let ticked = session.tick(Instant::now(), input, Hands::default());
                 assert_eq!(session.message(Instant::now()), None);
 
                 let body = session.game.as_ref().unwrap().prediction.body();
@@ -1002,6 +1090,151 @@ mod tests {
         assert_eq!([at(1), at(2), at(3)], [Some(0), Some(1), Some(0)]);
     }
 
+    /// Plays with the same input until `done`, and returns how long that took and the longest way
+    /// that the view moved in a hundredth of a second.
+    async fn hold(
+        session: &mut Session,
+        input: Input,
+        hands: Hands,
+        done: impl Fn(&Session) -> bool,
+    ) -> (Duration, f64) {
+        let start = Instant::now();
+        let feet = |session: &Session, now| {
+            let game = session.game.as_ref().unwrap();
+            game.prediction.view(&session.clock, now)
+        };
+        let (mut last, mut last_at) = (feet(session, start), start);
+        let mut fastest = 0.0_f64;
+        let mut hands = hands;
+        while !done(session) {
+            assert!(start.elapsed() < Duration::from_secs(20), "not in time");
+            session.receive();
+            let now = Instant::now();
+            if session.tick(now, input, hands) {
+                hands.place = None;
+            }
+            let there = feet(session, now);
+            let hundredths = (now - last_at).as_secs_f64() / 0.01;
+            fastest = fastest.max(there.distance(last) / hundredths.max(1.0));
+            (last, last_at) = (there, now);
+            sleep(Duration::from_millis(5)).await;
+        }
+        (start.elapsed(), fastest)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_digs_down_and_builds_up_again() {
+        let (listener, address) = listen().await;
+        start_relay(listener, start_server().await, Duration::from_millis(10));
+        let mut session = join(address, "digger");
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+
+        let down = Input {
+            pitch: -1.5,
+            ..Input::default()
+        };
+        let looks_at = |session: &Session| {
+            let game = session.game.as_ref().unwrap();
+            let eye = game.movement.eye(game.prediction.body().position);
+            game.target(eye.into(), down.yaw, down.pitch).unwrap().block
+        };
+        let total = |session: &Session| session.game.as_ref().unwrap().inventory.total();
+        let ground = looks_at(&session);
+        let block = |session: &Session| session.game.as_ref().unwrap().terrain.block(ground);
+        let kind = block(&session);
+        let seconds = {
+            let game = session.game.as_ref().unwrap();
+            f64::from(game.dig_steps(ground).unwrap()) * 0.05
+        };
+
+        let dig = Hands {
+            dig: true,
+            place: None,
+        };
+        let half = |session: &Session| {
+            let digging = session.digging(Instant::now());
+            digging.is_some_and(|(at, part)| at == ground && part > 0.5)
+        };
+        hold(&mut session, down, dig, half).await;
+        assert_eq!(block(&session), kind);
+        // Letting go starts again.
+        hold(&mut session, down, Hands::default(), |session| {
+            session.digging(Instant::now()).is_none()
+        })
+        .await;
+        let gone = |session: &Session| block(session) == Some(AIR);
+        let (time, fastest) = hold(&mut session, down, dig, gone).await;
+        let time = time.as_secs_f64();
+        assert!(
+            (seconds..seconds + 0.6).contains(&time),
+            "{time} of {seconds}"
+        );
+        assert!(fastest < 0.2, "{fastest}");
+        assert_eq!(total(&session), 1);
+
+        // The player falls into the hole without a jump of the view.
+        let landed = |session: &Session| {
+            let body = *session.game.as_ref().unwrap().prediction.body();
+            body.on_ground && body.position[1] < f64::from(ground.y()) + 0.01
+        };
+        let (_, fastest) = hold(&mut session, down, Hands::default(), landed).await;
+        assert!(fastest < 0.2, "{fastest}");
+        Walk::settle(&mut session).await;
+
+        // Places the block on the ground outside of the hole.
+        let ahead = Input {
+            pitch: -0.3,
+            ..Input::default()
+        };
+        let game = session.game.as_ref().unwrap();
+        let (id, _) = game.inventory.counts().next().unwrap();
+        let item = game.numbers.number(id).unwrap();
+        let eye = game.movement.eye(game.prediction.body().position);
+        let target = game.target(eye.into(), ahead.yaw, ahead.pitch);
+        let place = target.and_then(|target| target.in_front()).unwrap();
+        let hands = Hands {
+            dig: false,
+            place: Some(item),
+        };
+        let placed = |session: &Session| {
+            let game = session.game.as_ref().unwrap();
+            game.terrain.block(place) == Some(item) && game.inventory.total() == 0
+        };
+        assert!(!placed(&session));
+        hold(&mut session, ahead, hands, placed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dig_that_the_server_refuses_starts_again() {
+        let mut session = join(start_server().await, "full");
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+        let down = Input {
+            pitch: -1.5,
+            ..Input::default()
+        };
+        // This client is wrong: it believes that it has a tool that digs faster. So it expects
+        // the block to be gone before the server does.
+        let game = session.game.as_mut().unwrap();
+        let tool = game.catalog.items().iter().find(|item| item.tool.is_some());
+        let tool = tool.unwrap().id.clone();
+        game.inventory = Inventory::with_items(10, [(tool, 1)]).unwrap();
+
+        let dig = Hands {
+            dig: true,
+            place: None,
+        };
+        let full = |session: &Session| {
+            (session.digging(Instant::now())).is_some_and(|(_, part)| part >= 1.0)
+        };
+        let again = |session: &Session| {
+            (session.digging(Instant::now())).is_some_and(|(_, part)| part < 0.9)
+        };
+        hold(&mut session, down, dig, full).await;
+        hold(&mut session, down, dig, again).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_first_look_is_the_saved_one_and_is_given_once() {
         let mut session = join(start_fake_server(vec![], None).await.0, "looker");
@@ -1029,7 +1262,7 @@ mod tests {
             jump: true,
             ..Input::default()
         };
-        (0..200).for_each(|_| game.tick(true, walk));
+        (0..200).for_each(|_| game.tick(true, walk, Hands::default()));
         game.corrections.clear();
 
         let mut times = Vec::new();

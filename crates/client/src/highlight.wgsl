@@ -8,7 +8,6 @@ struct VertexOutput {
     @location(1) at: vec3f,
     @location(2) @interpolate(flat) normal: vec3f,
     @location(3) @interpolate(flat) cracks: f32,
-    @location(4) @interpolate(flat) dashed: f32,
 }
 
 const PAPER = vec3f(0.98, 0.86, 0.62);
@@ -25,7 +24,6 @@ fn vertex(
     @location(0) block: vec3f,
     @location(1) cracks: f32,
     @location(2) lift: f32,
-    @location(3) dashed: f32,
 ) -> VertexOutput {
     let corner = CORNERS[index % 6];
     let u = SIDE_U[index / 6];
@@ -39,7 +37,7 @@ fn vertex(
         let nearer = on_screen(world - normalize(world - view.camera.xyz) * min(lift, 0.8 * away));
         position.z = nearer.z / nearer.w * position.w;
     }
-    return VertexOutput(position, world, at, normal, cracks, dashed);
+    return VertexOutput(position, world, at, normal, cracks);
 }
 
 @fragment
@@ -49,24 +47,24 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let to_edges = min(input.at, 1.0 - input.at) + 9.0 * abs(input.normal);
     let edge = min(to_edges.x, min(to_edges.y, to_edges.z));
     let wave = noise3(input.world * 5.0) - 0.5;
-    // A thin paper line with ink on its inner side, to be seen on anything.
-    // How much of the block one pixel is across the line.
-    let fine = clamp(fwidth(edge), 0.0005, 0.05);
-    let paper_end = max(0.0085, 1.7 * fine) * (1.0 + 0.4 * wave);
-    let ink_end = paper_end + max(0.0075, 1.8 * fine) * (1.0 + 0.4 * wave);
+    // A thin paper line with ink on its inner side, to be seen on anything. `fine` is how much
+    // of the block one pixel is across the line. `point` is the same for 1 of 1080 parts of the
+    // height of the screen, so that lines are not too thin on screens with small pixels.
+    let fine = clamp(fwidth(edge), 0.0002, 0.05);
+    let point = fine * max(1.0, 0.00107 / view.camera.w);
+    let paper_end = max(0.0085, 1.7 * point) * (1.0 + 0.4 * wave);
+    let ink_end = paper_end + max(0.0075, 1.8 * point) * (1.0 + 0.4 * wave);
     var paper = soft_step(paper_end, edge, 0.6 * fine);
     var line = 1.0 - soft_step(ink_end, edge, 0.6 * fine);
-    if input.dashed > 0.0 {
-        // Pen strokes along each edge, with one around each corner. The place along the edge
-        // is the one that is neither the normal nor the way to the edge.
-        let across = select(select(vec3f(0, 0, 1), vec3f(0, 1, 0), to_edges.y <= to_edges.z),
-            vec3f(1, 0, 0), to_edges.x <= min(to_edges.y, to_edges.z));
-        let along = dot(input.at, 1.0 - across - abs(input.normal));
-        let from_dash = abs(fract(along * 6.0 + 0.5) - 0.5) / 6.0;
-        let end = 0.052 + 0.012 * wave;
-        paper = max(paper, soft_step(end - (ink_end - paper_end), from_dash, 0.6 * pixel));
-        line *= 1.0 - soft_step(end, from_dash, 0.6 * pixel);
-    }
+    // Pen strokes along each edge, with one around each corner. The place along the edge
+    // is the one that is neither the normal nor the way to the edge.
+    let across = select(select(vec3f(0, 0, 1), vec3f(0, 1, 0), to_edges.y <= to_edges.z),
+        vec3f(1, 0, 0), to_edges.x <= min(to_edges.y, to_edges.z));
+    let along = dot(input.at, 1.0 - across - abs(input.normal));
+    let from_dash = abs(fract(along * 6.0 + 0.5) - 0.5) / 6.0;
+    let end = 0.052 + 0.012 * wave;
+    paper = max(paper, soft_step(end - (ink_end - paper_end), from_dash, 0.6 * pixel));
+    line *= 1.0 - soft_step(end, from_dash, 0.6 * pixel);
 
     let crack = cracks(input.at, input.normal, input.cracks, pixel);
     let light = clamp(dot(view.above.rgb + view.sunlit.rgb, vec3f(0.4)), 0.42, 1.0);
