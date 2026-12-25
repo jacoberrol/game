@@ -8,14 +8,14 @@ use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 
-use game_core::catalog::Catalog;
+use game_core::catalog::{Catalog, Item};
 use game_core::inventory::Inventory;
 
 use crate::bar::Bar;
 use crate::icons::Icons;
-use crate::menu::amount;
 use crate::notices::{Notice, Notices, Refusal};
 use crate::overlay::{INK, PAPER};
+use crate::page::amount;
 
 /// Paper in the shade, for places of the bar that are not chosen.
 pub const WORN: Color32 = Color32::from_rgb(236, 219, 188);
@@ -58,8 +58,38 @@ pub struct Note {
 pub struct Slot {
     pub name: String,
     pub count: u32,
+    texture: egui::TextureId,
     /// The part of the texture with its picture.
-    pub picture: Rect,
+    picture: Rect,
+}
+
+impl Slot {
+    /// `None` if the item has no picture.
+    pub fn new(icons: &Icons, item: &Item, count: u32) -> Option<Self> {
+        Some(Self {
+            name: item.name.clone(),
+            count,
+            texture: icons.texture,
+            picture: icons.part(&item.id)?,
+        })
+    }
+
+    pub fn draw_picture(&self, painter: &Painter, place: Rect, strength: f32) {
+        let tint = Color32::WHITE.gamma_multiply(strength);
+        painter.image(self.texture, place, self.picture, tint);
+    }
+}
+
+/// Everything in an inventory, in the order of the catalog.
+pub fn contents<'a>(
+    icons: &'a Icons,
+    catalog: &'a Catalog,
+    inventory: &'a Inventory,
+) -> impl Iterator<Item = (&'a Item, Slot)> {
+    let counts = (catalog.items().iter()).map(|item| (item, inventory.count(&item.id)));
+    counts
+        .filter(|(_, count)| *count > 0)
+        .filter_map(|(item, count)| Some((item, Slot::new(icons, item, count)?)))
 }
 
 impl Hud {
@@ -107,13 +137,7 @@ pub fn slots(
     catalog: &Catalog,
     inventory: &Inventory,
 ) -> Vec<Option<Slot>> {
-    let slot = |id| {
-        Some(Slot {
-            name: catalog.item(id)?.name.clone(),
-            count: inventory.count(id),
-            picture: icons.part(id)?,
-        })
-    };
+    let slot = |id| Slot::new(icons, catalog.item(id)?, inventory.count(id));
     bar.places().map(|id| id.and_then(slot)).collect()
 }
 
@@ -162,7 +186,7 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
     let size = bar_size(hud.places.len()) * scale;
     let below = vec2(0.0, BELOW * scale);
     let bar = Align2::CENTER_BOTTOM.anchor_size(screen.center_bottom() - below, size);
-    draw_places(painter, hud.texture, &hud.places, hud.chosen, bar, scale);
+    draw_places(painter, &hud.places, hud.chosen, bar, scale);
 
     if let Some(Some(slot)) = hud.places.get(hud.chosen) {
         // Not smaller with the bar, because there is always room for one name.
@@ -192,7 +216,6 @@ pub fn place_rect(bar: Rect, scale: f32, index: usize) -> Rect {
 /// Draws the bar itself.
 pub fn draw_places(
     painter: &Painter,
-    texture: egui::TextureId,
     places: &[Option<Slot>],
     chosen: usize,
     bar: Rect,
@@ -230,8 +253,7 @@ pub fn draw_places(
                 rect.center_top() + vec2(0.0, 6.0) * larger,
                 Vec2::splat(PICTURE * larger),
             );
-            let tint = Color32::WHITE.gamma_multiply(strength);
-            painter.image(texture, picture, slot.picture, tint);
+            slot.draw_picture(painter, picture, strength);
             let corner = rect.right_bottom() - vec2(6.0, 1.0) * larger;
             let count = amount(slot.count);
             let size = count_size(slot.count, 16.0) * larger;

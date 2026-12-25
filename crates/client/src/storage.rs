@@ -7,13 +7,13 @@ use game_core::inventory::Inventory;
 use game_core::position::BlockPos;
 use game_proto::MoveItems;
 
-use crate::hud::Slot;
+use crate::hud::{self, Slot};
 use crate::icons::Icons;
-use crate::menu::{
-    MISSING, PALE_INK, amount, draw_fold, draw_page, plain, press, scroll, show_picture, strong,
-    thousands, total_text, width, write,
-};
 use crate::overlay::INK;
+use crate::page::{
+    MISSING, PALE_INK, amount, draw_fold, draw_page, plain, press, scroll, strong, thousands,
+    total_text, width, write,
+};
 use crate::session::position;
 
 /// Sizes in points.
@@ -36,12 +36,11 @@ const BESIDE_FOLD: f32 = 28.0;
 const BESIDE: f32 = 4.0;
 
 pub struct StoragePage {
-    texture: egui::TextureId,
     block: BlockPos,
     carried: Side,
     stored: Side,
     /// What the player chose to move, until it is taken.
-    chosen: Option<MoveItems>,
+    pub chosen: Option<MoveItems>,
 }
 
 /// One of the two places that items move between.
@@ -62,8 +61,6 @@ struct Flow {
     /// What the buttons do.
     text: &'static str,
     direction: Vec2,
-    /// The buttons are on the left of the items.
-    buttons_first: bool,
     /// There is little height, so the title is only one line.
     is_low: bool,
 }
@@ -83,31 +80,17 @@ impl StoragePage {
             total: total_text(inventory),
             is_empty: inventory.total() == 0,
             is_full: inventory.room() == 0,
-            slots: (catalog.items().iter())
-                .filter(|item| inventory.count(&item.id) > 0)
-                .filter_map(|item| {
-                    let slot = Slot {
-                        name: item.name.clone(),
-                        count: inventory.count(&item.id),
-                        picture: icons.part(&item.id)?,
-                    };
-                    Some((numbers.number(&item.id)?, slot))
-                })
+            slots: hud::contents(icons, catalog, inventory)
+                .filter_map(|(item, slot)| Some((numbers.number(&item.id)?, slot)))
                 .collect(),
             room: other.room(),
         };
         Self {
-            texture: icons.texture,
             block,
             carried: side("Inventory", carried, stored),
             stored: side(name, stored, carried),
             chosen: None,
         }
-    }
-
-    /// Takes over what the player chose in the page before this one.
-    pub fn keep_choice(&mut self, old: &mut Self) {
-        self.chosen = old.chosen.take();
     }
 
     /// What the player chose to move since the last time.
@@ -119,55 +102,41 @@ impl StoragePage {
 /// Draws the page over everything.
 pub fn draw(ui: &mut Ui, screen: Rect, page: &mut StoragePage) {
     let (inner, list_end, is_wide) = draw_page(ui, screen);
-    let (put, take) = ("Put in", "Take out");
-    let flow = |text, direction, buttons_first| Flow {
+    let flow = |text, direction| Flow {
         text,
         direction,
-        buttons_first,
         is_low: !is_wide && inner.height() < 480.0,
     };
-    // The buttons are next to the other side, and their arrows point there.
-    let (put_in, taken) = if is_wide {
+    let (first, second, [put, take]) = if is_wide {
         let middle = inner.center().x;
         draw_fold(ui.painter(), middle, inner);
         let left = inner.with_max_x(middle - BESIDE_FOLD).with_max_y(list_end);
-        let right = inner.with_min_x(middle + 18.0).with_max_y(list_end);
-        let (put, take) = (flow(put, Vec2::RIGHT, false), flow(take, Vec2::LEFT, true));
         (
-            draw_side(ui, left, page.texture, &page.carried, put),
-            draw_side(ui, right, page.texture, &page.stored, take),
+            left,
+            inner.with_min_x(middle + 18.0),
+            [Vec2::RIGHT, Vec2::LEFT],
         )
     } else {
         let middle = inner.center().y;
         let top = inner.with_max_y(middle - 4.0);
-        let bottom = inner.with_min_y(middle + 4.0).with_max_y(list_end);
-        let (put, take) = (flow(put, Vec2::DOWN, false), flow(take, Vec2::UP, false));
-        (
-            draw_side(ui, top, page.texture, &page.carried, put),
-            draw_side(ui, bottom, page.texture, &page.stored, take),
-        )
+        (top, inner.with_min_y(middle + 4.0), [Vec2::DOWN, Vec2::UP])
     };
-    let chosen = [(put_in, true), (taken, false)].into_iter();
-    let chosen = chosen.filter_map(|(chosen, put_in)| Some((chosen?, put_in)));
-    for ((item, count), put_in) in chosen {
+    let put_in = draw_side(ui, first, &page.carried, flow("Put in", put));
+    let second = second.with_max_y(list_end);
+    let taken = draw_side(ui, second, &page.stored, flow("Take out", take));
+    if let Some((item, count)) = taken.or(put_in) {
         page.chosen = Some(MoveItems {
             storage: Some(position(page.block)),
             item: item.into(),
             count,
-            put_in,
+            put_in: taken.is_none(),
         });
     }
 }
 
 /// Draws the items in one place, and returns the number of the item and how many of it the
 /// player chose to move.
-fn draw_side(
-    ui: &mut Ui,
-    area: Rect,
-    texture: egui::TextureId,
-    side: &Side,
-    flow: Flow,
-) -> Option<(u16, u32)> {
+fn draw_side(ui: &mut Ui, area: Rect, side: &Side, flow: Flow) -> Option<(u16, u32)> {
     let painter = ui.painter().clone();
     // The bar for scrolling is on the right of the list.
     let bar = 14.0 + BESIDE;
@@ -217,7 +186,7 @@ fn draw_side(
         for (number, slot) in &side.slots {
             let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
             let row = row.with_max_x(content.right());
-            let amount = draw_row(ui, row, texture, (*number, slot), side.room, flow);
+            let amount = draw_row(ui, row, (*number, slot), side.room, flow);
             chosen = amount.map(|amount| (*number, amount)).or(chosen);
         }
         if side.is_empty {
@@ -232,7 +201,8 @@ fn draw_side(
 
 /// The parts of a row for the item and for the buttons.
 fn split(row: Rect, flow: Flow) -> (Rect, Rect) {
-    if flow.buttons_first {
+    // The buttons are next to the other side, and their arrows point there.
+    if flow.direction == Vec2::LEFT {
         let (buttons, items) = row.split_left_right_at_x(row.left() + EDGE + ALL_BUTTONS);
         (
             items.with_min_x(items.left() + 12.0),
@@ -248,7 +218,6 @@ fn split(row: Rect, flow: Flow) -> (Rect, Rect) {
 fn draw_row(
     ui: &mut Ui,
     row: Rect,
-    texture: egui::TextureId,
     (number, slot): (u16, &Slot),
     room: u32,
     flow: Flow,
@@ -260,7 +229,7 @@ fn draw_row(
     if item.right() - at.x < LEAST_NAME {
         at.x = item.left();
     } else {
-        show_picture(&painter, texture, slot, picture, 1.0);
+        slot.draw_picture(&painter, picture, 1.0);
     }
     let wide = item.right() - at.x;
     write(&painter, at - vec2(0.0, 9.0), &slot.name, plain(16.0), wide);

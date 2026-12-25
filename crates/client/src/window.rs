@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use game_core::movement::{Flight, Input};
 use game_core::position::BlockPos;
-use game_proto::{Craft, TurnDoor};
+use game_proto::TurnDoor;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -25,9 +25,7 @@ use crate::camera::Camera;
 use crate::highlight::Highlight;
 use crate::hud::Hud;
 use crate::icons::Icons;
-use crate::inventory::InventoryPage;
 use crate::light::Daylight;
-use crate::menu::Menu;
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Change, Page, PageKeys};
@@ -151,8 +149,7 @@ impl ApplicationHandler for App {
                     let pressed = event.state.is_pressed();
                     match use_of(key, pressed, open, game.controls.captured) {
                         KeyUse::Nothing => {}
-                        KeyUse::OpenPage => game.open_page(),
-                        KeyUse::OpenInventory => game.open_inventory(),
+                        KeyUse::Open(keys) => game.open_page(keys),
                         KeyUse::ClosePage => game.close_page(),
                         KeyUse::FreeMouse => game.release_mouse(),
                         KeyUse::Sound => game.audio.toggle(),
@@ -332,28 +329,15 @@ impl GameWindow {
         self.window.set_cursor_visible(true);
     }
 
-    /// Turns the door or opens the storage that the player looks at, or otherwise opens the
-    /// crafting menu. Nothing happens if the player is in no game yet.
-    fn open_page(&mut self) {
+    /// Opens the page of a key, unless the key is for the door or the storage that the player looks
+    /// at. Nothing happens if the player is in no game yet.
+    fn open_page(&mut self, keys: PageKeys) {
         if let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons) {
-            if self.controls.use_target(game, &self.camera) {
+            if keys == PageKeys::Other && self.controls.use_target(game, &self.camera) {
                 return;
             }
-            let menu = Menu::new(icons, &game.catalog, &game.inventory, String::new());
-            page::open(&mut self.page, Page::Crafting(menu), &mut self.controls);
-            self.show_cursor();
-        }
-    }
-
-    /// Nothing happens if the player is in no game yet.
-    fn open_inventory(&mut self) {
-        if let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons) {
-            let page = InventoryPage::new(icons, &game.catalog, &game.inventory, &self.bar);
-            page::open(
-                &mut self.page,
-                Page::Inventory(Box::new(page)),
-                &mut self.controls,
-            );
+            let new = Page::new(keys, game, icons, &self.bar);
+            page::open(&mut self.page, new, &mut self.controls);
             self.show_cursor();
         }
     }
@@ -377,19 +361,9 @@ impl GameWindow {
                     renderer.free_texture(&old.texture);
                 }
                 // The items, recipes and pictures can be others now.
-                (self.controls.craft, self.controls.storage) = (None, None);
-                let (catalog, inventory) = (&game.catalog, &game.inventory);
-                match (&mut self.page, &self.icons) {
-                    (Some(Page::Crafting(menu)), Some(icons)) => {
-                        let search = std::mem::take(&mut menu.search);
-                        *menu = Menu::new(icons, catalog, inventory, search);
-                    }
-                    (Some(Page::Inventory(page)), Some(icons)) => {
-                        let search = std::mem::take(&mut page.search);
-                        **page = InventoryPage::new(icons, catalog, inventory, &self.bar);
-                        page.search = search;
-                    }
-                    _ => {}
+                self.controls.chosen = Hands::default();
+                if let (Some(page), Some(icons)) = (&mut self.page, &self.icons) {
+                    page.restart(game, icons, &self.bar);
                 }
             }
         }
@@ -553,8 +527,7 @@ impl GameWindow {
 #[derive(Debug, PartialEq)]
 enum KeyUse {
     Nothing,
-    OpenPage,
-    OpenInventory,
+    Open(PageKeys),
     ClosePage,
     FreeMouse,
     Sound,
@@ -572,9 +545,8 @@ fn use_of(key: KeyCode, pressed: bool, open: Option<PageKeys>, captured: bool) -
         // Everything else is for the page itself.
         return match (key, open) {
             _ if !pressed => KeyUse::Nothing,
-            (KeyCode::Escape, _)
-            | (KeyCode::KeyI, PageKeys::Inventory)
-            | (KeyCode::KeyE, PageKeys::Other) => KeyUse::ClosePage,
+            (KeyCode::Escape, _) => KeyUse::ClosePage,
+            _ if page_of(key) == Some(open) => KeyUse::ClosePage,
             (_, PageKeys::Inventory) => place_of(key).map_or(KeyUse::Nothing, KeyUse::Choose),
             _ => KeyUse::Nothing,
         };
@@ -582,13 +554,22 @@ fn use_of(key: KeyCode, pressed: bool, open: Option<PageKeys>, captured: bool) -
     match key {
         // Letting go of the key that closed the page must not free the mouse again.
         _ if !pressed => KeyUse::Move,
-        KeyCode::KeyE => KeyUse::OpenPage,
-        KeyCode::KeyI => KeyUse::OpenInventory,
         KeyCode::Escape => KeyUse::FreeMouse,
         KeyCode::KeyM => KeyUse::Sound,
         KeyCode::KeyF => KeyUse::Fly,
         KeyCode::KeyT => KeyUse::SkipTime,
-        _ => (place_of(key).filter(|_| captured)).map_or(KeyUse::Move, KeyUse::Choose),
+        _ => (page_of(key).map(KeyUse::Open))
+            .or(place_of(key).filter(|_| captured).map(KeyUse::Choose))
+            .unwrap_or(KeyUse::Move),
+    }
+}
+
+/// The page that a key opens and closes.
+fn page_of(key: KeyCode) -> Option<PageKeys> {
+    match key {
+        KeyCode::KeyE => Some(PageKeys::Other),
+        KeyCode::KeyI => Some(PageKeys::Inventory),
+        _ => None,
     }
 }
 
@@ -617,10 +598,8 @@ pub struct Controls {
     /// The same as `tapped` for the buttons that dig and place.
     dig_tapped: bool,
     place_tapped: bool,
-    /// What the player chose in the menu since the last tick.
-    craft: Option<Craft>,
-    /// The same for a storage.
-    storage: Option<StorageUse>,
+    /// What the player chose in a page since the last tick, or the storage to open.
+    chosen: Hands,
     /// The door to open or close in the next tick.
     pub door: Option<TurnDoor>,
     /// What the wheel turned that is not a whole place yet.
@@ -665,17 +644,13 @@ impl Controls {
 
     /// Opens a storage in the next tick.
     pub fn open_storage(&mut self, block: BlockPos) {
-        self.storage = Some(StorageUse::Open(block));
+        self.chosen.storage = Some(StorageUse::Open(block));
     }
 
     /// Takes over what the player chose in the open page.
     pub fn choose(&mut self, page: Option<&mut Page>) {
-        match page {
-            Some(Page::Crafting(menu)) => self.craft = menu.take_craft().or(self.craft),
-            Some(Page::Storage(page)) => {
-                self.storage = page.take_move().map(StorageUse::Move).or(self.storage);
-            }
-            Some(Page::Inventory(_)) | None => {}
+        if let Some(page) = page {
+            page.choose(&mut self.chosen);
         }
     }
 
@@ -683,7 +658,7 @@ impl Controls {
     pub fn forget_taps(&mut self) {
         self.tapped.clear();
         (self.dig_tapped, self.place_tapped) = (false, false);
-        (self.craft, self.storage, self.door) = (None, None, None);
+        (self.chosen, self.door) = (Hands::default(), None);
     }
 
     fn mouse(&mut self, button: MouseButton, pressed: bool) {
@@ -714,9 +689,8 @@ impl Controls {
         Hands {
             dig: self.digging || self.dig_tapped,
             place: item.filter(|_| self.place_tapped),
-            craft: self.craft,
-            storage: self.storage,
             door: self.door,
+            ..self.chosen
         }
     }
 
@@ -781,8 +755,10 @@ impl FrameRate {
 mod tests {
     use game_core::catalog::Catalog;
     use game_core::inventory::Inventory;
+    use game_proto::Craft;
 
     use super::*;
+    use crate::menu::Menu;
     use crate::world::tests::{ITEMS, RECIPES};
 
     #[test]
@@ -853,11 +829,11 @@ mod tests {
         }
 
         let closed = uses(None, true);
-        assert_eq!(closed[1], (KeyUse::OpenPage, KeyE));
+        assert_eq!(closed[1], (KeyUse::Open(PageKeys::Other), KeyE));
         assert_eq!(closed[3], (KeyUse::Sound, KeyM));
         assert_eq!(closed[7], (KeyUse::Choose(9), Digit0));
         assert_eq!(closed[8], (KeyUse::SkipTime, KeyT));
-        assert_eq!(closed[9], (KeyUse::OpenInventory, KeyI));
+        assert_eq!(closed[9], (KeyUse::Open(PageKeys::Inventory), KeyI));
         // Otherwise, letting go of Escape after closing the menu would free the mouse.
         assert!((uses(None, false).iter()).all(|(what, _)| *what == KeyUse::Move));
     }
@@ -939,7 +915,10 @@ mod tests {
             times: 3,
         };
         let mut controls = Controls {
-            craft: Some(craft),
+            chosen: Hands {
+                craft: Some(craft),
+                ..Hands::default()
+            },
             ..Controls::default()
         };
         // Closing the menu gives the mouse back to the game.

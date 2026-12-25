@@ -432,9 +432,14 @@ only as a hash.
 - The crafting menu (`menu.rs`) is built with `egui` only from the catalog and the inventory that
   the server sent. It offers what `crates/core` says is possible. While it is open, the mouse is
   free, and keys do nothing in the game.
-- The page of a storage (`storage.rs`) shares its drawing with the menu. It opens when the contents
-  arrive, and closes when the server says so or the connection is lost. `page.rs` holds whichever
-  of the two is open.
+- The page of a storage (`storage.rs`) opens when the contents arrive, and closes when the server
+  says so or the connection is lost.
+- `page.rs` holds whichever page is open, and has what all pages share: the frame, the header with
+  the search, categories, scrolling, buttons and text. To add a page, write a file with a struct for
+  what it shows and a `draw` function made of these parts, and add it to `Page`. The compiler then
+  lists the places in `page.rs` where the page has to follow the game or hand over a choice. If a
+  key opens the page, add a `PageKeys`, use it in `Page::new`, and give it its key in `page_of` in
+  `window.rs`. A choice for the server is a field of `Hands`.
 - `notices.rs` compares each inventory with the one before to tell what was picked up. The same
   item adds up in one message until 2 seconds after the last. What the player crafts or takes out of a
   storage is not told. If a dig is refused, a message says that the inventory is full, or that the
