@@ -12,7 +12,7 @@ use game_core::TICKS_PER_SECOND;
 use game_core::building::{self, BlockRules, Target};
 use game_core::catalog::{AIR, Catalog, ItemCounts, ItemNumbers};
 use game_core::inventory::Inventory;
-use game_core::movement::{self, Space, Spaces};
+use game_core::movement::{self, Spaces};
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
@@ -365,17 +365,16 @@ impl Simulation {
         if !has_land(&self.movement, &self.world, place) {
             return Err(MoveRefusal::NotLoaded);
         }
-        let is_solid = |pos| self.spaces.is_solid(self.world.block(pos));
-        movement::fit(&self.movement, place, is_solid).ok_or(MoveRefusal::InBlock)
+        let space = |pos| self.spaces.space(pos, |pos| self.world.block(pos));
+        movement::fit(&self.movement, place, space).ok_or(MoveRefusal::InBlock)
     }
 
     /// Runs as many of a player's inputs as real time allows.
     fn run_inputs(&mut self, index: usize) {
-        let space = |pos| self.spaces.at(self.world.block(pos));
-        let is_solid = |pos| space(pos) == Space::Solid;
+        let space = |pos| self.spaces.space(pos, |pos| self.world.block(pos));
         let player = &mut self.players[index];
         if player.arriving && has_land(&self.movement, &self.world, player.body.position) {
-            player.body = movement::raise(&self.movement, player.body, is_solid);
+            player.body = movement::raise(&self.movement, player.body, space);
             player.arriving = false;
         }
         if player.allowance < MAX_ALLOWANCE {
@@ -388,7 +387,7 @@ impl Simulation {
         while let Some((input, action)) = self.players[index].next_input() {
             // First, because the player chose it before moving.
             self.act(index, action);
-            let space = |pos| self.spaces.at(self.world.block(pos));
+            let space = |pos| self.spaces.space(pos, |pos| self.world.block(pos));
             let player = &mut self.players[index];
             player.body = movement::step(&self.movement, player.body, input, space);
         }
@@ -2889,7 +2888,9 @@ mod tests {
             ..
         } = &game.simulation;
         (0..inputs).fold(body, |body, _| {
-            movement::step(movement, body, input, |pos| spaces.at(world.block(pos)))
+            movement::step(movement, body, input, |pos| {
+                spaces.space(pos, |pos| world.block(pos))
+            })
         })
     }
 

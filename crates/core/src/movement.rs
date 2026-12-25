@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::block::BlockState;
 use crate::catalog::{AIR, Catalog, ItemNumbers};
 use crate::position::BlockPos;
-use crate::slope::Role;
+use crate::slope::{Role, Slope};
 use crate::{TICKS_PER_SECOND, WORLD_HEIGHT, WORLD_SIZE};
 
 const TICK: f64 = 1.0 / TICKS_PER_SECOND as f64;
@@ -23,6 +23,8 @@ const MAX_MOVE_HEIGHT: f64 = 512.0;
 /// How far a place to move to can be inside something by rounding, in blocks. The camera has
 /// 32-bit numbers, which are less exact than this at the far end of the world.
 const ROUNDING: f64 = 0.001;
+/// How much the height of a slope can differ by rounding, in blocks.
+const SLOPE_ROUNDING: f64 = 1e-9;
 
 const X: usize = 0;
 const Y: usize = 1;
@@ -118,7 +120,7 @@ impl Settings {
         let body = Body {
             settings: self,
             position,
-            is_solid: |_| false,
+            space: |_| Space::Free,
         };
         let low = [block.x(), block.y(), block.z()].map(f64::from);
         (0..3).all(|axis| {
@@ -166,6 +168,8 @@ pub enum Space {
     Solid,
     /// Free, and players can climb there.
     Ladder,
+    /// Solid up to its top. It can be whole, until the blocks around it change.
+    Slope(Slope),
 }
 
 /// How players can move through one world's blocks.
@@ -211,8 +215,18 @@ impl Spaces {
         }
     }
 
-    /// `block` is `None` where the chunk is not loaded, which counts as solid. So does a
-    /// block that is not in the catalog.
+    /// The space at a place in the world, with its shape. `block_at` returns `None` where the chunk
+    /// is not loaded.
+    pub fn space(&self, pos: BlockPos, block_at: impl Fn(BlockPos) -> Option<u16>) -> Space {
+        let block = block_at(pos);
+        if self.role(block) != Role::Slope {
+            return self.at(block);
+        }
+        Space::Slope(Slope::at(pos, |pos| self.role(block_at(pos))))
+    }
+
+    /// How players can move through a block that is no slope. `block` is `None` where the chunk is
+    /// not loaded, which counts as solid. So does a block that is not in the catalog.
     pub fn at(&self, block: Option<u16>) -> Space {
         let find = |block| {
             let BlockState { number, open, .. } = BlockState::of(block);
@@ -267,7 +281,10 @@ pub struct Player {
 }
 
 /// Moves a player by one tick. `space` must be solid for blocks that are not loaded, as in
-/// [`Spaces::at`].
+/// [`Spaces::space`].
+///
+/// Slopes are walked up and down without a jump, as fast sideways as on level ground. If a slope
+/// gets higher under a player, they are lifted onto it.
 ///
 /// With the feet in a ladder, holding jump climbs, and otherwise the player sinks slowly.
 ///
@@ -282,11 +299,11 @@ pub fn step(
     let mut body = Body {
         settings,
         position: player.position,
-        is_solid: |pos| space(pos) == Space::Solid,
+        space: &space,
     };
 
-    let stuck = body.is_stuck();
-    let [x, y, z] = player.position.map(|value| value.floor() as i32);
+    let stuck = body.is_stuck() && !body.lift(1.0);
+    let [x, y, z] = body.position.map(|value| value.floor() as i32);
     let on_ladder = BlockPos::new(x, y, z).is_some_and(|feet| space(feet) == Space::Ladder);
     let top_fall_speed = if on_ladder {
         settings.climb_speed
@@ -309,30 +326,36 @@ pub fn step(
         (input.right * sin - input.forward * cos) * settings.walk_speed,
     ];
 
+    let start = body.position;
     for axis in [Y, X, Z] {
         if !body.slide(axis, velocity[axis] * TICK) {
             velocity[axis] = 0.0;
         }
     }
+    let on_ground = velocity[Y] == 0.0 && (stuck || rise < 0.0);
+    if on_ground && !stuck {
+        body.follow_down((body.position[X] - start[X]).abs() + (body.position[Z] - start[Z]).abs());
+    }
     Player {
         position: body.position,
         velocity,
-        on_ground: velocity[Y] == 0.0 && (stuck || rise < 0.0),
+        on_ground,
     }
 }
 
 /// Moves a flying player up to this far, in blocks. Something solid stops them only in its own
-/// direction, so they slide along it. Inside something solid, they can only move out of it.
+/// direction, so they slide along it, and up slopes. Inside something solid, they can only move
+/// out of it.
 pub fn fly(
     settings: &Settings,
     position: [f64; 3],
     way: [f64; 3],
-    is_solid: impl Fn(BlockPos) -> bool,
+    space: impl Fn(BlockPos) -> Space,
 ) -> [f64; 3] {
     let mut body = Body {
         settings,
         position,
-        is_solid,
+        space,
     };
     // In short steps, because each goes along one axis after the other, which would cut corners.
     let longest = way
@@ -350,11 +373,11 @@ pub fn fly(
 
 /// Moves a player who is inside something solid straight up to the first height with enough room.
 /// All chunks at that place must be loaded.
-pub fn raise(settings: &Settings, player: Player, is_solid: impl Fn(BlockPos) -> bool) -> Player {
+pub fn raise(settings: &Settings, player: Player, space: impl Fn(BlockPos) -> Space) -> Player {
     let mut body = Body {
         settings,
         position: player.position,
-        is_solid,
+        space,
     };
     // Ends above the world at the latest, where nothing is solid.
     while body.is_stuck() && body.position[Y] < f64::from(WORLD_HEIGHT) {
@@ -380,12 +403,12 @@ pub fn is_in_reach(settings: &Settings, position: [f64; 3]) -> bool {
 pub fn fit(
     settings: &Settings,
     position: [f64; 3],
-    is_solid: impl Fn(BlockPos) -> bool,
+    space: impl Fn(BlockPos) -> Space,
 ) -> Option<[f64; 3]> {
     let mut body = Body {
         settings,
         position,
-        is_solid,
+        space,
     };
     if body.is_stuck() {
         for axis in [X, Y, Z] {
@@ -399,17 +422,18 @@ pub fn fit(
             }
         }
     }
-    (!body.is_stuck()).then_some(body.position)
+    // On a slope, rounding sideways changes the height as well.
+    (!body.is_stuck() || body.lift(2.0 * ROUNDING)).then_some(body.position)
 }
 
-/// The box a player fills.
+/// The box a player fills. It never enters a slope, so on one it stands on its highest edge.
 struct Body<'a, F> {
     settings: &'a Settings,
     position: [f64; 3],
-    is_solid: F,
+    space: F,
 }
 
-impl<F: Fn(BlockPos) -> bool> Body<'_, F> {
+impl<F: Fn(BlockPos) -> Space> Body<'_, F> {
     /// How far the box reaches from the position along an axis, down and up.
     fn reach(&self, axis: usize) -> (f64, f64) {
         if axis == Y {
@@ -431,11 +455,45 @@ impl<F: Fn(BlockPos) -> bool> Body<'_, F> {
         (low.floor() as i32, high.ceil() as i32 - 1)
     }
 
-    /// The sides and bottom of the world are solid, and above it is open air.
-    fn solid_at(&self, [x, y, z]: [i32; 3]) -> bool {
+    /// The shape of the block at a place, if it is solid. The sides and bottom of the world are,
+    /// and above it is open air.
+    fn shape_at(&self, [x, y, z]: [i32; 3]) -> Option<Slope> {
         let above = y >= WORLD_HEIGHT as i32;
-        let inside = BlockPos::new(x, if above { 0 } else { y }, z);
-        inside.is_none_or(|pos| !above && (self.is_solid)(pos))
+        let Some(pos) = BlockPos::new(x, if above { 0 } else { y }, z) else {
+            return Some(Slope::WHOLE);
+        };
+        if above {
+            return None;
+        }
+        match (self.space)(pos) {
+            Space::Solid => Some(Slope::WHOLE),
+            Space::Slope(slope) => Some(slope),
+            Space::Free | Space::Ladder => None,
+        }
+    }
+
+    /// How high a solid block is below the box, or at the edge that is the nearest to it.
+    fn top_of(&self, block: [i32; 3]) -> Option<f64> {
+        let slope = self.shape_at(block)?;
+        let inside = |axis: usize| {
+            let (low, high) = self.ends(axis);
+            [low, high].map(|end| end - f64::from(block[axis]))
+        };
+        Some(f64::from(block[Y]) + slope.top(inside(X), inside(Z)))
+    }
+
+    /// Whether a block leaves no room for the box. Only next to the feet can it be a slope that
+    /// is low enough.
+    fn is_filled(&self, block: [i32; 3]) -> bool {
+        let feet = self.position[Y];
+        (self.top_of(block))
+            .is_some_and(|top| block[Y] != self.blocks(Y).0 || feet < top - SLOPE_ROUNDING)
+    }
+
+    /// The blocks of a layer that the box is above or below.
+    fn blocks_in(&self, layer: i32) -> impl Iterator<Item = [i32; 3]> + use<F> {
+        let (xs, zs) = (self.blocks(X), self.blocks(Z));
+        (xs.0..=xs.1).flat_map(move |x| (zs.0..=zs.1).map(move |z| [x, layer, z]))
     }
 
     /// How much of the box, seen along `axis`, is solid in the given layer of blocks.
@@ -452,7 +510,7 @@ impl<F: Fn(BlockPos) -> bool> Body<'_, F> {
                 let mut block = [layer; 3];
                 block[a] = a_block;
                 block[b] = b_block;
-                if self.solid_at(block) {
+                if self.is_filled(block) {
                     area += overlap(a, a_block) * overlap(b, b_block);
                 }
             }
@@ -463,6 +521,75 @@ impl<F: Fn(BlockPos) -> bool> Body<'_, F> {
     fn is_stuck(&self) -> bool {
         let (low, high) = self.blocks(Y);
         (low..=high).any(|layer| self.solid_area(Y, layer) > 0.0)
+    }
+
+    /// Lifts the box out of the slopes that its feet are in, by at most `limit`. Returns whether
+    /// there is room for it then, and otherwise leaves it where it is.
+    fn lift(&mut self, limit: f64) -> bool {
+        let feet = self.position[Y];
+        let is_slope = |[x, y, z]: &[i32; 3]| {
+            BlockPos::new(*x, *y, *z)
+                .is_some_and(|pos| matches!((self.space)(pos), Space::Slope(_)))
+        };
+        let slopes = self.blocks_in(self.blocks(Y).0).filter(is_slope);
+        let top = (slopes.filter_map(|block| self.top_of(block))).fold(feet, f64::max);
+        if top - feet > limit {
+            return false;
+        }
+        self.position[Y] = top;
+        let is_free = !self.is_stuck();
+        if !is_free {
+            self.position[Y] = feet;
+        }
+        is_free
+    }
+
+    /// Goes down by at most this much to stay on the ground, or not at all if there is none.
+    fn follow_down(&mut self, most: f64) {
+        let feet = self.position[Y];
+        if self.sink(feet - most - SLOPE_ROUNDING) {
+            self.position[Y] = feet;
+        }
+    }
+
+    /// Moves down until something solid is in the way. Returns false if it was.
+    fn sink(&mut self, target: f64) -> bool {
+        let start = self.position[Y];
+        let mut layer = self.blocks(Y).0;
+        // Check every layer on the way, so that no speed can skip one.
+        while target <= f64::from(layer) + 1.0 {
+            // Not what the feet are in already.
+            let tops = (self.blocks_in(layer)).filter_map(|block| self.top_of(block));
+            let below = tops.filter(|top| *top <= start + SLOPE_ROUNDING);
+            if let Some(ground) = below.reduce(f64::max)
+                && target <= ground
+            {
+                // Never pushed back.
+                self.position[Y] = ground.min(start);
+                return false;
+            }
+            layer -= 1;
+        }
+        self.position[Y] = target;
+        true
+    }
+
+    /// Moves sideways within a layer of blocks, and up with the slopes there. Returns false and
+    /// stays if there is no room for that.
+    fn climb(&mut self, axis: usize, target: f64) -> bool {
+        let start = self.position;
+        let was_stuck = self.is_stuck();
+        self.position[axis] = target;
+        let tops = (self.blocks_in(self.blocks(Y).0)).filter_map(|block| self.top_of(block));
+        // No slope is steeper. What is higher was in the way before.
+        let most = start[Y] + (target - start[axis]).abs() + SLOPE_ROUNDING;
+        let top = tops.filter(|top| *top <= most).fold(start[Y], f64::max);
+        self.position[Y] = top;
+        if top > start[Y] && !was_stuck && self.is_stuck() {
+            self.position = start;
+            return false;
+        }
+        true
     }
 
     /// Moves along one axis until something solid is in the way. Returns false if it was.
@@ -483,24 +610,32 @@ impl<F: Fn(BlockPos) -> bool> Body<'_, F> {
             return false;
         }
 
-        // Check every layer on the way, so that no speed can skip one.
         let start = self.position[axis];
         let target = start + distance;
+        if axis == Y && !up {
+            return self.sink(target);
+        }
+        // Check every layer on the way, so that no speed can skip one.
         let (reach_down, reach_up) = self.reach(axis);
         let mut layer = front + next;
         loop {
-            // Where the player would stand when touching this layer. Feet touch the ground
-            // exactly, which needs no rounding.
-            let stop = if up {
-                f64::from(layer) - reach_up - GAP
-            } else if axis == Y {
-                f64::from(layer) + 1.0
+            // Where the box touches this layer, and where it stops if that is solid.
+            let (edge, stop) = if up {
+                let edge = f64::from(layer) - reach_up;
+                (edge, edge - GAP)
             } else {
-                f64::from(layer) + 1.0 + reach_down + GAP
+                let edge = f64::from(layer) + 1.0 + reach_down;
+                (edge, edge + GAP)
             };
             if (up && target < stop) || (!up && target > stop) {
+                if axis != Y {
+                    return self.climb(axis, target);
+                }
                 self.position[axis] = target;
                 return true;
+            }
+            if axis != Y && !self.climb(axis, edge) {
+                return false;
             }
             if self.solid_area(axis, layer) > 0.0 {
                 // Never pushed back, even if closer than the gap.

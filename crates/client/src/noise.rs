@@ -555,7 +555,7 @@ pub mod tests {
             chunk.get(pos.local())
         };
         let is_solid = |pos: BlockPos| spaces.is_solid(Some(block(pos)));
-        let space = |pos: BlockPos| spaces.at(Some(block(pos)));
+        let space = |pos| spaces.space(pos, |pos| Some(block(pos)));
         let settings = Settings::parse(MOVEMENT).unwrap();
         let spawn = generator.spawn();
         let mut body = Player {

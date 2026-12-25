@@ -9,9 +9,7 @@ use std::error::Error;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use game_core::block::BlockState;
-use game_core::catalog::{AIR, MAX_LIGHT};
-use game_core::position::BlockPos;
+use game_core::catalog::MAX_LIGHT;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
@@ -20,12 +18,12 @@ use crate::body::{self, Corner};
 use crate::camera::Camera;
 use crate::figure::{Figure, Placed};
 use crate::glow::{self, BRICK, Brick, INDEX_HEIGHT, INDEX_WIDTH, PADDED_BRICK, Slots};
-use crate::joinery::ladder_bounds;
+use crate::highlight::{self, Highlight};
 use crate::light::{
     Daylight, SHADOW_REACH, SHADOW_SIZE, ShadowSteps, shadow_center, shadow_projection,
     shadow_region,
 };
-use crate::mesh::{Mesh, Shape, Vertex};
+use crate::mesh::{Mesh, Vertex};
 use crate::people::Look;
 use crate::region::Region;
 use crate::terrain::{self, ChunkMesh, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
@@ -53,7 +51,6 @@ const LIGHT_SHADER: &str = include_str!("common.wgsl");
 const BLOCK_SHADER: &str = include_str!("scene.wgsl");
 const PLAYER_SHADER: &str = include_str!("player.wgsl");
 const SKY_SHADER: &str = include_str!("sky.wgsl");
-const HIGHLIGHT_SHADER: &str = include_str!("highlight.wgsl");
 
 /// An open graphics device.
 pub struct Gpu {
@@ -339,45 +336,6 @@ impl People<'_> {
     }
 }
 
-/// The block that the player looks at. See `highlight.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct Highlight {
-    /// The lowest corner of what is outlined, and its size.
-    pub corner: Vec3,
-    pub size: Vec3,
-    /// How far cracks have spread, from 0 to 1.
-    pub cracks: f32,
-    /// How far the block can stick out of its place, in blocks.
-    pub lift: f32,
-}
-
-impl Highlight {
-    /// For the block at `pos`, which is dug by this part.
-    pub fn new(terrain: &Terrain, pos: BlockPos, dug: f32) -> Self {
-        let block = terrain.block(pos).unwrap_or(AIR);
-        let shape = terrain.shape(block);
-        // The others are not flat enough for cracks.
-        let is_cube = matches!(shape, Some(Shape::Cube | Shape::Pane));
-        let (low, high) = if shape == Some(Shape::Ladder) {
-            ladder_bounds(BlockState::of(block).facing)
-        } else {
-            (Vec3::ZERO, Vec3::ONE)
-        };
-        Self {
-            corner: Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32) + low,
-            size: high - low,
-            cracks: if is_cube { dug } else { 0.0 },
-            lift: match shape {
-                Some(Shape::Cube | Shape::Pane) => 0.0,
-                // Only a frame and handles stick out, and what is behind them stays behind.
-                Some(Shape::Door | Shape::Ladder) => 0.12,
-                _ => 0.6,
-            },
-        }
-    }
-}
-
 /// A part of the shadow texture that can be drawn to.
 struct ShadowMap {
     view: wgpu::TextureView,
@@ -609,14 +567,12 @@ impl Scene {
             shader("blocks", BLOCK_SHADER),
             shader("players", PLAYER_SHADER),
             shader("sky", SKY_SHADER),
-            shader("highlight", HIGHLIGHT_SHADER),
+            shader("highlight", highlight::SHADER),
         );
         let highlight_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<Highlight>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![
-                0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32
-            ],
+            array_stride: size_of::<highlight::Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &highlight::Vertex::ATTRIBUTES,
         })];
         let for_blocks = |stage| {
             create_pipeline(
@@ -1033,12 +989,12 @@ impl Scene {
         if let Some(highlighted) = &self.highlighted {
             let buffer = device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("highlight"),
-                contents: bytemuck::bytes_of(highlighted),
+                contents: bytemuck::cast_slice(&highlighted.0),
                 usage: wgpu::BufferUsages::VERTEX,
             });
             pass.set_pipeline(&self.highlight);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..36, 0..1);
+            pass.draw(0..highlighted.0.len() as u32, 0..1);
         }
     }
 }
@@ -1296,6 +1252,7 @@ fn next_upload(terrain: &mut Terrain) -> Option<Upload> {
 #[cfg(test)]
 mod tests {
     use game_core::catalog::{AIR, Pattern};
+    use game_core::position::BlockPos;
     use wgpu::naga;
 
     use super::*;
@@ -1472,7 +1429,7 @@ mod tests {
 
     #[test]
     fn shaders_are_valid() {
-        for source in [BLOCK_SHADER, PLAYER_SHADER, SKY_SHADER, HIGHLIGHT_SHADER] {
+        for source in [BLOCK_SHADER, PLAYER_SHADER, SKY_SHADER, highlight::SHADER] {
             let source = with_light(source);
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));

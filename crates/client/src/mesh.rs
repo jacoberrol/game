@@ -89,6 +89,11 @@ impl Looks {
         (self.number(block)).map_or(0, |look| self.0[usize::from(look)].light)
     }
 
+    /// What a block means for the slopes next to it.
+    pub fn role(&self, block: u16) -> Role {
+        (self.number(block)).map_or(Role::Open, |look| self.0[usize::from(look)].role)
+    }
+
     /// `None` for air.
     pub fn shape(&self, block: u16) -> Option<Shape> {
         (self.number(block)).map(|look| self.0[usize::from(look)].shape)
@@ -722,6 +727,7 @@ mod tests {
     const GRASS: u16 = 8;
     const DOOR: u16 = 9;
     const LADDER: u16 = 10;
+    const TILE: u16 = 11;
     const UNKNOWN: u16 = 999;
 
     const FULL_BRIGHTNESS: i8 = 127;
@@ -763,6 +769,10 @@ mod tests {
             },
             look(Shape::Door, 0.0),
             look(Shape::Ladder, 0.0),
+            BlockLook {
+                role: Role::Slope,
+                ..look(Shape::Cube, 0.08)
+            },
         ])
     }
 
@@ -1060,19 +1070,50 @@ mod tests {
         }
     }
 
+    /// Steps up to the south that go through three chunks.
+    #[test]
+    fn stairs_become_one_plane_also_between_chunks() {
+        let looks = looks();
+        let block = |pos: IVec3| {
+            let is_step = (28..36).contains(&pos.x) && pos.y == pos.z && (20..44).contains(&pos.y);
+            if is_step { TILE } else { AIR }
+        };
+        for detail in 0..=MAX_DETAIL {
+            let (mut tops, mut area) = (0, 0.0);
+            for chunk in 0..8 {
+                let origin = (IVec3::new(chunk, chunk >> 1, chunk >> 2) & 1) * SIZE;
+                let meshes = build(&looks, origin, detail, |pos| Some(block(origin + pos)));
+                for [a, b, c] in triangles(&meshes, origin) {
+                    let across = (b - a).cross(c - a);
+                    if across.y <= 0.0 {
+                        continue;
+                    }
+                    tops += 1;
+                    area += across.length() / 2.0;
+                    for corner in [a, b, c] {
+                        assert!((corner.y - corner.z).abs() < 0.01, "{corner}");
+                    }
+                }
+            }
+            assert!(tops > 0);
+            let expected = 8.0 * 24.0 * 2.0_f32.sqrt();
+            assert!((area - expected).abs() < 0.5, "{area} is not {expected}");
+        }
+    }
+
     #[test]
     fn there_are_no_holes_between_blocks_and_chunks() {
         const WIDTH: i32 = 5;
-        for seed in 0..12_u32 {
+        for seed in 0..24_u32 {
             // Around the corner where 8 chunks meet.
             let start = IVec3::splat(SIZE - 2);
             let random = |pos: IVec3, salt: u32| hash(pos, 100 * seed + salt);
             let block = |pos: IVec3| {
                 let inside =
                     (pos - start).min_element() >= 0 && (pos - start).max_element() < WIDTH;
-                let filled = inside && random(pos, 1) < 0.2 + 0.05 * seed as f32;
+                let filled = inside && random(pos, 1) < 0.2 + 0.05 * (seed % 12) as f32;
                 if filled {
-                    [BRICK, STONE, LOG][(random(pos, 2) * 3.0) as usize]
+                    [BRICK, STONE, LOG, TILE, TILE, TILE][(random(pos, 2) * 6.0) as usize]
                 } else {
                     AIR
                 }
@@ -1486,6 +1527,10 @@ mod tests {
             [worst, DOOR, AIR],
             [LEAVES, DOOR, AIR],
             [PLANT, LADDER, AIR],
+            [TILE, AIR, AIR],
+            [TILE, worst, AIR],
+            [TILE, PLANT, AIR],
+            [TILE, DOOR, AIR],
         ] {
             let block = |pos: IVec3| {
                 let is_inside = (pos & (SIZE - 1)) == pos;

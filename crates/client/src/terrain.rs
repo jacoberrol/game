@@ -12,6 +12,7 @@ use game_core::block::BlockState;
 use game_core::catalog::{AIR, MAX_LIGHT};
 use game_core::chunk::Chunk;
 use game_core::position::{BlockPos, ChunkPos, LocalPos};
+use game_core::slope::{Role, Slope};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 
@@ -338,8 +339,9 @@ impl Terrain {
         }
     }
 
-    /// Whether a change at `place` can be seen in the mesh of a chunk not far away. Leaves and
-    /// doors look far around them, and other blocks only at those next to them.
+    /// Whether a change at `place` can be seen in the mesh of a chunk not far away. Leaves, doors
+    /// and slopes look far around them, and other blocks only at those next to them. What is next
+    /// to a slope changes with it.
     fn shows_change(&self, origin: IVec3, place: IVec3) -> bool {
         let last = origin + CHUNK_SIZE as i32 - 1;
         let nearest = place.clamp(origin, last);
@@ -351,8 +353,10 @@ impl Terrain {
             (low.z..=high.z).any(|z| {
                 (low.x..=high.x).any(|x| {
                     let block = BlockPos::new(x, y, z).and_then(|pos| self.block(pos));
-                    let shape = block.and_then(|block| self.looks.shape(block));
-                    matches!(shape, Some(Shape::Clump | Shape::Door))
+                    block.is_some_and(|block| {
+                        matches!(self.looks.shape(block), Some(Shape::Clump | Shape::Door))
+                            || self.looks.role(block) == Role::Slope
+                    })
                 })
             })
         })
@@ -380,6 +384,13 @@ impl Terrain {
     /// `None` for air.
     pub fn shape(&self, block: u16) -> Option<Shape> {
         self.looks.shape(block)
+    }
+
+    /// What is cut off the block at a position.
+    pub fn slope(&self, pos: BlockPos) -> Slope {
+        Slope::at(pos, |pos| {
+            (self.block(pos)).map_or(Role::Solid, |block| self.looks.role(block))
+        })
     }
 
     /// Whether no block hides `to` from `from`. Glass and plants hide nothing, and neither does
@@ -1042,7 +1053,8 @@ pub mod tests {
     const OPEN_DOOR: u16 = 7 | 7 << 13;
 
     /// Air, and blocks of many kinds: 1 and 2 are cubes, 3 is leaves, 4 is glass, 5 is a cube that
-    /// shines, 6 a plant that shines a little and 7 a door.
+    /// shines, 6 a plant that shines a little, 7 a door and
+    /// 8 forms slopes.
     pub fn terrain_of_many_kinds() -> Terrain {
         let look = |shape, rounding| BlockLook {
             shape,
@@ -1070,6 +1082,10 @@ pub mod tests {
             shining(Shape::Cube, MAX_LIGHT),
             shining(Shape::Plant, 4),
             look(Shape::Door, 0.0),
+            BlockLook {
+                role: Role::Slope,
+                ..look(Shape::Cube, 0.08)
+            },
         ];
         let mut terrain = Terrain::new(Looks(looks), VIEW);
         for column in columns_in_view(Vec3::splat(1000.0), VIEW + 1.5 * CHUNK) {
@@ -1092,7 +1108,8 @@ pub mod tests {
             let offset = Vec3::new(random(1), random(2), random(3)) * 12.0 - 6.0;
             let place = corner + offset.floor().as_ivec3();
             let pos = BlockPos::new(place.x, place.y, place.z).unwrap();
-            let block = (random(4) * 8.0) as u16;
+            // Slopes need many blocks of their kind.
+            let block = (random(4) * 12.0).min(8.0) as u16;
             changed.set_block(pos, block);
             blocks.insert(pos, block);
             // Often while the changes before are still being built.

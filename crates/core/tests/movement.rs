@@ -78,21 +78,25 @@ fn flat_with(x: i32, y: i32, z: i32) -> impl Fn(BlockPos) -> bool {
     move |pos| flat(pos) || coordinates(pos) == (x, y, z)
 }
 
-/// Moves for one tick in a world without ladders.
+/// A world without ladders and slopes.
+fn spaces(solid: impl Fn(BlockPos) -> bool) -> impl Fn(BlockPos) -> Space {
+    move |pos| {
+        if solid(pos) {
+            Space::Solid
+        } else {
+            Space::Free
+        }
+    }
+}
+
+/// Moves for one tick in a world without ladders and slopes.
 fn move_once(
     settings: &Settings,
     player: Player,
     input: Input,
     solid: impl Fn(BlockPos) -> bool,
 ) -> Player {
-    let space = |pos| {
-        if solid(pos) {
-            Space::Solid
-        } else {
-            Space::Free
-        }
-    };
-    movement::step(settings, player, input, space)
+    movement::step(settings, player, input, spaces(solid))
 }
 
 fn run(mut player: Player, input: Input, ticks: usize, solid: impl Fn(BlockPos) -> bool) -> Player {
@@ -541,7 +545,7 @@ impl World {
 
 /// Flies some blocks in one frame.
 fn glide(from: [f64; 3], way: [f64; 3], solid: impl Fn(BlockPos) -> bool) -> [f64; 3] {
-    let end = fly(&settings(), from, way, &solid);
+    let end = fly(&settings(), from, way, spaces(&solid));
     assert!(
         !is_inside_solid(at(end[0], end[1], end[2]), solid),
         "{end:?}"
@@ -602,10 +606,10 @@ fn a_flight_slides_along_walls_and_through_a_narrow_tunnel() {
     // A block that appears around the player there lets them out, but not into the rock.
     let blocked = |pos| tunnel(pos) || coordinates(pos).0 == 50;
     for way in [-1.0, 1.0] {
-        let out = fly(&settings(), start, [way * 2.0, 0.0, 0.0], blocked);
+        let out = fly(&settings(), start, [way * 2.0, 0.0, 0.0], spaces(blocked));
         assert_close(out, [50.5 + way * 2.0, 50.0, 50.5]);
     }
-    let end = fly(&settings(), start, [0.0, 2.0, 2.0], blocked);
+    let end = fly(&settings(), start, [0.0, 2.0, 2.0], spaces(blocked));
     assert_close(end, start);
 }
 
@@ -725,7 +729,7 @@ fn only_places_in_and_above_the_world_are_in_reach() {
 
 #[test]
 fn a_moved_player_fits_where_there_is_room_except_for_rounding() {
-    let fits = |x, y, z| fit(&settings(), [x, y, z], flat_with(7, GROUND, 5));
+    let fits = |x, y, z| fit(&settings(), [x, y, z], spaces(flat_with(7, GROUND, 5)));
     let ground = f64::from(GROUND);
     // Exactly there, also in the air and above the world.
     for y in [ground, ground + 0.4, 200.0] {
@@ -743,7 +747,7 @@ fn a_moved_player_fits_where_there_is_room_except_for_rounding() {
     wall(8.3 - 1e-4, ground, 8.3);
     wall(6.7 + 1e-4, ground - 1e-4, 6.7);
     // The edges of the world count too.
-    let [x, y, _] = fit(&settings(), [0.2999, -1e-4, 5.5], |_| false).unwrap();
+    let [x, y, _] = fit(&settings(), [0.2999, -1e-4, 5.5], spaces(|_| false)).unwrap();
     assert_close([x, y, 0.0], [0.3, 0.0, 0.0]);
 
     // More than that is inside.
@@ -759,7 +763,8 @@ fn a_moved_player_fits_where_there_is_room_except_for_rounding() {
 
 #[test]
 fn a_player_in_something_solid_is_raised_to_the_first_free_place() {
-    let raised = |player, solid: &dyn Fn(BlockPos) -> bool| raise(&settings(), player, solid);
+    let raised =
+        |player, solid: &dyn Fn(BlockPos) -> bool| raise(&settings(), player, spaces(solid));
 
     let free = standing(5.5, 5.5);
     assert_eq!(raised(free, &flat), free);

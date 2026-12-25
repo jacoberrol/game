@@ -233,6 +233,16 @@ pub const MAX_LIGHT: u8 = 15;
 /// Most colors in one list.
 pub const MAX_COLORS: usize = 3;
 
+impl Pattern {
+    /// Whether it is painted on a whole cube that hides what is behind it.
+    pub fn is_cube(self) -> bool {
+        !matches!(
+            self,
+            Self::Leaves | Self::Plant | Self::Glass | Self::Door | Self::Ladder
+        )
+    }
+}
+
 impl Look {
     /// What is wrong with the numbers, if anything. They can come from an untrusted server.
     fn problem(&self) -> Option<&'static str> {
@@ -313,6 +323,7 @@ impl Catalog {
         catalog.check_lights()?;
         catalog.check_storages()?;
         catalog.check_doors_and_ladders()?;
+        catalog.check_slopes()?;
         catalog.check_references()?;
         catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
@@ -413,6 +424,22 @@ impl Catalog {
         Ok(())
     }
 
+    /// A slope is drawn as a cube with a part cut off, which must be solid to be walked on.
+    fn check_slopes(&self) -> Result<(), CatalogError> {
+        let is_wrong = |item: &&Item| {
+            item.block.as_ref().is_some_and(|block| {
+                let look = block.look.clone().unwrap_or_default();
+                block.slopes && (!block.solid || !look.pattern.is_cube())
+            })
+        };
+        match self.items.iter().find(is_wrong) {
+            Some(item) => Err(CatalogError::Slope {
+                item: item.id.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     fn check_references(&self) -> Result<(), CatalogError> {
         for recipe in &self.recipes {
             for id in recipe.inputs.keys().chain([&recipe.output.item]) {
@@ -509,6 +536,10 @@ pub enum CatalogError {
         item: String,
         problem: &'static str,
     },
+    /// A block cannot form slopes.
+    Slope {
+        item: String,
+    },
     UnknownItem {
         output: String,
         item: String,
@@ -546,6 +577,12 @@ impl fmt::Display for CatalogError {
             }
             Self::DoorOrLadder { item, problem } => {
                 write!(f, "invalid door or ladder \"{item}\": {problem}")
+            }
+            Self::Slope { item } => {
+                write!(
+                    f,
+                    "\"{item}\" cannot form slopes: only a solid block that looks like a cube can"
+                )
             }
             Self::UnknownItem { output, item } => {
                 write!(

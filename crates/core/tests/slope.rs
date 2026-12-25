@@ -1,0 +1,586 @@
+//! Roofs of blocks laid as stairs: their shape, and how players walk and build on them.
+
+use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use game_core::building::{self, BlockRules};
+use game_core::catalog::{AIR, Catalog, ItemNumbers};
+use game_core::movement::{self, Input, Player, Settings, Space, Spaces};
+use game_core::position::BlockPos;
+use game_core::slope::Slope;
+
+const ITEMS: &str = include_str!("../../../data/items.toml");
+const RECIPES: &str = include_str!("../../../data/recipes.toml");
+const MOVEMENT: &str = include_str!("../../../data/movement.toml");
+const BUILDING: &str = include_str!("../../../data/building.toml");
+
+const TILE: u16 = 1;
+const STONE: u16 = 2;
+const DOOR: u16 = 3;
+
+const HALF_WIDTH: f64 = 0.3;
+const HEIGHT: f64 = 1.8;
+const WALK_PER_TICK: f64 = 4.5 / 20.0;
+/// Rounding in the height of a slope.
+const TINY: f64 = 1e-6;
+
+struct World {
+    blocks: HashMap<[i32; 3], u16>,
+    spaces: Spaces,
+    rules: BlockRules,
+    settings: Settings,
+}
+
+impl World {
+    fn new(blocks: impl IntoIterator<Item = ([i32; 3], u16)>) -> Self {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let names = ["roof_tile", "stone_brick", "door"].map(str::to_owned);
+        let numbers = ItemNumbers::from_entries((1..).zip(names)).unwrap();
+        let building = building::Settings::parse(BUILDING).unwrap();
+        Self {
+            blocks: blocks.into_iter().collect(),
+            spaces: Spaces::new(&catalog, &numbers),
+            rules: BlockRules::new(building, &catalog, &numbers),
+            settings: Settings::parse(MOVEMENT).unwrap(),
+        }
+    }
+
+    /// Only tiles.
+    fn tiles(places: impl IntoIterator<Item = [i32; 3]>) -> Self {
+        Self::new(places.into_iter().map(|place| (place, TILE)))
+    }
+
+    /// A roof that is as many blocks higher than y = 20 as `level` says, one block thick, above
+    /// stone up to y = 10.
+    fn roof(width: i32, level: impl Fn(i32, i32) -> Option<i32>) -> Self {
+        let places = (0..width).flat_map(|x| (0..width).map(move |z| (x, z)));
+        let tiles = places.filter_map(|(x, z)| Some([x + 40, level(x, z)? + 20, z + 40]));
+        Self::tiles(tiles)
+    }
+
+    fn block(&self, pos: BlockPos) -> Option<u16> {
+        let place = [pos.x(), pos.y(), pos.z()].map(|at| at as i32);
+        let ground = if place[1] < 10 { STONE } else { AIR };
+        Some(*self.blocks.get(&place).unwrap_or(&ground))
+    }
+
+    fn space(&self, pos: BlockPos) -> Space {
+        self.spaces.space(pos, |pos| self.block(pos))
+    }
+
+    fn slope(&self, [x, y, z]: [i32; 3]) -> Slope {
+        match self.space(BlockPos::new(x, y, z).unwrap()) {
+            Space::Slope(slope) => slope,
+            other => panic!("{other:?} at {x} {y} {z}"),
+        }
+    }
+
+    /// The heights of a block at its corners: at the start of x and z, the end of x, the end of z
+    /// and the end of both. Then that in the middle.
+    fn heights(&self, block: [i32; 3]) -> [f64; 5] {
+        let slope = self.slope(block);
+        [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)]
+            .map(|(x, z)| slope.height(x, z))
+    }
+
+    /// The highest solid place at or below a height.
+    fn ground(&self, x: f64, z: f64, below: f64) -> f64 {
+        let column = |y: i32| {
+            let pos = BlockPos::new(x.floor() as i32, y, z.floor() as i32)?;
+            match self.space(pos) {
+                Space::Solid => Some(f64::from(y) + 1.0),
+                Space::Slope(slope) => Some(f64::from(y) + slope.height(x.fract(), z.fract())),
+                _ => None,
+            }
+        };
+        let tops = (0..=below.floor() as i32).rev().filter_map(column);
+        tops.filter(|top| *top <= below).fold(0.0, f64::max)
+    }
+
+    /// Whether any of many points in a player is in something solid.
+    fn is_inside(&self, [x, y, z]: [f64; 3]) -> bool {
+        let across = [-0.299_999, -0.2, -0.1, 0.0, 0.1, 0.2, 0.299_999];
+        let up = [TINY, 0.3, 0.6, 0.9, 1.2, 1.5, HEIGHT - TINY];
+        across.iter().any(|by_x| {
+            across.iter().any(|by_z| {
+                up.iter().any(|by_y| {
+                    let (x, y, z) = (x + by_x, y + by_y, z + by_z);
+                    let pos = BlockPos::new(x as i32, y as i32, z as i32).unwrap();
+                    match self.space(pos) {
+                        Space::Solid => true,
+                        Space::Slope(slope) => {
+                            y.fract() < slope.height(x.fract(), z.fract()) - TINY
+                        }
+                        _ => false,
+                    }
+                })
+            })
+        })
+    }
+
+    #[track_caller]
+    fn step(&self, player: Player, input: Input) -> Player {
+        let next = movement::step(&self.settings, player, input, |pos| self.space(pos));
+        assert!(!self.is_inside(next.position), "{player:?} {next:?}");
+        next
+    }
+
+    #[track_caller]
+    fn land(&self, position: [f64; 3]) -> Player {
+        let mut player = Player {
+            position,
+            velocity: [0.0; 3],
+            on_ground: false,
+        };
+        for _ in 0..100 {
+            player = self.step(player, IDLE);
+        }
+        assert!(player.on_ground, "{player:?}");
+        player
+    }
+}
+
+const IDLE: Input = Input {
+    right: 0.0,
+    forward: 0.0,
+    jump: false,
+    yaw: 0.0,
+    pitch: 0.0,
+};
+
+fn walk(yaw: f64) -> Input {
+    Input {
+        forward: 1.0,
+        yaw,
+        ..IDLE
+    }
+}
+
+const EAST: f64 = FRAC_PI_2;
+const WEST: f64 = -FRAC_PI_2;
+const SOUTH: f64 = PI;
+
+/// Numbers that look random, from 0 to 1.
+fn random(seed: u32) -> impl FnMut() -> f64 {
+    let mut state = seed.wrapping_mul(0x9e37_79b1) | 1;
+    move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f64::from(state >> 16) / 65536.0
+    }
+}
+
+/// How high a roof with slopes on all four sides is above its eaves.
+fn hipped(from: (i32, i32), to: (i32, i32)) -> impl Fn(i32, i32) -> Option<i32> {
+    move |x, z| {
+        let level = (x - from.0).min(to.0 - x).min(z - from.1).min(to.1 - z);
+        (level >= 0).then_some(level)
+    }
+}
+
+/// Seven blocks wide with a ridge along z at x = 43, and gables at both ends.
+fn gabled() -> World {
+    World::roof(12, |x, _| (x <= 6).then_some(x.min(6 - x)))
+}
+
+/// A few roofs that grow into each other.
+fn random_roof(random: &mut impl FnMut() -> f64) -> World {
+    let mut pick = |most: f64| (random() * most) as i32;
+    let parts: Vec<_> = (0..1 + pick(3.0))
+        .map(|_| {
+            let from = (pick(8.0), pick(8.0));
+            hipped(from, (from.0 + 2 + pick(9.0), from.1 + 2 + pick(9.0)))
+        })
+        .collect();
+    World::roof(20, |x, z| parts.iter().filter_map(|part| part(x, z)).max())
+}
+
+#[test]
+fn stairs_become_a_slope_from_the_eaves_to_the_ridge() {
+    let world = gabled();
+    for z in [40, 45, 51] {
+        for level in 0..3 {
+            let up_east = [0.0, 1.0, 0.0, 1.0, 0.5];
+            assert_eq!(world.heights([40 + level, 20 + level, z]), up_east);
+            let up_west = [1.0, 0.0, 1.0, 0.0, 0.5];
+            assert_eq!(world.heights([46 - level, 20 + level, z]), up_west);
+        }
+        // The ridge is a peak at half the height.
+        assert_eq!(world.heights([43, 23, z]), [0.0, 0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(world.slope([43, 23, z]).height(0.5, 0.0), 0.5);
+    }
+}
+
+#[test]
+fn corners_of_a_roof_are_closed() {
+    let world = World::roof(12, hipped((0, 0), (6, 8)));
+    // At the eaves too, although no block is right behind the corner.
+    for level in 0..3 {
+        let y = 20 + level;
+        let (east, south) = (46 - level, 48 - level);
+        let corner = [0.0, 0.0, 0.0, 1.0, 0.5];
+        assert_eq!(world.heights([40 + level, y, 40 + level]), corner);
+        assert_eq!(world.heights([east, y, south]), [1.0, 0.0, 0.0, 0.0, 0.5]);
+    }
+
+    // Where two parts of a house meet, the slopes meet in a valley.
+    let both = |x: i32, z: i32| hipped((0, 0), (12, 6))(x, z).max(hipped((0, 0), (6, 12))(x, z));
+    let world = World::roof(13, both);
+    for level in 0..3 {
+        let valley = [46 - level, 20 + level, 46 - level];
+        assert_eq!(world.heights(valley), [1.0, 1.0, 1.0, 0.0, 0.5]);
+    }
+}
+
+/// The surface of a roof has no steps, whatever its parts are.
+#[test]
+fn neighbors_are_as_high_as_each_other_where_they_meet() {
+    let mut random = random(1);
+    for _ in 0..300 {
+        let world = random_roof(&mut random);
+        let tops: HashMap<_, _> = (world.blocks.keys())
+            .map(|&[x, y, z]| ((x, z), y))
+            .collect();
+        for (&(x, z), &y) in &tops {
+            for (by_x, by_z) in [(1, 0), (0, 1)] {
+                let Some(&beside) = tops.get(&(x + by_x, z + by_z)) else {
+                    continue;
+                };
+                let slope = world.slope([x, y, z]);
+                let next = world.slope([x + by_x, beside, z + by_z]);
+                for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let at = |end: f64| if by_x == 1 { (end, part) } else { (part, end) };
+                    let ((x1, z1), (x2, z2)) = (at(1.0), at(0.0));
+                    let own = f64::from(y) + slope.height(x1, z1);
+                    let other = f64::from(beside) + next.height(x2, z2);
+                    assert_eq!(own, other, "at {x} {y} {z} of {:?}", world.blocks);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn walls_floors_and_single_blocks_stay_whole() {
+    let floor = (0..5).flat_map(|x| (0..5).map(move |z| [40 + x, 20, 40 + z]));
+    let wall = (0..5).flat_map(|x| (0..4).map(move |y| [60 + x, 20 + y, 40]));
+    let world = World::tiles(floor.chain(wall).chain([[80, 20, 40]]));
+    for &block in world.blocks.keys() {
+        assert_eq!(world.slope(block), Slope::WHOLE, "{block:?}");
+    }
+
+    // On top of a floor, a block is where slopes from all sides meet.
+    let floor = (38..43).flat_map(|x| (38..43).map(move |z| [x, 20, z]));
+    let world = World::tiles(floor.chain([[40, 21, 40]]));
+    assert_eq!(world.heights([40, 21, 40]), [0.0, 0.0, 0.0, 0.0, 0.5]);
+    assert_eq!(world.slope([39, 20, 40]), Slope::WHOLE);
+}
+
+#[test]
+fn a_flat_top_and_the_lowest_row_between_two_roofs_stay_whole() {
+    // Up, three level blocks, down, and up again.
+    let levels = [0, 1, 2, 2, 2, 1, 0, 1, 2];
+    let world = World::roof(9, |x, _| Some(levels[x as usize]));
+    let at = |x: i32| world.heights([40 + x, 20 + levels[x as usize], 44]);
+    for (x, ends) in [
+        (1, [0.0, 1.0]),
+        (2, [0.0, 1.0]),
+        (4, [1.0, 0.0]),
+        (7, [0.0, 1.0]),
+    ] {
+        assert_eq!(at(x)[..2], ends, "{x}");
+    }
+    for x in [3, 6] {
+        assert_eq!(at(x), [1.0; 5], "{x}");
+    }
+}
+
+#[test]
+fn other_blocks_do_not_change_a_slope_beside_them_but_one_on_top_does() {
+    let stairs = [[40, 20, 40], [41, 21, 40], [42, 22, 40]];
+    let slope = World::tiles(stairs).slope([41, 21, 40]);
+    assert_ne!(slope, Slope::WHOLE);
+    let with = |place, block| {
+        let tiles = stairs.map(|stair| (stair, TILE));
+        World::new(tiles.into_iter().chain([(place, block)])).slope([41, 21, 40])
+    };
+    // Such as a chimney below it.
+    assert_eq!(with([40, 21, 40], STONE), slope);
+    assert_eq!(with([41, 22, 40], STONE), Slope::WHOLE);
+    // A door is the same whether it is open or not.
+    assert_eq!(with([41, 22, 40], DOOR), Slope::WHOLE);
+    assert_eq!(with([41, 22, 40], DOOR | 1 << 15), Slope::WHOLE);
+}
+
+#[test]
+fn the_highest_place_in_any_part_is_found() {
+    let mut random = random(2);
+    for _ in 0..40 {
+        let world = random_roof(&mut random);
+        for &block in world.blocks.keys() {
+            let slope = world.slope(block);
+            let [x, z] = [0, 1].map(|_| {
+                let (a, b) = (random() * 1.4 - 0.2, random() * 1.4 - 0.2);
+                [a.min(b), a.max(b)]
+            });
+            let steps = |[low, high]: [f64; 2]| {
+                (0..=20)
+                    .map(move |step| (low + (high - low) * f64::from(step) / 20.0).clamp(0.0, 1.0))
+            };
+            let heights = steps(x).flat_map(|x| steps(z).map(move |z| slope.height(x, z)));
+            let most = heights.fold(0.0, f64::max);
+            let top = slope.top(x, z);
+            assert!(
+                top >= most - 1e-9 && top < most + 0.08,
+                "{top} {most} {slope:?} {x:?} {z:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn walking_over_a_roof_needs_no_jump_and_keeps_its_speed() {
+    for (start, yaw) in [(39.6, EAST), (47.4, WEST)] {
+        let mut world = gabled();
+        // Something to start from in front of the eaves.
+        world.blocks.insert([start as i32, 19, 45], STONE);
+        let mut player = world.land([start, 20.0, 45.5]);
+        let mut highest = 0.0_f64;
+        for tick in 1..=30 {
+            player = world.step(player, walk(yaw));
+            let [x, y, _] = player.position;
+            let expected = start + yaw.signum() * WALK_PER_TICK * f64::from(tick);
+            assert!((x - expected).abs() < 1e-9, "tick {tick}: {player:?}");
+            assert!(player.on_ground, "tick {tick}: {player:?}");
+            // On the highest place below the feet.
+            let sides = [-HALF_WIDTH, 0.0, HALF_WIDTH];
+            let ground = sides.map(|by| world.ground(x + by, 45.5, y + TINY));
+            let ground = ground.into_iter().fold(0.0, f64::max);
+            let is_ridge = (y - 23.5).abs() < TINY;
+            assert!((y - ground).abs() < TINY || is_ridge, "{y} {ground}");
+            highest = highest.max(y);
+        }
+        assert_eq!(highest, 23.5);
+    }
+}
+
+#[test]
+fn nobody_slides_down_a_slope() {
+    let world = gabled();
+    let standing = world.land([41.3, 23.0, 45.5]);
+    assert!((standing.position[1] - 21.6).abs() < TINY, "{standing:?}");
+    let mut player = standing;
+    for _ in 0..100 {
+        player = world.step(player, IDLE);
+        assert_eq!(player.position, standing.position);
+        assert!(player.on_ground);
+    }
+}
+
+#[test]
+fn a_roof_can_be_walked_along_and_left_at_the_eaves_and_the_gable() {
+    let mut world = gabled();
+    // Along the slope, at one height.
+    let mut player = world.land([41.5, 24.0, 41.0]);
+    let height = player.position[1];
+    for _ in 0..40 {
+        player = world.step(player, walk(SOUTH));
+        assert_eq!((player.position[1], player.on_ground), (height, true));
+    }
+    // Over the gable, which ends at z = 52.
+    for _ in 0..40 {
+        player = world.step(player, walk(SOUTH));
+    }
+    assert_eq!((player.position[1], player.on_ground), (10.0, true));
+
+    // Down to the eaves and off.
+    let mut player = world.land([41.5, 24.0, 45.5]);
+    for _ in 0..40 {
+        player = world.step(player, walk(WEST));
+    }
+    assert_eq!((player.position[1], player.on_ground), (10.0, true));
+
+    // Under the roof, the upright back of a step is a wall.
+    world.blocks.insert([42, 19, 45], STONE);
+    let mut player = world.land([42.4, 20.0, 45.5]);
+    for _ in 0..20 {
+        player = world.step(player, walk(WEST));
+    }
+    let [x, y, _] = player.position;
+    assert!(x > 41.0 + HALF_WIDTH && y == 20.0, "{player:?}");
+}
+
+#[test]
+fn walks_and_jumps_on_random_roofs_never_enter_them() {
+    let mut random = random(3);
+    let mut on_slopes = 0;
+    for _ in 0..60 {
+        let mut world = random_roof(&mut random);
+        // Something in the way here and there, also above the head.
+        for _ in 0..8 {
+            let [x, y, z] = [(20.0, 40.0), (7.0, 20.0), (20.0, 40.0)]
+                .map(|(size, from)| (random() * size + from) as i32);
+            world.blocks.entry([x, y, z]).or_insert(STONE);
+        }
+        let mut player = world.land([45.5, 34.0, 45.5]);
+        let mut input = IDLE;
+        for tick in 0..400 {
+            if tick % 25 == 0 {
+                input = Input {
+                    jump: random() < 0.3,
+                    ..walk(random() * 2.0 * PI)
+                };
+            }
+            // Stays near the roof.
+            let [x, _, z] = player.position;
+            if !(42.0..56.0).contains(&x) || !(42.0..56.0).contains(&z) {
+                input.yaw = (49.0 - x).atan2(z - 49.0);
+            }
+            let before = player;
+            player = world.step(before, input);
+            assert_eq!(player, world.step(before, input));
+            on_slopes += u32::from(player.on_ground && player.position[1].fract() != 0.0);
+        }
+    }
+    assert!(on_slopes > 1000, "{on_slopes}");
+}
+
+#[test]
+fn a_change_under_a_player_neither_traps_nor_drops_them() {
+    let mut world = gabled();
+    let player = world.land([41.5, 24.0, 45.5]);
+    assert!(player.position[1] < 21.9);
+    // Without the steps next to it, the block becomes whole and lifts the player.
+    let beside = [[40, 20], [42, 22]].map(|[x, y]| (44..=46).map(move |z| [x, y, z]));
+    let beside: Vec<_> = beside.into_iter().flatten().collect();
+    for block in &beside {
+        world.blocks.remove(block);
+    }
+    assert_eq!(world.slope([41, 21, 45]), Slope::WHOLE);
+    let lifted = world.step(player, IDLE);
+    assert_eq!((lifted.position[1], lifted.on_ground), (22.0, true));
+
+    // With them, it lets the player down again.
+    world
+        .blocks
+        .extend(beside.iter().map(|&block| (block, TILE)));
+    let down = (0..10).fold(lifted, |player, _| world.step(player, IDLE));
+    assert_eq!(down.position, player.position);
+
+    // Without room above them, players stay where they are and can only leave.
+    for block in &beside {
+        world.blocks.remove(block);
+    }
+    world.blocks.insert([41, 23, 45], STONE);
+    let step = |player, input| {
+        let space = |pos| world.space(pos);
+        movement::step(&world.settings, player, input, space)
+    };
+    assert_eq!(step(player, IDLE).position, player.position);
+    let out = (0..10).fold(player, |player, _| step(player, walk(WEST)));
+    assert!(!world.is_inside(out.position), "{out:?}");
+}
+
+#[test]
+fn flying_goes_along_a_slope_and_never_through_it() {
+    let world = gabled();
+    let fly = |from, way| {
+        let end = movement::fly(&world.settings, from, way, |pos| world.space(pos));
+        assert!(!world.is_inside(end), "{from:?} {way:?} {end:?}");
+        end
+    };
+    // Straight on against the roof, and up to the ridge.
+    let mut place = [38.0, 20.1, 45.5];
+    while place[0] < 43.45 {
+        let next = fly(place, [0.1, 0.0, 0.0]);
+        assert!((next[0] - place[0] - 0.1).abs() < 1e-9, "{next:?}");
+        place = next;
+    }
+    assert_eq!(place[1], 23.5);
+    // Down onto it, slowly and fast.
+    for speed in [0.1, 50.0] {
+        let mut place = [41.5, 30.0, 45.5];
+        for _ in 0..200 {
+            place = fly(place, [0.0, -speed, 0.0]);
+        }
+        assert!((place[1] - 21.8).abs() < TINY, "{place:?}");
+    }
+    let mut random = random(4);
+    for _ in 0..200 {
+        let mut place = [43.0, 26.0, 45.5];
+        for _ in 0..20 {
+            let mut way = || random() * 6.0 - 3.0;
+            place = fly(place, [way(), way(), way()]);
+        }
+    }
+
+    // A camera is less exact, and that alone is not inside.
+    let on_slope = world.land([41.3, 24.0, 45.5]).position;
+    let fit = |by_x, by_y| {
+        let near = [on_slope[0] + by_x, on_slope[1] + by_y, on_slope[2]];
+        movement::fit(&world.settings, near, |pos| world.space(pos))
+    };
+    for error in [-2e-4, 2e-4] {
+        let fits = fit(error, -1e-4).unwrap();
+        assert!(!world.is_inside(fits) && (fits[1] - on_slope[1]).abs() < 1e-3);
+    }
+    assert_eq!(fit(0.0, -0.1), None);
+}
+
+/// Compares with walking along the look in tiny steps.
+#[test]
+fn looks_hit_what_is_left_of_a_block_and_go_on_through_the_rest() {
+    let mut random = random(5);
+    let (mut hits, mut wrong) = (0, 0);
+    for _ in 0..40 {
+        let world = random_roof(&mut random);
+        for _ in 0..50 {
+            let eye = [42.0, 21.0, 42.0].map(|from| from + 10.0 * random());
+            let (yaw, pitch) = (random() * 7.0, (random() - 0.7) * 2.0);
+            let direction = [
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+                -yaw.cos() * pitch.cos(),
+            ];
+            let solid_at = |distance: f64| {
+                let [x, y, z] = [0, 1, 2].map(|axis| eye[axis] + direction[axis] * distance);
+                let pos = BlockPos::new(x as i32, y as i32, z as i32)?;
+                let is_solid = match world.space(pos) {
+                    Space::Solid => true,
+                    Space::Slope(slope) => y.fract() <= slope.height(x.fract(), z.fract()),
+                    _ => false,
+                };
+                is_solid.then_some(pos)
+            };
+            let first = (0..5000).find_map(|step| solid_at(f64::from(step) / 1000.0));
+            let found = (world.rules).find_target(eye, yaw, pitch, |pos| world.block(pos));
+            // The steps can miss an edge.
+            wrong += u32::from(found.map(|found| found.block) != first);
+            hits += u32::from(found.is_some());
+        }
+    }
+    assert!(hits > 200 && wrong < 10, "{hits} {wrong}");
+}
+
+#[test]
+fn a_new_block_goes_to_the_side_where_the_look_came_in() {
+    let world = World::tiles([[40, 20, 40], [41, 21, 40], [42, 22, 40]]);
+    let block_at = |pos| world.block(pos);
+    let target = |eye, pitch| {
+        let target = (world.rules).find_target(eye, EAST, pitch, block_at);
+        target.map(|target| (target.block.x(), target.side.unwrap()))
+    };
+    // From the front, and from above.
+    assert_eq!(target([38.5, 21.4, 40.5], 0.0), Some((41, [-1, 0, 0])));
+    assert_eq!(target([41.2, 23.9, 40.5], -1.5), Some((41, [0, 1, 0])));
+    // Through what is cut off the lowest block to the one behind it.
+    assert_eq!(target([39.5, 20.95, 40.5], 0.1), Some((41, [-1, 0, 0])));
+
+    // Nothing fits into the part that is cut off.
+    let can_place = |x, y| {
+        let place = BlockPos::new(x, y, 40).unwrap();
+        let builder = [39.5, 21.0, 42.5];
+        (world.rules).can_place(&world.settings, TILE, place, builder, &[], block_at)
+    };
+    assert!(!can_place(41, 21));
+    assert!(can_place(40, 21));
+}

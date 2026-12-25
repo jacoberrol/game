@@ -23,6 +23,7 @@ use crate::audio::Audio;
 use crate::bar::{Bar, BarFile};
 use crate::camera::Camera;
 use crate::flight::Flight;
+use crate::highlight::Highlight;
 use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::inventory::InventoryPage;
@@ -31,7 +32,7 @@ use crate::menu::Menu;
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Change, Page, PageKeys};
-use crate::render::{Gpu, Highlight, Scene};
+use crate::render::{Gpu, Scene};
 use crate::session::{Game, Hands, Session, StorageUse};
 use crate::solo::Solo;
 use crate::sound::Sound;
@@ -527,6 +528,7 @@ impl GameWindow {
             if let (Some(eyes), Some(look)) = (eyes, game.own_look()) {
                 let feet = eyes - Vec3::Y * game.movement.eye_height() as f32;
                 let in_air = game.is_in_air(feet);
+                let feet = game.on_slope(feet);
                 players.extend(self.flight.body(look, feet, in_air, now));
             }
             if let (false, Some(icons)) = (self.flight.is_on() || self.page.is_some(), &self.icons)

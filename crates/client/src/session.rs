@@ -9,7 +9,7 @@ use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::{Inventory, InventoryError};
-use game_core::movement::{self, Input, Player, Settings, Space, Spaces};
+use game_core::movement::{self, Input, Player, Settings, Spaces};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
 use game_proto::{
@@ -25,7 +25,7 @@ use crate::noise::{self, Noise, Noises};
 use crate::notices::{Notices, Refusal};
 use crate::people::{Look, PEOPLE};
 use crate::players::Players;
-use crate::pose::is_in_air;
+use crate::pose::{is_in_air, on_slope};
 use crate::prediction::{Clock, Prediction};
 use crate::server_clock::ServerClock;
 use crate::terrain::{Terrain, VIEW_DISTANCE};
@@ -458,12 +458,12 @@ impl Game {
     /// Where the eyes of someone get who flies from `eyes` along a way. Solid blocks stop them as
     /// they do on foot, and so does land that is not here yet, which would look like nothing.
     pub fn fly(&self, eyes: Vec3, way: Vec3) -> Vec3 {
-        let is_solid = |pos| self.spaces.is_solid(self.terrain.block(pos));
+        let space = |pos| (self.spaces).space(pos, |pos| self.terrain.block(pos));
         let height = DVec3::Y * self.movement.eye_height();
         let feet = (eyes.as_dvec3() - height).to_array();
         // The camera is not exact, and could touch a wall that it slides along.
-        let feet = movement::fit(&self.movement, feet, is_solid).unwrap_or(feet);
-        let feet = movement::fly(&self.movement, feet, way.as_dvec3().to_array(), is_solid);
+        let feet = movement::fit(&self.movement, feet, space).unwrap_or(feet);
+        let feet = movement::fly(&self.movement, feet, way.as_dvec3().to_array(), space);
         let there = (DVec3::from(feet) + height).as_vec3();
         if self.terrain.has_land_around(there) {
             there
@@ -473,7 +473,7 @@ impl Game {
     }
 
     fn update_positions(&mut self, update: &Update, now: Instant) {
-        let space = |pos: BlockPos| self.spaces.at(self.terrain.block(pos));
+        let space = |pos| (self.spaces).space(pos, |pos| self.terrain.block(pos));
         let _correction =
             self.prediction
                 .correct(&self.movement, update.last_input, update.body, space, now);
@@ -628,8 +628,8 @@ impl Game {
         }
         let action = self.act(input, hands);
         self.hear_digging();
-        let space = |pos: BlockPos| self.spaces.at(self.terrain.block(pos));
-        let is_solid = |pos: BlockPos| space(pos) == Space::Solid;
+        let space = |pos| (self.spaces).space(pos, |pos| self.terrain.block(pos));
+        let is_solid = |pos| self.spaces.is_solid(self.terrain.block(pos));
         let before = *self.prediction.body();
         let number = self.prediction.tick(&self.movement, input, space);
         let material = |feet| {
@@ -711,7 +711,8 @@ impl Game {
     pub fn others(&self, now: Instant) -> impl Iterator<Item = (Figure, &str)> {
         self.others.at(now).filter_map(|(other, walk)| {
             let look = PEOPLE.look(other.id, &self.names)?;
-            let figure = Figure::new(look, other.position, other.yaw, walk);
+            let feet = self.on_slope(other.position);
+            let figure = Figure::new(look, feet, other.yaw, walk);
             Some((figure, self.names[&other.id].as_str()))
         })
     }
@@ -719,6 +720,13 @@ impl Game {
     /// The player's own look, once the name is known.
     pub fn own_look(&self) -> Option<Look> {
         PEOPLE.look(self.player_id, &self.names)
+    }
+
+    /// Where to draw a player with their feet here.
+    pub fn on_slope(&self, feet: Vec3) -> Vec3 {
+        on_slope(feet, |pos| {
+            (self.spaces).space(pos, |pos| self.terrain.block(pos))
+        })
     }
 
     /// Whether there is no ground close under a player's feet.
@@ -2541,29 +2549,23 @@ mod tests {
         stop().await;
     }
 
-    /// Clears the land around the player "Ann" of a saved world, and builds a wall with a door
-    /// 3 blocks to the north, and behind it one that is 4 blocks high with a ladder. Returns
-    /// where the player stands and the upper block of the door.
-    async fn build_door_and_ladder(world: &Path) -> (BlockPos, BlockPos) {
+    /// Clears the land around the player "Ann" of a saved world and builds there. `item` gets how
+    /// far to the right of the player, up and back a block is. Returns where the player stands.
+    async fn build_around_ann(
+        world: &Path,
+        item: impl Fn(i32, i32, i32) -> Option<&'static str>,
+    ) -> BlockPos {
         let (address, stop) = start_saving_server(world).await;
         let ahead = Camera::new(Vec3::ZERO, 0.0, 0.0);
         let mut ann = Front::join(address, "Ann", ahead).await;
         let game = ann.game();
         let [x, y, z] = (game.prediction.body().position).map(|value| value.floor() as i32);
-        let number = |id| game.numbers.number(id).unwrap();
-        let [stone, door, ladder] = ["stone", "door", "ladder"].map(number);
         let mut chunks = HashMap::new();
-        let places = (-3..=3).flat_map(|x| (-9..=3).map(move |z| (x, z)));
+        let places = (-3..=3).flat_map(|x| (-12..=3).map(move |z| (x, z)));
         for (right, back) in places {
             for up in -1..8 {
-                let block = match (right, up, back) {
-                    (_, -1, _) => stone,
-                    (0, 0 | 1, -3) => door,
-                    (_, 0..=3, -3) => stone,
-                    (_, 0..=3, -9..=-7) => stone,
-                    (0, 0..=3, -6) => ladder,
-                    _ => AIR,
-                };
+                let block = item(right, up, back);
+                let block = block.map_or(AIR, |id| game.numbers.number(id).unwrap());
                 let pos = BlockPos::new(x + right, y + up, z + back).unwrap();
                 let chunk = pos.chunk();
                 let chunk = chunks.entry(chunk).or_insert_with(|| {
@@ -2597,15 +2599,25 @@ mod tests {
         let feet = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5);
         assert_eq!(file.execute(place, feet).unwrap(), 1);
         file.close().unwrap();
-        let at = |up, back| BlockPos::new(x, y + up, z + back).unwrap();
-        (at(0, 0), at(1, -3))
+        BlockPos::new(x, y, z).unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn doors_and_ladders_need_no_corrections() {
         let folder = tempfile::TempDir::new().unwrap();
         let world = folder.path().join("test.world");
-        let (start, door) = build_door_and_ladder(&world).await;
+        // A wall with a door, and behind it one that is 4 blocks high with a ladder.
+        let start = build_around_ann(&world, |right, up, back| match (right, up, back) {
+            (_, -1, _) => Some("stone"),
+            (0, 0 | 1, -3) => Some("door"),
+            (_, 0..=3, -3) => Some("stone"),
+            (_, 0..=3, -9..=-7) => Some("stone"),
+            (0, 0..=3, -6) => Some("ladder"),
+            _ => None,
+        })
+        .await;
+        let [x, y, z] = [start.x(), start.y(), start.z()].map(|at| at as i32);
+        let door = BlockPos::new(x, y + 1, z - 3).unwrap();
         let (server, stop) = start_saving_server(&world).await;
         let (listener, address) = listen().await;
         start_relay(listener, server, Duration::ZERO);
@@ -2685,6 +2697,84 @@ mod tests {
         assert!((height - 4.0).abs() < 1e-6 && z < -6.5, "{height} {z}");
 
         assert!(walk.largest_correction() < 0.001, "{walk:?}");
+        drop(ann);
+        stop().await;
+    }
+
+    /// The world is built with the shapes of old worlds, which know nothing of slopes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_roof_needs_no_corrections_and_gives_back_what_it_is_made_of() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("test.world");
+        // Four steps up to a ridge 6 blocks to the north, and three down again.
+        let start = build_around_ann(&world, |_, up, back| match (up, back) {
+            (-1, _) => Some("stone"),
+            (up, -9..=-3) if up == 3 - (back + 6).abs() => Some("roof_tile"),
+            _ => None,
+        })
+        .await;
+        let (server, stop) = start_saving_server(&world).await;
+        let (listener, address) = listen().await;
+        start_relay(listener, server, Duration::ZERO);
+        let mut ann = Front::join(address, "Ann", Camera::new(Vec3::ZERO, 0.0, 0.0)).await;
+        let from_start = |ann: &mut Front| {
+            let [_, y, z] = ann.game().prediction.body().position;
+            (y - f64::from(start.y()), z - f64::from(start.z()) - 0.5)
+        };
+        let seconds = Duration::from_secs_f64;
+        let still = Input::default();
+        let north = Input {
+            forward: 1.0,
+            ..still
+        };
+        let south = Input {
+            forward: -1.0,
+            ..still
+        };
+
+        // Over the roof and back, always with the feet on it.
+        let mut walk = Walk::default();
+        for (input, is_there) in [
+            (north, (|z| z < -10.0) as fn(f64) -> bool),
+            (south, |z| z > -0.5),
+        ] {
+            let deadline = Instant::now() + seconds(10.0);
+            let mut top = 0.0_f64;
+            while !is_there(from_start(&mut ann).1) {
+                assert!(Instant::now() < deadline, "{:?}", from_start(&mut ann));
+                walk.go(&mut ann.session, input, seconds(0.05)).await;
+                top = top.max(from_start(&mut ann).0);
+            }
+            assert!((3.3..3.51).contains(&top), "{top}");
+            walk.go(&mut ann.session, still, seconds(0.5)).await;
+            assert!(from_start(&mut ann).0.abs() < 1e-6);
+        }
+        assert_eq!(walk.ticks_in_air, 0, "{walk:?}");
+
+        // Digs the step under the feet, falls through the hole and stands still.
+        while from_start(&mut ann).1 > -4.0 {
+            walk.go(&mut ann.session, north, seconds(0.05)).await;
+        }
+        walk.go(&mut ann.session, still, seconds(0.5)).await;
+        assert!(from_start(&mut ann).0 > 1.0);
+        let down = Input {
+            pitch: -1.5,
+            ..still
+        };
+        let game = ann.game();
+        let tiles = |game: &Game| game.inventory.count("roof_tile");
+        let before = tiles(game);
+        let eye = game.movement.eye(game.prediction.body().position);
+        let below = game.target(eye.into(), down.yaw, down.pitch).unwrap().block;
+        assert!(below.y() > start.y());
+        let is_gone =
+            |session: &Session| session.game.as_ref().unwrap().terrain.block(below) == Some(AIR);
+        hold(&mut ann.session, down, DIG, is_gone).await;
+        walk.go(&mut ann.session, still, seconds(1.0)).await;
+        assert_eq!(tiles(ann.game()), before + 1);
+
+        assert!(walk.largest_correction() < 0.001, "{walk:?}");
+        Walk::settle(&mut ann.session).await;
         drop(ann);
         stop().await;
     }

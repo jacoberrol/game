@@ -62,11 +62,7 @@ impl World {
 
 /// How each block number looks. The first is for numbers without an item ID, and an item
 /// without look data gets a plain look that depends on its ID.
-fn looks(
-    catalog: &Catalog,
-    numbers: &ItemNumbers,
-    spaces: &Spaces,
-) -> (Looks, Vec<Material>) {
+fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Looks, Vec<Material>) {
     let unknown = std::iter::once((None, ""));
     let entries = unknown.chain((numbers.entries()).map(|(number, id)| (Some(number), id)));
     let looks = entries.map(|(number, id)| {

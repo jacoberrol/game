@@ -3,6 +3,7 @@
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
+use game_core::movement::Space;
 use game_core::position::BlockPos;
 use glam::{Affine3A, Mat3, Quat, Vec2, Vec3};
 
@@ -276,12 +277,54 @@ pub fn step_length(speed: f32) -> f32 {
     Gait::at(speed).length / 2.0
 }
 
+/// Half of the width of a player, or a little less.
+const SIDE: f32 = 0.29;
+
+/// Where to draw someone with their feet here. On a slope, players stand with the highest edge of
+/// their feet, so that the middle would hang in the air.
+pub fn on_slope(feet: Vec3, space: impl Fn(BlockPos) -> Space) -> Vec3 {
+    /// Half of the width of a foot.
+    const FOOT: f32 = 0.08;
+    /// Higher above the ground than this, nothing changes.
+    const CLOSE: f32 = 0.3;
+    let ground = |side: f32| {
+        let [low, high] =
+            [-1.0, 0.01].map(|up| (feet + Vec3::new(-side, up, -side)).floor().as_ivec3());
+        let last = (feet + side).floor().as_ivec3();
+        let mut top = f32::MIN;
+        for y in low.y..=high.y {
+            for z in low.z..=last.z {
+                for x in low.x..=last.x {
+                    let inside = |at: f32, block: i32| {
+                        [-side, side].map(|by| f64::from(at + by - block as f32))
+                    };
+                    let height = match BlockPos::new(x, y, z).map(&space) {
+                        Some(Space::Solid) => 1.0,
+                        Some(Space::Slope(slope)) => {
+                            slope.top(inside(feet.x, x), inside(feet.z, z))
+                        }
+                        _ => continue,
+                    };
+                    top = top.max(y as f32 + height as f32);
+                }
+            }
+        }
+        top
+    };
+    let edge = ground(SIDE);
+    let down = edge - ground(FOOT);
+    // Steps between whole blocks are higher.
+    if down > SIDE {
+        return feet;
+    }
+    let near = 1.0 - ((feet.y - edge) / CLOSE).clamp(0.0, 1.0);
+    feet - Vec3::Y * down * near
+}
+
 /// Whether nothing solid is close under any part of a player's feet.
 pub fn is_in_air(feet: Vec3, is_solid: impl Fn(BlockPos) -> bool) -> bool {
     /// Less than this is a step down, not a fall.
     const CLOSE: f32 = 0.3;
-    /// Half of the width of a player, or a little less.
-    const SIDE: f32 = 0.29;
     let is_ground = |x: f32, z: f32| {
         let below = (feet + Vec3::new(x, -CLOSE, z)).floor().as_ivec3();
         BlockPos::new(below.x, below.y, below.z).is_none_or(&is_solid)
@@ -408,6 +451,8 @@ fn basis(up: Vec3, forward: Vec3) -> Mat3 {
 
 #[cfg(test)]
 mod tests {
+    use game_core::slope::{Role, Slope};
+
     use super::*;
     use crate::people::PEOPLE;
 
@@ -620,5 +665,52 @@ mod tests {
         assert!(in_air(9.6, 6.0));
         // Between two positions, someone can be a little inside a step.
         assert!(!in_air(10.5, 5.6));
+    }
+
+    #[test]
+    fn people_on_a_slope_stand_on_it() {
+        // Flat at 5, then steps up to the east from x = 10, and a cliff at x = 20.
+        let slope = Slope::new(|[x, y, _]| match x == y {
+            true => Role::Slope,
+            false => Role::Open,
+        });
+        let space = |pos: BlockPos| {
+            let step = 5 + pos.x() as i32 - 10;
+            match (pos.y() as i32, pos.x()) {
+                (y, 10..20) if y == step => Space::Slope(slope),
+                (y, x) if y < 5 || x >= 10 && y < step => Space::Solid,
+                _ => Space::Free,
+            }
+        };
+        assert_eq!([0.0, 1.0].map(|x| slope.height(x, 0.5)), [0.0, 1.0]);
+        let drawn = |x: f32, y: f32| on_slope(Vec3::new(x, y, 3.5), space).y;
+
+        assert_eq!(drawn(5.5, 5.0), 5.0);
+        // The box stands with its higher edge, and the feet in the middle.
+        for x in [12.5, 13.0, 14.9] {
+            let feet = 5.0 + x - 10.0 + 0.3;
+            let left = drawn(x, feet) - (feet - 0.3);
+            assert!((0.0..0.1).contains(&left), "{x}: {left}");
+            // Not in a jump.
+            assert_eq!(drawn(x, feet + 1.0), feet + 1.0);
+        }
+        // Never a jolt on the way up from the flat ground.
+        let mut last = 5.0;
+        for step in 0..600 {
+            let x = 8.0 + step as f32 * 0.01;
+            let feet = 5.0 + (x + 0.3 - 10.0).max(0.0);
+            let height = drawn(x, feet);
+            assert!(
+                (-0.001..0.03).contains(&(height - last)),
+                "{x}: {last} {height}"
+            );
+            last = height;
+        }
+        // On the edge of a whole block, people stay as high as it is.
+        let cliff = |pos: BlockPos| match pos.y() < 5 || pos.x() >= 10 && pos.y() < 6 {
+            true => Space::Solid,
+            false => Space::Free,
+        };
+        assert_eq!(on_slope(Vec3::new(9.8, 6.0, 3.5), cliff).y, 6.0);
     }
 }

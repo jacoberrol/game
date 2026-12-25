@@ -337,6 +337,30 @@ fn doors_are_solid_blocks_and_ladders_are_not() {
 }
 
 #[test]
+fn only_solid_cubes_form_slopes() {
+    let parse = |block: &str| {
+        let block = format!("block = {{ slopes = true, {block} }}");
+        Catalog::parse(&items(&[("box", &block)]), NO_RECIPES)
+    };
+    let catalog = parse("solid = true").unwrap();
+    assert!(catalog.item("box").unwrap().block.as_ref().unwrap().slopes);
+    assert!(parse("solid = true, look = { pattern = \"brick\" }").is_ok());
+    let mut wrong = vec!["solid = false".to_owned()];
+    for pattern in ["leaves", "plant", "glass", "door", "ladder"] {
+        wrong.push(format!(
+            "solid = true, look = {{ pattern = \"{pattern}\" }}"
+        ));
+    }
+    for wrong in wrong {
+        let error = parse(&wrong).unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::Slope { item } if item == "box"),
+            "{wrong}: {error}"
+        );
+    }
+}
+
+#[test]
 fn only_deposits_and_the_bottom_of_the_world_cannot_be_dug() {
     let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
     for item in catalog.items().iter().filter(|item| item.block.is_some()) {
