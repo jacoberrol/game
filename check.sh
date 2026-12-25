@@ -39,6 +39,14 @@ start tools tools/test-secret.sh
 start commands tools/test-commands.sh
 start times tools/test-agent-times.sh
 start server tools/test-server.sh
+# CI has no graphics card. Naming no package shares the build with the tests above.
+graphics() {
+  local test=the_graphics_device_has_the_light_of_all_land_that_is_drawn output
+  output=$(cargo test --workspace --locked "$test" -- --ignored 2>&1) || { echo "$output" && return 1; }
+  # Cargo is also happy when no test has that name.
+  grep -q "$test ... ok" <<<"$output" || { echo "No test ran that is named $test" && return 1; }
+}
+if [ "$(uname)" = Darwin ]; then start graphics graphics; fi
 
 failed=0
 for i in "${!names[@]}"; do
