@@ -4,7 +4,6 @@
 //! window gets [`Event`]s from a queue and never waits for the network.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -18,7 +17,9 @@ use game_proto::{
 use glam::{IVec2, Vec3};
 use prost::Message as _;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{
+    Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
+};
 use tokio::time::{sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::http::Uri;
@@ -39,6 +40,16 @@ const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
 ];
+
+/// Events that wait for the window. When it is full, the network waits. A server sends far
+/// less than this between two frames, except for land.
+pub const EVENT_QUEUE: usize = 256;
+/// Most players that a server can list. The game is made for about 20.
+const MAX_PLAYERS: usize = 256;
+/// Most columns that a server can drop at once. More than a client ever has.
+const MAX_DROPPED_COLUMNS: usize = 1024;
+/// Longest description of a problem to keep, in characters. It can quote the server.
+const MAX_DETAILS_LENGTH: usize = 300;
 
 /// Longest player name to show, in characters. The server allows no more.
 const MAX_NAME_LENGTH: usize = 24;
@@ -100,6 +111,24 @@ pub enum Problem {
     Refused(String),
 }
 
+impl Problem {
+    /// The same problem with details that are short enough to show, on one line.
+    fn shortened(self) -> Self {
+        let shorten = |details: String| {
+            let mut short: String = details.chars().take(MAX_DETAILS_LENGTH).collect();
+            if short.len() < details.len() {
+                short.push_str("...");
+            }
+            short.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        match self {
+            Self::NoServer(details) => Self::NoServer(shorten(details)),
+            Self::Lost(details) => Self::Lost(shorten(details)),
+            Self::Refused(details) => Self::Refused(shorten(details)),
+        }
+    }
+}
+
 /// Checks the address of a server.
 pub fn check_url(text: &str) -> Result<String, String> {
     let uri: Uri = text.parse().map_err(|error| format!("{error}"))?;
@@ -114,7 +143,7 @@ pub fn start(url: String, name: String) -> std::io::Result<Receiver<Event>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let (events, queue) = channel();
+    let (events, queue) = channel(EVENT_QUEUE);
     std::thread::Builder::new()
         .name("network".to_owned())
         .spawn(move || {
@@ -127,8 +156,8 @@ pub fn start(url: String, name: String) -> std::io::Result<Receiver<Event>> {
 /// The window no longer takes events.
 struct Gone;
 
-fn report(events: &Sender<Event>, event: Event) -> Result<(), Gone> {
-    events.send(event).map_err(|_| Gone)
+async fn report(events: &Sender<Event>, event: Event) -> Result<(), Gone> {
+    events.send(event).await.map_err(|_| Gone)
 }
 
 /// Stays connected until the server refuses the client.
@@ -138,7 +167,7 @@ async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> 
         let problem = match timeout(JOIN_LIMIT, join(url, name)).await {
             Ok(Ok((connection, joined, inputs))) => {
                 failures = 0;
-                report(events, Event::Joined(joined))?;
+                report(events, Event::Joined(joined)).await?;
                 play(connection, inputs, events).await?
             }
             Ok(Err(problem)) => problem,
@@ -148,7 +177,8 @@ async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> 
             Problem::Refused(_) => None,
             _ => Some(RETRY_DELAYS[failures.min(RETRY_DELAYS.len() - 1)]),
         };
-        report(events, Event::Disconnected { problem, retry_in })?;
+        let problem = problem.shortened();
+        report(events, Event::Disconnected { problem, retry_in }).await?;
         let Some(delay) = retry_in else {
             return Ok(());
         };
@@ -204,14 +234,22 @@ async fn play(
                     Ok(Err(problem)) => return Ok(problem),
                     Err(_) => return Ok(silent()),
                 };
-                match event {
-                    Ok(event) => {
-                        if let Event::Positions(update) = &event {
-                            last_update = update.received;
-                        }
-                        report(events, event)?;
-                    }
+                let event = match event {
+                    Ok(event) => event,
                     Err(reason) => return Ok(bad_data(reason)),
+                };
+                if let Event::Positions(update) = &event {
+                    last_update = update.received;
+                }
+                // Also checked here, because other messages can arrive without a pause, and
+                // the queue can be full.
+                let deadline = last_update + SILENCE_LIMIT;
+                if Instant::now() > deadline {
+                    return Ok(silent());
+                }
+                match timeout_at(deadline.into(), report(events, event)).await {
+                    Ok(reported) => reported?,
+                    Err(_) => return Ok(silent()),
                 }
             }
             input = inputs.recv() => {
@@ -295,6 +333,7 @@ fn read_message(message: server_message::Message, last_sent: u64) -> Result<Even
     use server_message::Message;
     match message {
         Message::PlayerList(list) => {
+            check_count(list.players.len(), MAX_PLAYERS, "players")?;
             let names = list.players.into_iter().map(|player| {
                 let name = player.name.chars().filter(|c| !c.is_control());
                 (player.id, name.take(MAX_NAME_LENGTH).collect())
@@ -303,20 +342,32 @@ fn read_message(message: server_message::Message, last_sent: u64) -> Result<Even
         }
         Message::Positions(positions) => read_positions(positions, last_sent),
         Message::ChunkColumn(column) => read_column(&column),
-        Message::DropColumns(dropped) => Ok(Event::DropColumns(
-            (dropped.columns.iter())
-                .map(|column| IVec2::new(column.x, column.z))
-                .collect(),
-        )),
+        Message::DropColumns(dropped) => {
+            check_count(dropped.columns.len(), MAX_DROPPED_COLUMNS, "columns")?;
+            let columns = dropped.columns.iter();
+            Ok(Event::DropColumns(
+                columns
+                    .map(|column| IVec2::new(column.x, column.z))
+                    .collect(),
+            ))
+        }
         Message::Welcome(_) => Err("a second welcome".to_owned()),
         Message::Pong(_) => Err("a pong without a ping".to_owned()),
     }
+}
+
+fn check_count(count: usize, limit: usize, what: &str) -> Result<(), String> {
+    if count > limit {
+        return Err(format!("{count} {what}, but the limit is {limit}"));
+    }
+    Ok(())
 }
 
 fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String> {
     if positions.last_input > last_sent {
         return Err("an input that was never sent".to_owned());
     }
+    check_count(positions.others.len(), MAX_PLAYERS, "players")?;
     let others = (positions.others.iter())
         .map(|other| {
             let position = Vec3::new(other.x, other.y, other.z);
@@ -466,6 +517,34 @@ mod tests {
         invalid(|column| column.z = 64);
         invalid(|column| drop(column.chunks.pop()));
         invalid(|column| column.chunks[1].truncate(3));
+    }
+
+    #[test]
+    fn too_many_players_or_columns_are_errors() {
+        let read = |message| read_message(message, 5);
+        let everyone = |count| {
+            Message::Positions(Positions {
+                others: vec![Default::default(); count],
+                ..positions()
+            })
+        };
+        let list = |count| {
+            Message::PlayerList(game_proto::PlayerList {
+                players: vec![ListedPlayer::default(); count],
+            })
+        };
+        let dropped = |count| {
+            Message::DropColumns(DropColumns {
+                columns: vec![ColumnPosition::default(); count],
+            })
+        };
+        assert!(read(everyone(MAX_PLAYERS)).is_ok());
+        assert!(read(list(MAX_PLAYERS)).is_ok());
+        assert!(read(dropped(MAX_DROPPED_COLUMNS)).is_ok());
+
+        assert!(read(everyone(MAX_PLAYERS + 1)).is_err());
+        assert!(read(list(MAX_PLAYERS + 1)).is_err());
+        assert!(read(dropped(MAX_DROPPED_COLUMNS + 1)).is_err());
     }
 
     #[test]

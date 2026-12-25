@@ -2,15 +2,14 @@
 //! window shows. Makes no graphics calls.
 
 use std::collections::HashMap;
-use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use game_core::movement::{Input, Settings, SolidBlocks};
 use game_core::position::BlockPos;
 use glam::{DVec3, Vec3};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Receiver, UnboundedSender};
 
-use crate::network::{self, Event, Joined, OtherPlayer, Problem, Update};
+use crate::network::{self, EVENT_QUEUE, Event, Joined, OtherPlayer, Problem, Update};
 use crate::players::Players;
 use crate::prediction::{Clock, Prediction};
 use crate::terrain::{Terrain, VIEW_DISTANCE};
@@ -44,6 +43,9 @@ pub struct Game {
     others: Players,
     names: HashMap<u32, String>,
     inputs: UnboundedSender<game_proto::Input>,
+    /// How far off the prediction was at each update, in blocks.
+    #[cfg(test)]
+    corrections: Vec<f64>,
 }
 
 /// Something to tell the player about the connection.
@@ -69,11 +71,30 @@ impl Session {
         self.game.as_mut()
     }
 
-    /// Takes in everything that arrived. Returns the block textures if a new game started.
+    /// Takes in what arrived. Returns the block textures if a new game started.
+    ///
+    /// A server can send faster than this runs, so each call takes a limited number of
+    /// events and corrects the movement only once.
     pub fn receive(&mut self) -> Option<Vec<Texture>> {
         let mut new_textures = None;
-        while let Ok(event) = self.events.try_recv() {
-            new_textures = self.handle(event).or(new_textures);
+        let mut newest_update = None;
+        for _ in 0..EVENT_QUEUE {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
+            match event {
+                Event::Positions(update) => newest_update = Some(update),
+                event => {
+                    if matches!(event, Event::Joined(_)) {
+                        // It was about the game before.
+                        newest_update = None;
+                    }
+                    new_textures = self.handle(event).or(new_textures);
+                }
+            }
+        }
+        if let (Some(update), Some(game)) = (newest_update, &mut self.game) {
+            game.update_positions(&update, Instant::now());
         }
         new_textures
     }
@@ -173,6 +194,8 @@ impl Game {
             others: Players::default(),
             names: HashMap::new(),
             inputs: joined.inputs,
+            #[cfg(test)]
+            corrections: Vec::new(),
         };
         (game, world.textures)
     }
@@ -180,31 +203,29 @@ impl Game {
     fn receive(&mut self, event: Event) {
         match event {
             Event::PlayerList(names) => self.names = names,
-            Event::Positions(update) => {
-                self.correct(&update, Instant::now());
-                self.others.update(update.received, &update.others);
-            }
             Event::Column(column, chunks) => self.terrain.insert(column, chunks),
             Event::DropColumns(columns) => {
                 for column in columns {
                     self.terrain.remove(column);
                 }
             }
-            // About the connection.
-            Event::Joined(_) | Event::Disconnected { .. } => {}
+            // Handled by the session.
+            Event::Positions(_) | Event::Joined(_) | Event::Disconnected { .. } => {}
         }
     }
 
-    /// Returns how far off the prediction was, in blocks.
-    fn correct(&mut self, update: &Update, now: Instant) -> f64 {
+    fn update_positions(&mut self, update: &Update, now: Instant) {
         let is_solid = |pos: BlockPos| self.solid.is_solid(self.terrain.block(pos));
-        self.prediction.correct(
+        let _correction = self.prediction.correct(
             &self.movement,
             update.last_input,
             update.body,
             is_solid,
             now,
-        )
+        );
+        #[cfg(test)]
+        self.corrections.push(_correction);
+        self.others.update(update.received, &update.others);
     }
 
     fn tick(&mut self, playing: bool, input: Input) {
@@ -239,16 +260,16 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
     use futures_util::{SinkExt, StreamExt};
-    use game_proto::{Pong, ServerMessage, Welcome, server_message};
+    use game_core::chunk::Chunk;
+    use game_proto::{ChunkColumn, Pong, Positions, ServerMessage, Welcome, server_message};
     use game_server::Config;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
-    use tokio::time::sleep;
+    use tokio::time::{sleep, timeout};
     use tokio_tungstenite::accept_async;
     use tokio_tungstenite::tungstenite::Message as Frame;
 
@@ -258,6 +279,9 @@ mod tests {
 
     /// Half of the added round trip.
     const DELAY: Duration = Duration::from_millis(40);
+
+    /// Longest time that taking in events may take, half of a frame.
+    const MAX_RECEIVE_TIME: Duration = Duration::from_millis(8);
 
     async fn listen() -> (TcpListener, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -362,15 +386,12 @@ mod tests {
 
         /// Plays with the same input for a while.
         async fn go(&mut self, session: &mut Session, input: Input, time: Duration) {
+            session.game.as_mut().unwrap().corrections.clear();
             let end = Instant::now() + time;
             while Instant::now() < end {
-                while let Ok(event) = session.events.try_recv() {
-                    if let (Event::Positions(update), Some(game)) = (&event, &mut session.game) {
-                        // Handling it again below changes nothing.
-                        self.corrections.push(game.correct(update, Instant::now()));
-                    }
-                    session.handle(event);
-                }
+                session.receive();
+                let game = session.game.as_mut().unwrap();
+                self.corrections.append(&mut game.corrections);
                 let ticked = session.tick(Instant::now(), input);
                 assert_eq!(session.message(Instant::now()), None);
 
@@ -507,8 +528,8 @@ mod tests {
 
         let message = session.message(Instant::now()).unwrap();
         assert_eq!(message.lines, ["the name must have 1 to 24 characters"]);
-        let ended = session.events.recv_timeout(Duration::from_secs(5));
-        assert!(matches!(ended, Err(RecvTimeoutError::Disconnected)));
+        let ended = timeout(Duration::from_secs(5), session.events.recv()).await;
+        assert!(matches!(ended, Ok(None)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -538,36 +559,191 @@ mod tests {
         }
     }
 
-    /// Welcomes players and then sends them `next`, if any, and nothing else.
-    async fn start_fake_server(next: Option<server_message::Message>) -> SocketAddr {
-        let welcome = server_message::Message::Welcome(Welcome {
+    fn welcome() -> server_message::Message {
+        server_message::Message::Welcome(Welcome {
             spawn: Some(Default::default()),
             items: ITEMS.to_owned(),
             recipes: RECIPES.to_owned(),
             movement: MOVEMENT.to_owned(),
             ..Default::default()
-        });
+        })
+    }
+
+    fn frame(message: server_message::Message) -> Frame {
+        let message = ServerMessage {
+            message: Some(message),
+        };
+        Frame::Binary(message.encode_to_vec().into())
+    }
+
+    /// Welcomes one player, sends `first`, and then `flood` again and again, if any. The
+    /// task ends when the player is gone.
+    async fn start_fake_server(
+        first: Vec<server_message::Message>,
+        flood: Option<server_message::Message>,
+    ) -> (SocketAddr, JoinHandle<()>) {
         let (listener, address) = listen().await;
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let mut player = accept_async(stream).await.unwrap();
-                for message in [Some(welcome.clone()), next.clone()].into_iter().flatten() {
-                    let message = ServerMessage {
-                        message: Some(message),
-                    };
-                    let frame = Frame::Binary(message.encode_to_vec().into());
-                    player.send(frame).await.unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Later attempts to join fail at once.
+            drop(listener);
+            let (mut to_player, mut from_player) = accept_async(stream).await.unwrap().split();
+            for message in [welcome()].into_iter().chain(first) {
+                to_player.send(frame(message)).await.unwrap();
+            }
+            let flooding = async {
+                match flood.map(frame) {
+                    Some(flood) => while to_player.send(flood.clone()).await.is_ok() {},
+                    None => std::future::pending().await,
                 }
-                while let Some(Ok(_)) = player.next().await {}
+            };
+            let reading = async { while let Some(Ok(_)) = from_player.next().await {} };
+            tokio::select! {
+                () = flooding => {}
+                () = reading => {}
             }
         });
-        address
+        (address, task)
+    }
+
+    /// The land around the start of the fake server, which is all air.
+    fn land() -> Vec<server_message::Message> {
+        let column = |(x, z)| {
+            server_message::Message::ChunkColumn(ChunkColumn {
+                x,
+                z,
+                chunks: vec![Chunk::default().encode(); 4],
+            })
+        };
+        [(0, 0), (1, 0), (0, 1), (1, 1)].map(column).into()
+    }
+
+    fn positions(others: usize) -> server_message::Message {
+        server_message::Message::Positions(Positions {
+            position: Some(Default::default()),
+            velocity: Some(Default::default()),
+            others: vec![Default::default(); others],
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flood_of_positions_does_not_stop_the_window() {
+        let (address, _) = start_fake_server(land(), Some(positions(0))).await;
+        let mut session = join(address, "flooded");
+        play_until(&mut session, "land", can_walk).await;
+        // As many as the client keeps. The server never handles them.
+        let game = session.game.as_mut().unwrap();
+        let walk = Input {
+            right: 0.5,
+            forward: 1.0,
+            jump: true,
+            ..Input::default()
+        };
+        (0..200).for_each(|_| game.tick(true, walk));
+        game.corrections.clear();
+
+        let mut times = Vec::new();
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            // Lets the queue fill up.
+            sleep(Duration::from_millis(10)).await;
+            let start = Instant::now();
+            session.receive();
+            times.push(start.elapsed());
+            // Replaying the inputs is slow, so it must not happen for every update.
+            let corrections = &mut session.game.as_mut().unwrap().corrections;
+            assert!(corrections.len() <= 1, "{}", corrections.len());
+            corrections.clear();
+        }
+
+        assert_eq!(title(&session), "");
+        times.sort_unstable();
+        // The median, because a busy computer can stop any single call.
+        let median = times[times.len() / 2];
+        println!("median {median:?}, slowest {:?}", times[times.len() - 1]);
+        assert!(median < MAX_RECEIVE_TIME, "{median:?}");
+    }
+
+    #[tokio::test]
+    async fn one_call_takes_a_limited_number_of_events() {
+        let (address, _) = start_fake_server(vec![], None).await;
+        let mut session = join(address, "flooded");
+        // Stands for a server that sends as fast as the client reads.
+        let (events, queue) = tokio::sync::mpsc::channel(3 * EVENT_QUEUE);
+        session.events = queue;
+        while events.try_send(Event::PlayerList(HashMap::new())).is_ok() {}
+
+        session.receive();
+
+        assert_eq!(session.events.len(), 2 * EVENT_QUEUE);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flood_without_positions_counts_as_lost() {
+        let list = server_message::Message::PlayerList(Default::default());
+        let (address, _) = start_fake_server(vec![], Some(list)).await;
+        let mut session = join(address, "flooded");
+
+        // The queue is full all this time.
+        sleep(Duration::from_millis(5500)).await;
+
+        let lost = |session: &Session| title(session) == "Connection lost";
+        play_until(&mut session, "losing the connection", lost).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_window_ends_the_connection_while_the_queue_is_full() {
+        let (address, server) = start_fake_server(vec![], Some(positions(0))).await;
+        let session = join(address, "leaver");
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(session.events.len(), EVENT_QUEUE);
+
+        drop(session);
+
+        let ended = timeout(Duration::from_secs(4), server).await;
+        assert!(ended.is_ok(), "still connected");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn too_many_players_end_the_connection() {
+        let (address, _) = start_fake_server(vec![positions(100_000)], None).await;
+        let mut session = join(address, "crowded");
+
+        let lost = |session: &Session| title(session) == "Connection lost";
+        play_until(&mut session, "losing the connection", lost).await;
+
+        let lines = (session.message(Instant::now()).unwrap().lines).join("\n");
+        assert!(lines.contains("100000 players"), "{lines}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn long_errors_from_the_server_are_cut() {
+        let (listener, address) = listen().await;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut player = accept_async(stream).await.unwrap();
+            let bad = server_message::Message::Welcome(Welcome {
+                items: "wrong ".repeat(500_000),
+                ..Default::default()
+            });
+            player.send(frame(bad)).await.unwrap();
+            while let Some(Ok(_)) = player.next().await {}
+        });
+        let mut session = join(address, "reader");
+
+        let lost = |session: &Session| title(session) == "Connection lost";
+        play_until(&mut session, "losing the connection", lost).await;
+
+        let details = &session.message(Instant::now()).unwrap().lines[0];
+        assert!(details.contains("invalid items"), "{details}");
+        assert!(details.chars().count() < 320, "{}", details.len());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bad_data_ends_the_connection() {
         let pong = server_message::Message::Pong(Pong { id: 1 });
-        let mut session = join(start_fake_server(Some(pong)).await, "victim");
+        let mut session = join(start_fake_server(vec![pong], None).await.0, "victim");
 
         let lost = |session: &Session| title(session) == "Connection lost";
         play_until(&mut session, "losing the connection", lost).await;
@@ -578,7 +754,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_silent_server_counts_as_lost_after_five_seconds() {
-        let mut session = join(start_fake_server(None).await, "patient");
+        let mut session = join(start_fake_server(vec![], None).await.0, "patient");
         let joined = |session: &Session| session.game.is_some();
         play_until(&mut session, "the welcome", joined).await;
         let start = Instant::now();
