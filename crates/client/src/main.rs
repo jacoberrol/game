@@ -20,6 +20,7 @@ mod network;
 mod noise;
 mod notices;
 mod overlay;
+mod page;
 mod people;
 mod players;
 mod pose;

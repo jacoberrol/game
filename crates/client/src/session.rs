@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use game_core::building::{BlockRules, Target};
-use game_core::catalog::{Catalog, ItemNumbers};
+use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::{Inventory, InventoryError};
 use game_core::movement::{Input, Player, Settings, SolidBlocks};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
-use game_proto::{BlockPosition, Craft, MoveTo, Place, Vector, client_message};
+use game_proto::{
+    BlockPosition, CloseStorage, Craft, MoveItems, MoveTo, Place, Vector, client_message,
+};
 use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
@@ -19,7 +21,7 @@ use tokio::sync::watch;
 use crate::figure::Figure;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, LAND_MISSING, Problem, Update};
 use crate::noise::{self, Noise, Noises};
-use crate::notices::Notices;
+use crate::notices::{Notices, Refusal};
 use crate::people::{Look, PEOPLE};
 use crate::players::Players;
 use crate::pose::is_in_air;
@@ -76,9 +78,13 @@ pub struct Game {
     noises: Noises,
     /// What was picked up, and that nothing more fits.
     pub notices: Notices,
-    /// The items that the player crafts, and the number of the last input that does. The server
-    /// has not said yet that it is done.
-    crafting: HashMap<String, u64>,
+    /// The items that the player crafts or takes out of a storage, and the number of the last
+    /// input that does. The server has not said yet that it is done.
+    expected: HashMap<String, u64>,
+    /// The storage that the player opened.
+    storage: Option<Storage>,
+    /// The server has to be told that the player closed the storage.
+    closing: bool,
     others: Players,
     names: HashMap<u32, String>,
     outbound: UnboundedSender<client_message::Message>,
@@ -100,6 +106,22 @@ pub struct Hands {
     pub place: Option<u16>,
     /// What to craft once.
     pub craft: Option<Craft>,
+    /// What to do once with a storage.
+    pub storage: Option<StorageUse>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageUse {
+    Open(BlockPos),
+    Move(MoveItems),
+}
+
+struct Storage {
+    block: BlockPos,
+    /// The number of the last input that opens it.
+    asked: u64,
+    /// `None` until the server has sent it.
+    contents: Option<Inventory>,
 }
 
 /// What the player digs. Only the server decides when it is gone.
@@ -228,7 +250,7 @@ impl Session {
             let playing = matches!(self.status, Status::Playing);
             for _ in 0..due {
                 game.tick(playing, input, hands);
-                (hands.place, hands.craft) = (None, None);
+                (hands.place, hands.craft, hands.storage) = (None, None, None);
             }
         }
         due > 0
@@ -325,7 +347,9 @@ impl Game {
             digging: None,
             noises: Noises::default(),
             notices: Notices::default(),
-            crafting: HashMap::new(),
+            expected: HashMap::new(),
+            storage: None,
+            closing: false,
             others: Players::default(),
             names: HashMap::new(),
             outbound: joined.outbound,
@@ -359,10 +383,24 @@ impl Game {
             }
             Event::Inventory(inventory) => {
                 self.noises.carries(&self.inventory, &inventory);
-                let is_crafted = |item: &str| self.crafting.contains_key(item);
+                let is_expected = |item: &str| self.expected.contains_key(item);
                 let now = Instant::now();
-                (self.notices).carries(&self.inventory, &inventory, is_crafted, now);
+                (self.notices).carries(&self.inventory, &inventory, is_expected, now);
                 self.inventory = inventory;
+            }
+            Event::StorageContents(block, contents) => {
+                let kind = self.terrain.block(block);
+                let limit = kind.and_then(|kind| self.rules.storage_limit(kind));
+                // Another one was closed here, and the server does not know that yet.
+                if let Some(storage) = &mut self.storage
+                    && storage.block == block
+                {
+                    storage.contents = Some(contents.with_limit(limit.unwrap_or(0)));
+                }
+            }
+            Event::StorageClosed(block) => {
+                // While it is being opened again, this is about the time before.
+                (self.storage).take_if(|open| open.block == block && open.contents.is_some());
             }
             Event::MoveAnswer { id, result } => {
                 // Later than the limit, positions from the server put it right.
@@ -414,7 +452,9 @@ impl Game {
         self.corrections.push(_correction);
         self.others.update(update.received, &update.others);
         // What an input changed always arrives before this.
-        (self.crafting).retain(|_, number| *number > update.last_input);
+        (self.expected).retain(|_, number| *number > update.last_input);
+        // A storage without contents was not opened. The input can also have been skipped.
+        (self.storage).take_if(|open| open.contents.is_none() && open.asked <= update.last_input);
         // So if the last input for a block
         // changed nothing, the server refused it, such as without room for the items, and the
         // player starts again.
@@ -424,9 +464,16 @@ impl Game {
         {
             let refused = done / u64::from(steps);
             digging.first += refused * u64::from(steps);
-            // While the player goes on, it stays, although most blocks take longer to dig.
-            if (refused > 0 || self.notices.shows_full(now)) && !self.has_room(block) {
-                self.notices.is_full(now);
+            if !self.has_room(block) {
+                // While the player goes on, it stays, although most blocks take longer to dig.
+                if refused > 0 || self.notices.shows_full(now) {
+                    self.notices.refused(Refusal::Full, now);
+                }
+            } else if refused > 0
+                && let Some((item, _)) = self.storage_at(block)
+            {
+                let item = item.id.clone();
+                self.notices.refused(Refusal::NotEmpty { item }, now);
             }
         }
     }
@@ -437,6 +484,34 @@ impl Game {
         block
             .and_then(|block| self.rules.dig(block))
             .is_none_or(|dig| self.inventory.clone().add(&dig.gives) != Err(InventoryError::Full))
+    }
+
+    /// The item of a storage block and its limit, or `None` if there is no storage.
+    fn storage_at(&self, block: BlockPos) -> Option<(&Item, u32)> {
+        let number = self.terrain.block(block)?;
+        let limit = self.rules.storage_limit(number)?;
+        Some((self.catalog.item(self.numbers.id(number)?)?, limit))
+    }
+
+    /// The storage that someone looks at whose eyes are here.
+    pub fn target_storage(&self, eye: DVec3, yaw: f64, pitch: f64) -> Option<BlockPos> {
+        let Target { block, .. } = self.target(eye, yaw, pitch)?;
+        self.storage_at(block).map(|_| block)
+    }
+
+    /// The storage that is open, its name and what is in it. `None` until the server has
+    /// answered.
+    pub fn storage(&self) -> Option<(BlockPos, &str, &Inventory)> {
+        let Storage {
+            block, contents, ..
+        } = self.storage.as_ref()?;
+        let (item, _) = self.storage_at(*block)?;
+        Some((*block, &item.name, contents.as_ref()?))
+    }
+
+    /// Closes the storage, also if the server has not answered yet.
+    pub fn close_storage(&mut self) {
+        self.closing |= self.storage.take().is_some();
     }
 
     /// How many inputs in a row dig a block, or `None` if it cannot be dug.
@@ -455,11 +530,31 @@ impl Game {
     /// is before moving.
     fn act(&mut self, input: Input, hands: Hands) -> Option<Action> {
         let before = self.digging.take();
-        if hands == Hands::default() {
-            return None;
+        match hands.storage {
+            Some(StorageUse::Open(block)) => {
+                let asked = self.prediction.last_number() + 1;
+                let open = self.storage.take().filter(|open| open.block == block);
+                let contents = open.and_then(|open| open.contents);
+                self.storage = Some(Storage {
+                    block,
+                    asked,
+                    contents,
+                });
+                self.closing = false;
+                return Some(Action::OpenStorage(position(block)));
+            }
+            Some(StorageUse::Move(items)) => return Some(Action::MoveItems(items)),
+            None => {}
         }
         if let Some(craft) = hands.craft {
             return Some(Action::Craft(craft));
+        }
+        // After what the player chose before closing it.
+        if std::mem::take(&mut self.closing) {
+            return Some(Action::CloseStorage(CloseStorage {}));
+        }
+        if hands == Hands::default() {
+            return None;
         }
         let eye = self.movement.eye(self.prediction.body().position);
         let target = self.target(eye.into(), input.yaw, input.pitch)?;
@@ -498,10 +593,18 @@ impl Game {
             noise::material(&self.catalog, &self.numbers, ground)
         };
         (self.noises).moved(&before, self.prediction.body(), material);
-        if let Some(Action::Craft(Craft { recipe, .. })) = action
-            && let Some(recipe) = self.catalog.recipes().get(recipe as usize)
-        {
-            self.crafting.insert(recipe.output.item.clone(), number);
+        let expected = match action {
+            Some(Action::Craft(Craft { recipe, .. })) => {
+                let recipe = self.catalog.recipes().get(recipe as usize);
+                recipe.map(|recipe| recipe.output.item.as_str())
+            }
+            Some(Action::MoveItems(items)) if !items.put_in => {
+                (u16::try_from(items.item).ok()).and_then(|item| self.numbers.id(item))
+            }
+            _ => None,
+        };
+        if let Some(item) = expected {
+            self.expected.insert(item.to_owned(), number);
         }
         // If the connection is gone, an event says so soon.
         let _ = (self.outbound).send(client_message::Message::Input(game_proto::Input {
@@ -576,7 +679,7 @@ impl Game {
     }
 }
 
-fn position(pos: BlockPos) -> BlockPosition {
+pub fn position(pos: BlockPos) -> BlockPosition {
     BlockPosition {
         x: pos.x() as i32,
         y: pos.y() as i32,
@@ -607,10 +710,16 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message as Frame;
 
     use super::*;
+    use crate::camera::Camera;
+    use crate::icons::Icons;
+    use crate::menu::Menu;
     use crate::menu::tests::Page;
     use crate::notices::Notice;
+    use crate::page::{self, Change};
     use crate::solo::Solo;
     use crate::sound::Sound;
+    use crate::storage;
+    use crate::window::Controls;
     use crate::world::tests::{BUILDING, ITEMS, MOVEMENT, RECIPES};
     use prost::Message as _;
 
@@ -1309,7 +1418,7 @@ mod tests {
             session.receive();
             let now = Instant::now();
             if session.tick(now, input, hands) {
-                (hands.place, hands.craft) = (None, None);
+                (hands.place, hands.craft, hands.storage) = (None, None, None);
             }
             let there = feet(session, now);
             let hundredths = (now - last_at).as_secs_f64() / 0.01;
@@ -1492,7 +1601,7 @@ mod tests {
             }
             page.click(button);
             Hands {
-                craft: Some(page.menu.take_craft().unwrap()),
+                craft: Some(page.menu().take_craft().unwrap()),
                 ..Hands::default()
             }
         };
@@ -1521,7 +1630,7 @@ mod tests {
         assert_eq!(notices(&session, Instant::now()), []);
         let game = session.game.as_ref().unwrap();
         // From now on, picking it up is told.
-        assert!(game.crafting.is_empty());
+        assert!(game.expected.is_empty());
 
         let ahead = Input {
             pitch: -0.5,
@@ -1590,6 +1699,7 @@ mod tests {
         dig: true,
         place: None,
         craft: None,
+        storage: None,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1950,7 +2060,7 @@ mod tests {
                 // From the first time on, it is there without a break.
                 let notices = &session.game.as_ref().unwrap().notices;
                 let shown: Vec<_> = notices.shown(Instant::now()).collect();
-                let full = [(Notice::Full, 1.0)];
+                let full = [(Notice::Refused(&Refusal::Full), 1.0)];
                 assert_eq!(shown, full[..round], "{round}");
                 part(session) > 0.8
             })
@@ -1971,6 +2081,269 @@ mod tests {
         assert_eq!(game.inventory.total(), settings.carry_limit());
         drop(session);
         stop().await;
+    }
+
+    /// The parts of the window that decide what a player does, without a window.
+    struct Front {
+        session: Session,
+        icons: Icons,
+        camera: Camera,
+        controls: Controls,
+        page: Option<page::Page>,
+        /// Whether the page of a storage opened and closed since the last look.
+        changes: Vec<Change>,
+    }
+
+    impl Front {
+        async fn join(address: SocketAddr, name: &str, camera: Camera) -> Self {
+            let mut session = join(address, name);
+            play_until(&mut session, "land", can_walk).await;
+            Walk::settle(&mut session).await;
+            let icons = Icons::not_drawn(&session.game.as_ref().unwrap().catalog);
+            Self {
+                session,
+                icons,
+                camera,
+                controls: Controls::default(),
+                page: None,
+                changes: Vec::new(),
+            }
+        }
+
+        fn game(&mut self) -> &mut Game {
+            self.session.game_mut().unwrap()
+        }
+
+        /// The storage that the player looks at.
+        fn target(&mut self) -> Option<BlockPos> {
+            let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());
+            let game = self.game();
+            let eye = game.movement.eye(game.prediction.body().position);
+            game.target_storage(eye.into(), yaw, pitch)
+        }
+
+        fn step(&mut self) {
+            let now = Instant::now();
+            self.session.receive();
+            if let Some(game) = self.session.game_mut() {
+                let change = page::follow(&mut self.page, game, &self.icons, &mut self.controls);
+                if change != Change::Nothing {
+                    self.changes.push(change);
+                }
+            }
+            self.controls.choose(self.page.as_mut());
+            let input = self.controls.input(&self.camera);
+            if self.session.tick(now, input, self.controls.hands(None)) {
+                self.controls.forget_taps();
+            }
+        }
+
+        async fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(self) {
+                assert!(Instant::now() < deadline, "not in time: {what}");
+                self.step();
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Until everything sent so far was answered.
+        async fn settle(&mut self) {
+            let end = Instant::now() + Duration::from_millis(600);
+            self.until("some time", |_| Instant::now() > end).await;
+        }
+
+        async fn open(&mut self, block: BlockPos) {
+            self.controls.captured = true;
+            self.controls.open_storage(block);
+            self.until("the storage", |front| front.page.is_some())
+                .await;
+            assert_eq!(std::mem::take(&mut self.changes), [Change::Opened]);
+        }
+
+        fn click(&mut self, put_in: bool, item: &str, button: &str) {
+            let mut shown = Page::of(self.page.take().unwrap());
+            storage::tests::click(&mut shown, put_in, item, button);
+            self.page = Some(shown.page);
+        }
+
+        /// As the window does it.
+        fn close(&mut self) {
+            self.page = None;
+            self.game().close_storage();
+        }
+
+        /// How much the player carries, and how much is in the open storage.
+        fn counts(&mut self, item: &str) -> (u32, Option<u32>) {
+            let game = self.game();
+            let stored = game.storage().map(|(.., contents)| contents.count(item));
+            (game.inventory.count(item), stored)
+        }
+
+        /// Whether the server believes that this storage is open. It then tells the player what
+        /// others do, which the player ignores.
+        fn waits(&mut self) -> bool {
+            self.game().storage.is_some()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn players_store_items_in_a_block_and_take_them_out() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("test.world");
+        let (address, stop) = start_saving_server(&world).await;
+        let ahead = || Camera::new(Vec3::ZERO, 0.0, -0.5);
+        drop(Front::join(address, "Ann", ahead()).await);
+        stop().await;
+        let file = rusqlite::Connection::open(&world).unwrap();
+        for (item, count) in [("storage", 1), ("wood", 30)] {
+            let give = "INSERT INTO inventories SELECT 'Ann', number, ? FROM items WHERE id = ?";
+            assert_eq!(file.execute(give, (count, item)).unwrap(), 1);
+        }
+        file.close().unwrap();
+        let (server, stop) = start_saving_server(&world).await;
+        let (listener, address) = listen().await;
+        let relay = start_relay(listener, server, Duration::ZERO);
+        let mut ann = Front::join(address, "Ann", ahead()).await;
+        let mut ben = Front::join(server, "Ben", ahead()).await;
+
+        assert_eq!(ann.target(), None);
+        let hands = Hands {
+            place: ann.game().numbers.number("storage"),
+            ..Hands::default()
+        };
+        let look = ann.controls.input(&ann.camera);
+        let is_placed =
+            |session: &Session| session.game.as_ref().unwrap().inventory.count("storage") == 0;
+        hold(&mut ann.session, look, hands, is_placed).await;
+        ann.settle().await;
+        ben.settle().await;
+        let block = ann.target().unwrap();
+        assert_eq!(ben.target(), Some(block));
+        ann.game().take_noises();
+
+        // The mouse is free as soon as the page opens, and the player stops.
+        ann.controls.captured = true;
+        ann.controls.key(winit::keyboard::KeyCode::Space, true);
+        ann.open(block).await;
+        assert!(!ann.controls.captured);
+        assert_eq!(ann.controls.input(&ann.camera), look);
+        assert_eq!(ann.game().storage().unwrap().1, "Storage");
+        assert_eq!(ann.counts("wood"), (30, Some(0)));
+        ann.settle().await;
+        ann.game().take_noises();
+
+        ann.click(true, "Wood", "10");
+        ann.until("the wood", |ann| ann.counts("wood") == (20, Some(10)))
+            .await;
+        ann.click(true, "Wood", "All");
+        ann.until("all wood", |ann| ann.counts("wood") == (0, Some(30)))
+            .await;
+        ann.settle().await;
+        assert_eq!(ann.game().take_noises(), []);
+        ann.click(false, "Wood", "10");
+        ann.until("ten back", |ann| ann.counts("wood") == (10, Some(20)))
+            .await;
+        ann.settle().await;
+        // One sound and no message, because the page shows it.
+        assert_eq!(ann.game().take_noises(), [Noise::own(Sound::PickUp)]);
+        assert_eq!(notices(&ann.session, Instant::now()), []);
+        assert!(ann.game().expected.is_empty());
+
+        // Both see what the other one does.
+        ben.open(block).await;
+        assert_eq!(ben.counts("wood"), (0, Some(20)));
+        ben.click(false, "Wood", "1");
+        ben.until("one", |ben| ben.counts("wood") == (1, Some(19)))
+            .await;
+        ann.until("Ben's change", |ann| ann.counts("wood") == (10, Some(19)))
+            .await;
+
+        // What is chosen just before closing the page still happens. Then the page stays closed,
+        // whatever happens to the storage.
+        ann.click(true, "Wood", "1");
+        ann.controls.choose(ann.page.as_mut());
+        ann.close();
+        ann.settle().await;
+        assert_eq!(ann.counts("wood"), (9, None));
+        ben.until("Ann's change", |ben| ben.counts("wood") == (1, Some(20)))
+            .await;
+        ben.click(false, "Wood", "1");
+        ben.settle().await;
+        ann.settle().await;
+        assert!(ann.page.is_none() && ann.changes.is_empty() && !ann.waits());
+
+        // It cannot be dug now, and the player is told why.
+        let dig = Hands {
+            dig: true,
+            ..Hands::default()
+        };
+        let says_why = |session: &Session| {
+            let item = "storage".to_owned();
+            notices(session, Instant::now()) == [Notice::Refused(&Refusal::NotEmpty { item })]
+        };
+        hold(&mut ann.session, look, dig, says_why).await;
+        assert_eq!(ann.target(), Some(block));
+
+        // Losing the connection closes the page, and the contents are still there.
+        ann.open(block).await;
+        relay.abort();
+        let lost = |ann: &mut Front| title(&ann.session) == "Connection lost";
+        ann.until("losing the connection", lost).await;
+        let listener = TcpListener::bind(address).await.unwrap();
+        start_relay(listener, server, Duration::ZERO);
+        ann.until("joining again", |ann| ann.page.is_none()).await;
+        assert_eq!(std::mem::take(&mut ann.changes), [Change::Closed]);
+        play_until(&mut ann.session, "land", can_walk).await;
+        ann.settle().await;
+        ann.open(block).await;
+        assert_eq!(ann.counts("wood"), (9, Some(19)));
+
+        // Once it is empty, Ben digs it, and the page closes.
+        ben.click(false, "Wood", "All");
+        ben.until("the rest", |ben| ben.counts("wood") == (21, Some(0)))
+            .await;
+        let is_gone = |session: &Session| {
+            let game = session.game.as_ref().unwrap();
+            game.inventory.count("storage") == 1
+        };
+        hold(&mut ben.session, look, dig, is_gone).await;
+        ben.until("closing", |ben| ben.page.is_none()).await;
+        ann.until("closing", |ann| ann.page.is_none()).await;
+        assert_eq!(ann.changes, [Change::Closed]);
+        assert_eq!(ann.target(), None);
+        drop((ann, ben));
+        stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_storage_that_the_server_does_not_open_is_not_waited_for() {
+        let camera = Camera::new(Vec3::ZERO, 0.0, -0.5);
+        let mut ann = Front::join(start_server().await, "Ann", camera).await;
+        let [x, y, z] = ann.game().prediction.body().position;
+        let ground = BlockPos::new(x as i32, y as i32 - 1, z as i32).unwrap();
+
+        ann.controls.open_storage(ground);
+        ann.until("asking", Front::waits).await;
+        ann.until("the end of waiting", |ann| !ann.waits()).await;
+
+        assert!(ann.page.is_none() && ann.changes.is_empty());
+        // Contents that come later open nothing.
+        let contents = || Event::StorageContents(ground, Inventory::new(0));
+        ann.game().receive(contents());
+        ann.step();
+        assert!(ann.page.is_none());
+
+        // Another page is not replaced either.
+        ann.controls.open_storage(ground);
+        ann.until("asking again", Front::waits).await;
+        let game = ann.session.game.as_ref().unwrap();
+        let menu = Menu::new(&ann.icons, &game.catalog, &game.inventory, String::new());
+        page::open(&mut ann.page, page::Page::Crafting(menu), &mut ann.controls);
+        ann.game().receive(contents());
+        ann.step();
+        assert!(matches!(ann.page, Some(page::Page::Crafting(_))));
+        assert!(!ann.waits());
     }
 
     #[tokio::test(flavor = "multi_thread")]

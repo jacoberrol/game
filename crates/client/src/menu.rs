@@ -699,22 +699,35 @@ pub mod tests {
     use egui::{RawInput, TouchPhase};
 
     use super::*;
+    use crate::page;
     use crate::world::tests::{ITEMS, RECIPES};
 
-    /// The menu without a window.
+    /// A page without a window.
     pub struct Page {
         context: Context,
-        size: Vec2,
-        pub menu: Menu,
+        pub size: Vec2,
+        pub page: page::Page,
     }
 
     impl Page {
         pub fn new(catalog: &Catalog, inventory: &Inventory, search: &str) -> Self {
             let icons = Icons::not_drawn(catalog);
+            let menu = Menu::new(&icons, catalog, inventory, search.to_owned());
+            Self::of(page::Page::Crafting(menu))
+        }
+
+        pub fn of(page: page::Page) -> Self {
             Self {
                 context: Context::default(),
                 size: vec2(1280.0, 720.0),
-                menu: Menu::new(&icons, catalog, inventory, search.to_owned()),
+                page,
+            }
+        }
+
+        pub fn menu(&mut self) -> &mut Menu {
+            match &mut self.page {
+                page::Page::Crafting(menu) => menu,
+                page::Page::Storage(_) => panic!("this is a storage"),
             }
         }
 
@@ -728,9 +741,7 @@ pub mod tests {
                 events,
                 ..RawInput::default()
             };
-            let mut output = self
-                .context
-                .run_ui(input, |ui| draw(ui, screen, &mut self.menu));
+            let mut output = self.context.run_ui(input, |ui| self.page.draw(ui, screen));
             output.textures_delta.clear();
             let mut texts = Vec::new();
             for clipped in output.shapes {
@@ -759,7 +770,7 @@ pub mod tests {
             self.texts().iter().any(|(shown, _)| shown == text)
         }
 
-        fn click_at(&mut self, at: Pos2) {
+        pub fn click_at(&mut self, at: Pos2) {
             self.draw(vec![Event::PointerMoved(at)]);
             for pressed in [true, false] {
                 self.draw(vec![Event::PointerButton {
@@ -777,6 +788,25 @@ pub mod tests {
             let found = texts.iter().find(|(shown, _)| shown == text);
             let (_, at) = found.unwrap_or_else(|| panic!("no {text}: {texts:?}"));
             self.click_at(at.center());
+        }
+
+        /// Scrolls through a page to check that every text can be read.
+        pub fn assert_nothing_overlaps(&mut self) {
+            let wide = self.size.x;
+            for _ in 0..12 {
+                let texts = self.texts();
+                assert!(texts.len() > 5);
+                for (index, (text, rect)) in texts.iter().enumerate() {
+                    let inside = Rect::from_min_size(Pos2::ZERO, self.size).shrink(12.0);
+                    assert!(inside.contains_rect(*rect), "{wide}: {text} at {rect:?}");
+                    for (other, at) in &texts[..index] {
+                        // Lines have a little space above and below the letters.
+                        let overlaps = at.shrink(2.0).intersects(rect.shrink(2.0));
+                        assert!(!overlaps, "{wide}: {text} over {other}");
+                    }
+                }
+                self.scroll(150.0);
+            }
         }
 
         fn scroll(&mut self, down: f32) {
@@ -822,18 +852,18 @@ pub mod tests {
         let mut page = Page::new(&catalog, &bag(1000, &[("stone", 21), ("coal", 6)]), "glass");
         for (button, times) in [("Craft 4", 1), ("Craft 20", 5)] {
             page.click(button);
-            assert_eq!(page.menu.take_craft(), Some(Craft { recipe, times }));
+            assert_eq!(page.menu().take_craft(), Some(Craft { recipe, times }));
             // Once for each click.
             page.draw(Vec::new());
-            assert_eq!(page.menu.take_craft(), None);
+            assert_eq!(page.menu().take_craft(), None);
         }
 
         // It follows what the player carries, and keeps the search and what was chosen.
         page.click("Craft 4");
         let icons = Icons::not_drawn(&catalog);
         let now = bag(1000, &[("stone", 7), ("coal", 6)]);
-        page.menu.follow(&icons, &catalog, &now);
-        assert_eq!(page.menu.take_craft(), Some(Craft { recipe, times: 1 }));
+        page.menu().follow(&icons, &catalog, &now);
+        assert_eq!(page.menu().take_craft(), Some(Craft { recipe, times: 1 }));
         assert!(page.has("Craft 4") && !page.has("Craft 20") && !page.has("Planks"));
         assert!(page.has("13 / 1,000 items"));
     }
@@ -867,9 +897,9 @@ pub mod tests {
         page.click("Search");
         assert!(Menu::is_typing(&page.context));
         let mut names = |search: &str| {
-            page.menu.search.clear();
+            page.menu().search.clear();
             page.draw(vec![Event::Text(search.to_owned())]);
-            assert_eq!(page.menu.search, search);
+            assert_eq!(page.menu().search, search);
             let texts = page.texts();
             let items = catalog.items().iter().filter(|item| !item.raw);
             let shown = |name: &str| texts.iter().any(|(text, _)| text == name);
@@ -935,7 +965,7 @@ pub mod tests {
                 recipe: 200,
                 times: 1,
             };
-            assert_eq!(page.menu.take_craft(), Some(craft));
+            assert_eq!(page.menu().take_craft(), Some(craft));
         }
     }
 
@@ -963,20 +993,7 @@ pub mod tests {
         ] {
             let mut page = Page::new(&catalog, &bag(1000, &carried), "");
             page.size = vec2(wide, high);
-            for _ in 0..12 {
-                let texts = page.texts();
-                assert!(texts.len() > 5);
-                for (index, (text, rect)) in texts.iter().enumerate() {
-                    let inside = Rect::from_min_size(Pos2::ZERO, page.size).shrink(12.0);
-                    assert!(inside.contains_rect(*rect), "{wide}: {text} at {rect:?}");
-                    for (other, at) in &texts[..index] {
-                        // Lines have a little space above and below the letters.
-                        let overlaps = at.shrink(2.0).intersects(rect.shrink(2.0));
-                        assert!(!overlaps, "{wide}: {text} over {other}");
-                    }
-                }
-                page.scroll(150.0);
-            }
+            page.assert_nothing_overlaps();
         }
     }
 

@@ -13,7 +13,7 @@ use game_core::inventory::Inventory;
 
 use crate::bar::Bar;
 use crate::icons::Icons;
-use crate::notices::{Notice, Notices};
+use crate::notices::{Notice, Notices, Refusal};
 use crate::overlay::{INK, PAPER};
 
 /// Paper in the shade, for places of the bar that are not chosen.
@@ -85,7 +85,11 @@ impl Hud {
                     let name = &catalog.item(item)?.name;
                     (icons.part(item), format!("+{count} {name}"))
                 }
-                Notice::Full => (None, "Inventory full".to_owned()),
+                Notice::Refused(Refusal::Full) => (None, "Inventory full".to_owned()),
+                Notice::Refused(Refusal::NotEmpty { item }) => {
+                    let name = &catalog.item(item)?.name;
+                    (icons.part(item), format!("{name} is not empty"))
+                }
             };
             Some(Note {
                 picture,

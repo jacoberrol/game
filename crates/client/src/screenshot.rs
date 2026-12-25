@@ -24,8 +24,9 @@ use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::light::Daylight;
 use crate::menu::Menu;
-use crate::notices::Notices;
+use crate::notices::{Notices, Refusal};
 use crate::overlay::{self, Contents, Name};
+use crate::page::Page;
 use crate::people::PEOPLE;
 use crate::pose::Walk;
 use crate::render::{Gpu, Highlight, Scene};
@@ -288,8 +289,7 @@ struct Studio {
     /// Shown above the players, if any.
     name: Option<&'static str>,
     hud: Option<Hud>,
-    menu: Option<Menu>,
-    storage: Option<StoragePage>,
+    page: Option<Page>,
     /// What the pointer does in the next picture.
     events: Vec<egui::Event>,
     /// Pixels for each point of the overlay.
@@ -414,7 +414,7 @@ impl Studio {
         scene.start_world(&gpu, &world.materials);
         let mut overlay =
             egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default());
-        let (mut hud, mut menu, mut storage) = (None, None, None);
+        let (mut hud, mut page) = (None, None);
         if let Some(progress) = options.building {
             let settings = building::Settings::parse(BUILDING)?;
             let limit = settings.carry_limit();
@@ -436,19 +436,27 @@ impl Studio {
                 notices.carries(&Inventory::new(limit), &picked_up, |_| false, now);
             }
             if options.full {
-                notices.is_full(now);
+                notices.refused(Refusal::Full, now);
             }
             hud = Some(sample_hud(&catalog, &icons, progress, &notices));
-            menu = options.menu.as_ref().map(|search| {
+            page = options.menu.as_ref().map(|search| {
                 let inventory = sample_inventory(&catalog, limit, options.full);
-                Menu::new(&icons, &catalog, &inventory, search.clone())
+                Page::Crafting(Menu::new(&icons, &catalog, &inventory, search.clone()))
             });
             if let Some(item) = &options.storage {
                 let item = catalog.item(item).ok_or("there is no such item")?;
                 let inventory = sample_inventory(&catalog, limit, options.full);
-                let stored = sample_stored(&catalog, options.stored);
-                let page = StoragePage::new(&icons, &catalog, &item.name, &inventory, &stored);
-                storage = Some(page);
+                let limit = item
+                    .storage
+                    .as_ref()
+                    .ok_or("this item is no storage")?
+                    .limit;
+                let stored = sample_stored(&catalog, limit, options.stored);
+                let block = BlockPos::new(0, 0, 0).expect("the world starts there");
+                let (name, items) = (&item.name, &inventory);
+                let storage =
+                    StoragePage::new(&icons, &catalog, &numbers, block, name, items, &stored);
+                page = Some(Page::Storage(storage));
             }
         }
         Ok(Self {
@@ -456,8 +464,7 @@ impl Studio {
             context: egui::Context::default(),
             overlay,
             hud,
-            menu,
-            storage,
+            page,
             events: Vec::new(),
             scale: options.scale,
             gpu,
@@ -559,8 +566,7 @@ impl Studio {
                 message: None,
                 names: &names.collect::<Vec<_>>(),
                 hud: self.hud.as_ref(),
-                menu: self.menu.as_mut(),
-                storage: self.storage.as_ref(),
+                page: self.page.as_mut(),
             },
         );
         encoder.copy_texture_to_buffer(
@@ -618,20 +624,20 @@ fn sample_inventory(catalog: &Catalog, limit: u32, full: bool) -> Inventory {
 }
 
 /// Many kinds of items, `total` together.
-fn sample_stored(catalog: &Catalog, total: u32) -> Inventory {
+fn sample_stored(catalog: &Catalog, limit: u32, total: u32) -> Inventory {
     let raw = catalog.items().iter().filter(|item| item.raw);
     let made = catalog.recipes().iter().map(|recipe| &recipe.output.item);
     let mut left = total;
     let mut items: Vec<_> = (raw.map(|item| &item.id).chain(made))
         .zip([25, 30, 8, 5, 12, 9, 4, 1, 2, 1, 1])
         .map(|(item, percent)| {
-            let count = total * percent / 100;
+            let count = (u64::from(total) * percent / 100) as u32;
             left -= count;
             (item.clone(), count)
         })
         .collect();
     items[0].1 += left;
-    Inventory::with_items(5000, items).expect("the counts are small")
+    Inventory::with_items(limit, items).expect("all of them together are a u32")
 }
 
 /// The text of the items and recipes, with some that are made up.

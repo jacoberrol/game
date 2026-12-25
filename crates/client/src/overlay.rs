@@ -7,10 +7,9 @@ use glam::Vec3;
 use crate::camera::Camera;
 use crate::figure::Figure;
 use crate::hud::{self, Hud};
-use crate::menu::{self, Menu};
+use crate::page::Page;
 use crate::render::Gpu;
 use crate::session::Message;
-use crate::storage::{self, StoragePage};
 use crate::terrain::Terrain;
 
 /// How far away names can be read, in blocks.
@@ -59,9 +58,7 @@ pub struct Contents<'a> {
     /// Only for players who can build.
     pub hud: Option<&'a Hud>,
     /// Shown instead of what is needed for building.
-    pub menu: Option<&'a mut Menu>,
-    /// Shown instead of the menu.
-    pub storage: Option<&'a StoragePage>,
+    pub page: Option<&'a mut Page>,
 }
 
 /// Draws over `target` and returns what egui asks of the window.
@@ -78,10 +75,8 @@ pub fn draw(
     let mut output = context.run_ui(input, |ui| {
         let context = &ui.ctx().clone();
         draw_names(context, contents.camera, contents.names);
-        if let Some(page) = contents.storage {
-            storage::draw(ui, context.content_rect(), page);
-        } else if let Some(menu) = &mut contents.menu {
-            menu::draw(ui, context.content_rect(), menu);
+        if let Some(page) = &mut contents.page {
+            page.draw(ui, context.content_rect());
         } else if let Some(hud) = contents.hud {
             let painter = context.layer_painter(egui::LayerId::background());
             hud::draw(&painter, context.content_rect(), hud);
