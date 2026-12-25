@@ -42,7 +42,9 @@ When a review and a new issue are both waiting, start the review first.
        gh pr checks <pr> --watch
        gh pr merge <pr> --squash --match-head-commit <commit>
 
-   Then remove the worker's worktree if it has no uncommitted work.
+   Then remove the worker's worktree if it has no uncommitted work. Bring the main checkout
+   to the merged commit with `git pull --ff-only` if it is on `main`, and compile the client
+   and server if the game changed, so that Jake can run it at once.
 
 8. If CI then fails on `main`, revert first and fix after.
 

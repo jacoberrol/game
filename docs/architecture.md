@@ -155,12 +155,22 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 proxy. That proxy forwards HTTP/1.1 only, and gRPC needs HTTP/2. A WebSocket through the
 proxy worked, with a median round trip of 73 ms, and survived 45 seconds idle.
 
-**Main technical risk: long connections on exe.dev.** Connections lasting 2 hours are still
-untested; issue #4 will record the result. If they fail, the server moves to an AWS EC2
-instance in Jake's account. EC2 has a public address, so clients connect directly and the
-game code stays the same.
+**Decision: the shared server runs on exe.dev.** Measured on 2026-12-24 from New York to a VM
+in California (2 vCPU AMD EPYC 9554P, 2 GB), through its HTTPS proxy:
 
-The client must reconnect and resume cleanly on either host.
+- Four walking bots stayed connected for 2 hours without a disconnect. One of them sent no
+  pings of its own for an hour at a time. The round trip was 74 ms at the median and 124 ms
+  at p99.
+- Each joined with 1 MB in 2.2 s, then received about 4 kB/s.
+- 20 walking bots for a minute: 13 kB/s each, 3% of one core, 119 MB of memory.
+- In 2 hours the server used 53 s of processor time. It was late once, by 108 ms, while its
+  own step took 0.1 ms, so the delay came from outside the program.
+- Not tested: a connection that carries nothing at all. Players always receive positions, so
+  this does not happen in play.
+
+If exe.dev stops working for us, the server moves to an AWS EC2 instance in Jake's account.
+EC2 has a public address, so clients connect directly and the game code stays the same. The
+client must reconnect and resume cleanly on either host.
 
 ## Login
 
@@ -315,4 +325,5 @@ The provider is swappable.
   (milestone 3), each with its own narrow credentials.
 - Client downloads will use S3 and CloudFront. Open question: share the existing downloads
   site or give the game its own.
-- Not documented by exe.dev: the VM's CPU type. Check it before setting up builds.
+- Build the server for x86-64 Linux. exe.dev does not document the CPU type; the test VM was
+  x86-64.
