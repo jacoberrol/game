@@ -1,20 +1,18 @@
 //! Turns the blocks of a chunk into the triangles to draw. Makes no graphics calls.
 //!
-//! Blocks have rounded outer edges. What sticks out of them, such as leaves, is in
-//! `decorations.rs`. Random choices use the place in the world, so they do not depend on
-//! the chunk or on what was built before.
+//! Blocks have rounded outer edges. Leaves are in `foliage.rs`, and what sticks out of other
+//! blocks is in `decorations.rs`. Random choices use the place in the world, so they do not
+//! depend on the chunk or on what was built before.
 
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
 use game_core::catalog::AIR;
 use glam::{BVec3, IVec3, Vec3};
 
-use crate::decorations::Trees;
-
 const SIZE: i32 = CHUNK_SIZE as i32;
 /// How many blocks around a chunk have a say in its mesh. Leaves look this far for the shape
-/// of their tree top.
-pub const REACH: i32 = 3;
+/// of their tree top and for its trunk.
+pub const REACH: i32 = 4;
 /// A chunk and the blocks around it.
 const PADDED_SIZE: i32 = SIZE + 2 * REACH;
 /// Most levels of detail, from 0 for far away to this for near.
@@ -178,7 +176,7 @@ pub enum Style {
 }
 
 /// Two directions along each side of a cube. The first cross the second points out of it.
-const CUBE: [(IVec3, IVec3); 6] = [
+pub const CUBE: [(IVec3, IVec3); 6] = [
     (IVec3::Y, IVec3::Z),
     (IVec3::Z, IVec3::X),
     (IVec3::X, IVec3::Y),
@@ -220,7 +218,6 @@ pub fn build(
         style: Style::Full,
         mesh: Mesh::default(),
     };
-    let trees = builder.find_trees();
     // A little less detail is hard to see, so that goes first.
     let less = detail.min(1);
     for (style, detail) in [
@@ -230,13 +227,13 @@ pub fn build(
     ] {
         builder.style = style;
         builder.detail = detail;
-        if let Some(meshes) = builder.add_blocks(&trees, CHUNK_LIMIT) {
+        if let Some(meshes) = builder.add_blocks(CHUNK_LIMIT) {
             return meshes;
         }
     }
     builder.style = Style::Plain;
     builder.detail = 0;
-    builder.add_blocks(&trees, usize::MAX).unwrap_or_default()
+    builder.add_blocks(usize::MAX).unwrap_or_default()
 }
 
 /// What is at a position.
@@ -260,7 +257,7 @@ pub struct Builder<'a> {
 
 impl Builder<'_> {
     /// Builds the whole chunk, or gives up if it takes more than `limit` bytes.
-    fn add_blocks(&mut self, trees: &Trees, limit: usize) -> Option<Vec<Mesh>> {
+    fn add_blocks(&mut self, limit: usize) -> Option<Vec<Mesh>> {
         self.mesh = Mesh::default();
         let mut meshes = Vec::new();
         let mut size = 0;
@@ -280,7 +277,7 @@ impl Builder<'_> {
                     }
                     match shape {
                         Shape::Cube | Shape::Pane => self.add_cube(pos, look),
-                        Shape::Clump => self.add_clump(pos, look, trees),
+                        Shape::Clump => self.add_foliage(pos, look),
                         Shape::Plant => self.add_plant(pos, look),
                     }
                 }
@@ -872,6 +869,80 @@ mod tests {
         }
     }
 
+    /// How often a line leaves a surface minus how often it enters it. That is 0 for every
+    /// line if the surface has no holes, however it is folded.
+    fn exits(triangles: &[[Vec3; 3]], from: Vec3, direction: Vec3) -> i32 {
+        let crossing = |&[a, b, c]: &[Vec3; 3]| {
+            let sides =
+                [(a, b), (b, c), (c, a)].map(|(p, q)| (p - from).cross(q - from).dot(direction));
+            if sides.iter().all(|side| *side > 0.0) {
+                -1
+            } else {
+                i32::from(sides.iter().all(|side| *side < 0.0))
+            }
+        };
+        triangles.iter().map(crossing).sum()
+    }
+
+    #[test]
+    fn there_are_no_holes_in_tree_tops() {
+        // Around the corner where 8 chunks meet.
+        let corner = IVec3::splat(SIZE);
+        let looks = looks();
+        for seed in 0..12_u32 {
+            let block = |pos: IVec3| {
+                let from = pos - corner;
+                let is_leaf = if seed < 8 {
+                    // Leaves with gaps.
+                    let is_near = from.min_element() >= -3 && from.max_element() < 3;
+                    is_near && hash(pos, seed) < 0.3 + 0.1 * seed as f32
+                } else if from.with_y(0) == IVec3::ZERO {
+                    // Leaves around a trunk that is longer than the tree top.
+                    return if from.y.abs() < 6 { LOG } else { AIR };
+                } else {
+                    from.abs().max_element() <= 1
+                };
+                if is_leaf { LEAVES } else { AIR }
+            };
+            let mut surface = Vec::new();
+            for chunk in 0..8 {
+                let place = IVec3::new(chunk, chunk >> 1, chunk >> 2) & 1;
+                let origin = place * SIZE;
+                // Mostly different levels of detail next to each other.
+                let detail = (hash(place, 50 + seed) * 3.0) as u8;
+                for mut mesh in build(&looks, origin, detail, |pos| Some(block(origin + pos))) {
+                    let Mesh {
+                        vertices, indices, ..
+                    } = &mut mesh;
+                    // Without single leaves, which have the first edge set.
+                    let (triangles, _) = indices.as_chunks::<3>();
+                    let is_surface = |&&[first, ..]: &&[u16; 3]| {
+                        let vertex = &vertices[usize::from(first)];
+                        vertex.look == LEAVES && vertex.packed >> 18 & 1 == 0
+                    };
+                    let only = triangles.iter().filter(is_surface).flatten();
+                    *indices = only.copied().collect();
+                    surface.extend(self::triangles(&[mesh], origin));
+                }
+            }
+            assert!(surface.len() > 100);
+
+            let mut holes = 0;
+            for ray in 0..3000 {
+                let number = |salt| hash(IVec3::new(ray, seed as i32, 0), salt) - 0.5;
+                let target = corner.as_vec3() + 6.0 * Vec3::new(number(1), number(2), number(3));
+                let direction = Vec3::new(number(4), number(5), number(6)).normalize();
+                // Gaps thinner than this come from rounding.
+                let is_hole = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].iter().all(|shift| {
+                    let from = target - direction * 20.0 + shift * 0.005;
+                    exits(&surface, from, direction) != 0
+                });
+                holes += i32::from(is_hole);
+            }
+            assert_eq!(holes, 0, "seed {seed}");
+        }
+    }
+
     #[test]
     fn only_the_notch_of_a_hidden_side_is_drawn() {
         let mut notches = 0;
@@ -991,6 +1062,71 @@ mod tests {
             colors.extend(tree_colors);
         }
         assert!(colors.len() > 2, "{colors:?}");
+    }
+
+    #[test]
+    fn leaves_turn_only_above_a_trunk() {
+        // One autumn color for every place with a trunk.
+        let mut looks = looks();
+        looks.0[usize::from(LEAVES)].autumn.part = 1.0;
+        let paints = |block: &dyn Fn(IVec3) -> u16| {
+            let mut paints = std::collections::HashMap::new();
+            for x in 0..2 {
+                let origin = IVec3::X * x * SIZE;
+                for mesh in build(&looks, origin, 1, |pos| Some(block(origin + pos))) {
+                    for vertex in mesh.vertices.iter().filter(|v| v.look == LEAVES) {
+                        paints.insert(origin + self::block(vertex), vertex.packed >> 22);
+                    }
+                }
+            }
+            assert!(paints.len() > 10);
+            paints
+        };
+        let own = Paint::Own.number();
+
+        // Hedges of several widths and heights through two chunks, up and down steps in both
+        // directions, with bumps of one block.
+        let ground = |pos: IVec3| {
+            let steps = (pos.x + pos.z).div_euclid(3).rem_euclid(6);
+            let bump = i32::from(hash(pos.with_y(0), 1) < 0.1);
+            8 + steps.min(6 - steps) + bump
+        };
+        for (width, height) in [(1, 1), (1, 3), (2, 2), (5, 2)] {
+            let hedge = paints(&|pos| match pos.y - ground(pos) {
+                ..=0 => GRASS,
+                up if up <= height && (10..10 + width).contains(&pos.z) => LEAVES,
+                _ => AIR,
+            });
+            let colors: Vec<_> = hedge.iter().filter(|(_, paint)| **paint != own).collect();
+            assert!(colors.is_empty(), "{width} {height}: {colors:?}");
+        }
+        // Leaves that cover a thin wall on both sides.
+        let wall = paints(&|pos| match pos {
+            IVec3 {
+                y: 5..10, z: 10, ..
+            } => BRICK,
+            IVec3 {
+                y: 5..12, z: 9..12, ..
+            } => LEAVES,
+            _ => AIR,
+        });
+        assert!(wall.values().all(|paint| *paint == own));
+
+        // A tree on both sides of the border, with a platform of planks against its trunk.
+        for x in SIZE - 4..SIZE + 4 {
+            let trunk = IVec3::new(x, 10, 10);
+            let tree = paints(&|pos| match pos - trunk {
+                IVec3 {
+                    x: 0,
+                    z: 0,
+                    y: ..=0,
+                } => LOG,
+                IVec3 { x: 1, z: 0, y: -1 } => BRICK,
+                IVec3 { x, y: -1..=1, z } if x * x + z * z <= 10 => LEAVES,
+                _ => AIR,
+            });
+            assert!(tree.values().all(|paint| *paint != own), "{x}: {tree:?}");
+        }
     }
 
     #[test]

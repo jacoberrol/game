@@ -1,77 +1,18 @@
-//! The parts of a mesh that are not cubes: tree tops, plants, flowers, and lumps such as
+//! The parts of a mesh that are neither cubes nor leaves: plants, flowers, and lumps such as
 //! coal. All of them are stretched balls.
 
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::OnceLock;
 
-use game_core::CHUNK_SIZE;
 use glam::{IVec3, Mat3, Vec3};
 
-use crate::mesh::{Builder, Kind, Paint, REACH, Shape, Side, Style, hash};
+use crate::mesh::{Builder, Kind, Paint, Side, Style, hash};
 
-const SIZE: i32 = CHUNK_SIZE as i32;
-const PADDED_SIZE: i32 = SIZE + 2 * REACH;
 /// How far leaves can stick out of their block.
 pub const OVERHANG: f32 = 0.5;
 
-/// Where leaves and tree trunks are, as one bit for each block from the bottom up.
-pub struct Trees {
-    leaves: Vec<u64>,
-    /// Blocks right below leaves.
-    trunks: Vec<u64>,
-}
-
-impl Trees {
-    /// The upright rows of blocks around `pos`: how far away they are sideways, and which of
-    /// the blocks from `REACH` below to `REACH` above are in `bits`.
-    fn around(bits: &[u64], pos: IVec3) -> impl Iterator<Item = (IVec3, u32)> {
-        let range = -REACH..=REACH;
-        range.clone().flat_map(move |z| {
-            range.clone().map(move |x| {
-                let row = bits[row(pos + IVec3::new(x, 0, z))];
-                let near = row >> pos.y & ((1 << (2 * REACH + 1)) - 1);
-                (IVec3::new(x, 0, z), near as u32)
-            })
-        })
-    }
-}
-
-/// The place in [`Trees`] of the upright row of blocks at a position.
-fn row(pos: IVec3) -> usize {
-    ((pos.z + REACH) * PADDED_SIZE + pos.x + REACH) as usize
-}
-
-/// How far up or down each set bit of a row from [`Trees::around`] is.
-fn heights(bits: u32) -> impl Iterator<Item = i32> {
-    (0..=2 * REACH)
-        .filter(move |bit| bits >> bit & 1 == 1)
-        .map(|bit| bit - REACH)
-}
-
 impl Builder<'_> {
-    pub fn find_trees(&self) -> Trees {
-        let rows = || {
-            (-REACH..SIZE + REACH)
-                .flat_map(|z| (-REACH..SIZE + REACH).map(move |x| IVec3::new(x, 0, z)))
-        };
-        let bits = |shape| -> Vec<u64> {
-            rows()
-                .map(|row| {
-                    (0..PADDED_SIZE)
-                        .filter(|bit| self.has_shape(row.with_y(bit - REACH), shape))
-                        .fold(0, |bits, bit| bits | 1 << bit)
-                })
-                .collect()
-        };
-        let leaves = bits(Shape::Clump);
-        let mut trunks = bits(Shape::Cube);
-        for (trunks, leaves) in trunks.iter_mut().zip(&leaves) {
-            *trunks &= leaves >> 1;
-        }
-        Trees { leaves, trunks }
-    }
-
     /// Adds a stretched ball. `axes` are its half sizes and directions. `finish` gets a point
     /// on the round ball, and the direction the surface faces there. It returns the direction
     /// to use for light, the brightness, and how high up the point is.
@@ -126,79 +67,6 @@ impl Builder<'_> {
                 |point, facing| (facing, 0.4 + point.z, 0.5 + 0.5 * point.z),
             );
         }
-    }
-
-    /// Adds one ball of a tree top. Those of neighbors overlap into a lumpy whole.
-    pub fn add_clump(&mut self, pos: IVec3, look: u16, trees: &Trees) {
-        let sides = IVec3::AXES.into_iter().flat_map(|axis| [axis, -axis]);
-        let neighbors = (sides.clone())
-            .filter(|side| self.has_shape(pos + side, Shape::Clump))
-            .count();
-        let is_open = sides.into_iter().any(|side| {
-            let there = pos + side;
-            !self.has_shape(there, Shape::Clump) && !self.is_opaque(there)
-        });
-        let on_trunk = self.has_shape(pos - IVec3::Y, Shape::Cube) && neighbors > 0;
-        let place = self.origin + pos;
-        // Every other one is enough, if those around it cover it.
-        let is_covered = neighbors >= 3 && place.element_sum() % 2 != 0;
-        if !on_trunk && (!is_open || is_covered) {
-            return;
-        }
-
-        let mut inwards = Vec3::ZERO;
-        let mut more_below = 0;
-        for (away, bits) in Trees::around(&trees.leaves, pos) {
-            for y in heights(bits) {
-                inwards += away.with_y(y).as_vec3();
-                more_below -= y.signum();
-            }
-        }
-        let outwards = (-inwards).normalize_or(Vec3::Y);
-
-        let random = |salt| hash(place, salt);
-        let size = if neighbors == 0 {
-            0.62
-        } else if on_trunk {
-            // It hides the end of the trunk.
-            1.0
-        } else {
-            0.9 + 0.1 * random(1)
-        };
-        let size = Vec3::new(1.0, 0.9, 1.0) * size;
-        let jitter = Vec3::new(random(2), random(3), random(4)) - 0.5;
-        let low = if on_trunk { 0.1 } else { 0.0 };
-        let limit = 0.5 + OVERHANG - size;
-        let offset = (jitter * 0.35 - outwards * 0.12 - Vec3::Y * low).clamp(-limit, limit);
-
-        let autumn = self.looks.0[usize::from(look)].autumn;
-        let color = trunk_of(trees, pos).and_then(|trunk| {
-            let trunk = (self.origin + trunk).with_y(0);
-            autumn.pick(hash(trunk, 5), hash(trunk, 6))
-        });
-        let kind = Kind::new(
-            pos,
-            look,
-            Side::Ball,
-            [false; 4],
-            color.map_or(Paint::Own, Paint::Autumn),
-        );
-        let height = 0.5 + more_below as f32 / 60.0;
-        self.add_ball(
-            kind,
-            pos.as_vec3() + 0.5 + offset,
-            Mat3::from_diagonal(size),
-            [0, 1, 3][usize::from(self.detail)],
-            random(7),
-            |_, facing| {
-                (
-                    (facing + outwards * 0.35).normalize_or(facing),
-                    // Dark where balls meet, deep in the tree top.
-                    0.55 + 0.6 * facing.dot(outwards),
-                    height + 0.3 * facing.y,
-                )
-            },
-        );
     }
 
     /// Adds a leaf of a plant that grows from `foot` and leans over.
@@ -317,17 +185,6 @@ impl Builder<'_> {
             self.add_ball(paint(Paint::Center), at, size, 0, 0.0, bright);
         }
     }
-}
-
-/// The top of the trunk that leaves belong to: the nearest one, mostly sideways.
-fn trunk_of(trees: &Trees, pos: IVec3) -> Option<IVec3> {
-    let trunks = Trees::around(&trees.trunks, pos)
-        .flat_map(|(away, bits)| heights(bits).map(move |y| away.with_y(y)))
-        // At the top of the chunk, the leaves above these are not known.
-        .filter(|away| away.y < REACH);
-    let nearest =
-        trunks.min_by_key(|away| 100 * (away.x * away.x + away.z * away.z) + away.y * away.y);
-    nearest.map(|away| pos + away)
 }
 
 /// Points and triangles.
