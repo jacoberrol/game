@@ -32,6 +32,7 @@ mod server_clock;
 mod session;
 mod solo;
 mod sound;
+mod storage;
 mod strollers;
 mod terrain;
 mod window;

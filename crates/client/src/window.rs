@@ -485,6 +485,7 @@ impl GameWindow {
                 names: &names,
                 hud: hud.as_ref(),
                 menu: self.menu.as_mut(),
+                storage: None,
             },
         );
         if let Some(craft) = self.menu.as_mut().and_then(Menu::take_craft) {
