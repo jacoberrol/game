@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
-use game_core::inventory::Inventory;
+use game_core::inventory::{Inventory, InventoryError};
 use game_core::movement::{Input, Player, Settings, SolidBlocks};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
-use game_proto::{BlockPosition, MoveTo, Place, Vector, client_message};
+use game_proto::{BlockPosition, Craft, MoveTo, Place, Vector, client_message};
 use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use crate::figure::Figure;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, LAND_MISSING, Problem, Update};
 use crate::noise::{self, Noise, Noises};
+use crate::notices::Notices;
 use crate::people::{Look, PEOPLE};
 use crate::players::Players;
 use crate::pose::is_in_air;
@@ -73,6 +74,11 @@ pub struct Game {
     prediction: Prediction,
     digging: Option<Digging>,
     noises: Noises,
+    /// What was picked up, and that nothing more fits.
+    pub notices: Notices,
+    /// The items that the player crafts, and the number of the last input that does. The server
+    /// has not said yet that it is done.
+    crafting: HashMap<String, u64>,
     others: Players,
     names: HashMap<u32, String>,
     outbound: UnboundedSender<client_message::Message>,
@@ -92,6 +98,8 @@ pub struct Hands {
     pub dig: bool,
     /// The number of the item to place once.
     pub place: Option<u16>,
+    /// What to craft once.
+    pub craft: Option<Craft>,
 }
 
 /// What the player digs. Only the server decides when it is gone.
@@ -220,7 +228,7 @@ impl Session {
             let playing = matches!(self.status, Status::Playing);
             for _ in 0..due {
                 game.tick(playing, input, hands);
-                hands.place = None;
+                (hands.place, hands.craft) = (None, None);
             }
         }
         due > 0
@@ -316,6 +324,8 @@ impl Game {
             prediction: Prediction::new(joined.spawn, Instant::now()),
             digging: None,
             noises: Noises::default(),
+            notices: Notices::default(),
+            crafting: HashMap::new(),
             others: Players::default(),
             names: HashMap::new(),
             outbound: joined.outbound,
@@ -349,6 +359,9 @@ impl Game {
             }
             Event::Inventory(inventory) => {
                 self.noises.carries(&self.inventory, &inventory);
+                let is_crafted = |item: &str| self.crafting.contains_key(item);
+                let now = Instant::now();
+                (self.notices).carries(&self.inventory, &inventory, is_crafted, now);
                 self.inventory = inventory;
             }
             Event::MoveAnswer { id, result } => {
@@ -400,15 +413,30 @@ impl Game {
         #[cfg(test)]
         self.corrections.push(_correction);
         self.others.update(update.received, &update.others);
-        // What an input changed always arrives before this. So if the last input for a block
+        // What an input changed always arrives before this.
+        (self.crafting).retain(|_, number| *number > update.last_input);
+        // So if the last input for a block
         // changed nothing, the server refused it, such as without room for the items, and the
         // player starts again.
         if let Some(block) = self.digging.as_ref().map(|digging| digging.block)
             && let (Some(steps), Some(digging)) = (self.dig_steps(block), &mut self.digging)
             && let Some(done) = (update.last_input + 1).checked_sub(digging.first)
         {
-            digging.first += done / u64::from(steps) * u64::from(steps);
+            let refused = done / u64::from(steps);
+            digging.first += refused * u64::from(steps);
+            // While the player goes on, it stays, although most blocks take longer to dig.
+            if (refused > 0 || self.notices.shows_full(now)) && !self.has_room(block) {
+                self.notices.is_full(now);
+            }
         }
+    }
+
+    /// Whether the player can carry what a block gives.
+    fn has_room(&self, block: BlockPos) -> bool {
+        let block = self.terrain.block(block);
+        block
+            .and_then(|block| self.rules.dig(block))
+            .is_none_or(|dig| self.inventory.clone().add(&dig.gives) != Err(InventoryError::Full))
     }
 
     /// How many inputs in a row dig a block, or `None` if it cannot be dug.
@@ -429,6 +457,9 @@ impl Game {
         let before = self.digging.take();
         if hands == Hands::default() {
             return None;
+        }
+        if let Some(craft) = hands.craft {
+            return Some(Action::Craft(craft));
         }
         let eye = self.movement.eye(self.prediction.body().position);
         let target = self.target(eye.into(), input.yaw, input.pitch)?;
@@ -467,6 +498,11 @@ impl Game {
             noise::material(&self.catalog, &self.numbers, ground)
         };
         (self.noises).moved(&before, self.prediction.body(), material);
+        if let Some(Action::Craft(Craft { recipe, .. })) = action
+            && let Some(recipe) = self.catalog.recipes().get(recipe as usize)
+        {
+            self.crafting.insert(recipe.output.item.clone(), number);
+        }
         // If the connection is gone, an event says so soon.
         let _ = (self.outbound).send(client_message::Message::Input(game_proto::Input {
             number,
@@ -572,7 +608,7 @@ mod tests {
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
         ServerMessage, Welcome, server_message,
     };
-    use game_server::{ClockOptions, Config, WorldFile};
+    use game_server::{CatalogText, ClockOptions, Config, WorldFile};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -581,6 +617,8 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message as Frame;
 
     use super::*;
+    use crate::menu::tests::Page;
+    use crate::notices::Notice;
     use crate::solo::Solo;
     use crate::sound::Sound;
     use crate::world::tests::{BUILDING, ITEMS, MOVEMENT, RECIPES};
@@ -1290,7 +1328,7 @@ mod tests {
             session.receive();
             let now = Instant::now();
             if session.tick(now, input, hands) {
-                hands.place = None;
+                (hands.place, hands.craft) = (None, None);
             }
             let there = feet(session, now);
             let hundredths = (now - last_at).as_secs_f64() / 0.01;
@@ -1329,7 +1367,7 @@ mod tests {
 
         let dig = Hands {
             dig: true,
-            place: None,
+            ..Hands::default()
         };
         let take = |session: &mut Session| session.game_mut().unwrap().take_noises();
         let material = {
@@ -1354,7 +1392,8 @@ mod tests {
             session.digging(Instant::now()).is_none()
         })
         .await;
-        let gone = |session: &Session| block(session) == Some(AIR);
+        // What the block gives arrives in a message of its own.
+        let gone = |session: &Session| block(session) == Some(AIR) && total(session) > 0;
         let (time, fastest) = hold(&mut session, down, dig, gone).await;
         let time = time.as_secs_f64();
         assert!(
@@ -1371,6 +1410,10 @@ mod tests {
         let picked_up = Noise::own(Sound::PickUp);
         let heard = take(&mut session);
         assert_eq!(heard[..4], [hit, hit, broken, picked_up]);
+        let game = session.game.as_ref().unwrap();
+        let (item, _) = game.inventory.counts().next().unwrap();
+        let gained = Notice::Gained { item, count: 1 };
+        assert_eq!(notices(&session, Instant::now()), [gained]);
         // The next block may have been hit before the button was let go.
         assert!(heard[4..].iter().all(|noise| noise.at != hit.at));
 
@@ -1396,8 +1439,8 @@ mod tests {
         let target = game.target(eye.into(), ahead.yaw, ahead.pitch);
         let place = target.and_then(|target| target.in_front()).unwrap();
         let hands = Hands {
-            dig: false,
             place: Some(item),
+            ..Hands::default()
         };
         let placed = |session: &Session| {
             let game = session.game.as_ref().unwrap();
@@ -1410,6 +1453,105 @@ mod tests {
         let sound = Sound::Place(material);
         let at = at(place);
         assert_eq!(take(&mut session), [Noise { sound, at }]);
+    }
+
+    fn notices(session: &Session, now: Instant) -> Vec<Notice<'_>> {
+        let notices = &session.game.as_ref().unwrap().notices;
+        notices.shown(now).map(|(notice, _)| notice).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_item_in_the_data_can_be_found_in_the_menu_crafted_and_placed() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("test.world");
+        let (address, stop) = start_saving_server(&world).await;
+        let mut session = join(address, "maker");
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+        let game = session.game.as_ref().unwrap();
+        let raw = game.catalog.items().iter().find(|item| item.raw).unwrap();
+        let raw = raw.id.clone();
+        drop(session);
+        stop().await;
+
+        // Only the data changes. The world and the client stay the same.
+        let file = rusqlite::Connection::open(&world).unwrap();
+        let give = "INSERT INTO inventories SELECT 'maker', number, 7 FROM items WHERE id = ?";
+        assert_eq!(file.execute(give, [&raw]).unwrap(), 1);
+        file.close().unwrap();
+        let mut catalog = CatalogText::default();
+        catalog.items += "[[item]]\nid = \"brand_new\"\nname = \"Brand new thing\"\n\
+                          category = \"surprises\"\ntexture = \"none\"\n\
+                          block = { solid = true, dig = { seconds = 0.5 } }\n";
+        catalog.recipes += &format!(
+            "[[recipe]]\noutput = {{ item = \"brand_new\", count = 3 }}\n\
+             inputs = {{ {raw} = 2 }}\n"
+        );
+        let file = WorldFile::open_with_catalog(&world, None, catalog).unwrap();
+        let (address, stop) = start_server_with(file).await;
+        let mut session = join(address, "maker");
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+
+        let choose = |session: &Session, button: &str| {
+            let game = session.game.as_ref().unwrap();
+            let mut page = Page::new(&game.catalog, &game.inventory, "new thing");
+            let texts = page.texts();
+            for text in ["Surprises", "Brand new thing"] {
+                assert!(texts.iter().any(|(shown, _)| shown == text), "{texts:?}");
+            }
+            page.click(button);
+            Hands {
+                craft: Some(page.menu.take_craft().unwrap()),
+                ..Hands::default()
+            }
+        };
+        let counts = |session: &Session| {
+            let inventory = &session.game.as_ref().unwrap().inventory;
+            [&raw, "brand_new"].map(|id| inventory.count(id))
+        };
+        assert_eq!(counts(&session), [7, 0]);
+        session.game_mut().unwrap().take_noises();
+        // One click counts once, even if several ticks are due.
+        let hands = choose(&session, "Craft 3");
+        sleep(Duration::from_millis(200)).await;
+        assert!(session.tick(Instant::now(), Input::default(), hands));
+        Walk::settle(&mut session).await;
+        assert_eq!(counts(&session), [5, 3]);
+
+        let hands = choose(&session, "Craft 6");
+        let is_done = |session: &Session| counts(session) != [5, 3];
+        hold(&mut session, Input::default(), hands, is_done).await;
+        assert_eq!(counts(&session), [1, 9]);
+        Walk::settle(&mut session).await;
+        // Each time there is one sound, and no message, because the menu shows it.
+        let sound = Noise::own(Sound::PickUp);
+        let game = session.game_mut().unwrap();
+        assert_eq!(game.take_noises(), [sound, sound]);
+        assert_eq!(notices(&session, Instant::now()), []);
+        let game = session.game.as_ref().unwrap();
+        // From now on, picking it up is told.
+        assert!(game.crafting.is_empty());
+
+        let ahead = Input {
+            pitch: -0.5,
+            ..Input::default()
+        };
+        let eye = game.movement.eye(game.prediction.body().position);
+        let target = game.target(eye.into(), ahead.yaw, ahead.pitch);
+        let place = target.and_then(|target| target.in_front()).unwrap();
+        let number = game.numbers.number("brand_new");
+        let hands = Hands {
+            place: number,
+            ..Hands::default()
+        };
+        let placed = |session: &Session| {
+            let terrain = &session.game.as_ref().unwrap().terrain;
+            terrain.block(place) == number && counts(session) == [1, 8]
+        };
+        hold(&mut session, ahead, hands, placed).await;
+        drop(session);
+        stop().await;
     }
 
     /// Joins a solo world, with the usual delay in between.
@@ -1457,6 +1599,7 @@ mod tests {
     const DIG: Hands = Hands {
         dig: true,
         place: None,
+        craft: None,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1729,9 +1872,13 @@ mod tests {
 
     /// A server that saves the world, and what stops it and waits until it is saved.
     async fn start_saving_server(world: &Path) -> (SocketAddr, impl AsyncFnOnce()) {
+        start_server_with(WorldFile::open(world, None).unwrap()).await
+    }
+
+    async fn start_server_with(world: WorldFile) -> (SocketAddr, impl AsyncFnOnce()) {
         let (listener, address) = listen().await;
         let config = Config {
-            world: Some(WorldFile::open(world, None).unwrap()),
+            world: Some(world),
             ..Config::default()
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1762,7 +1909,15 @@ mod tests {
         let fill = "INSERT INTO inventories SELECT 'full', min(number), ? FROM items";
         file.execute(fill, [settings.carry_limit()]).unwrap();
         file.close().unwrap();
-        let (address, stop) = start_saving_server(&world).await;
+        // Everything takes so long to dig that a message for each time would fade in between.
+        let mut catalog = CatalogText::default();
+        for seconds in ["0.5", "2.5", "3.0"] {
+            let slow = "dig = { seconds = 2.6";
+            let before = format!("dig = {{ seconds = {seconds}");
+            catalog.items = catalog.items.replace(&before, slow);
+        }
+        let file = WorldFile::open_with_catalog(&world, None, catalog).unwrap();
+        let (address, stop) = start_server_with(file).await;
         let mut session = join(address, "full");
         play_until(&mut session, "land", can_walk).await;
         Walk::settle(&mut session).await;
@@ -1777,11 +1932,11 @@ mod tests {
         let target = game.target(eye.into(), down.yaw, down.pitch);
         let ground = target.unwrap().block;
         let kind = game.terrain.block(ground);
-        assert!(game.dig_steps(ground).is_some());
+        assert_eq!(game.dig_steps(ground), Some(52));
 
         let dig = Hands {
             dig: true,
-            place: None,
+            ..Hands::default()
         };
         let part = |session: &Session| {
             let digging = session.digging(Instant::now());
@@ -1791,11 +1946,27 @@ mod tests {
             })
         };
         // The player holds the button all the time.
-        for _ in 0..3 {
-            hold(&mut session, down, dig, |session| part(session) > 0.8).await;
+        for round in 0..2 {
+            hold(&mut session, down, dig, |session| {
+                // From the first time on, it is there without a break.
+                let notices = &session.game.as_ref().unwrap().notices;
+                let shown: Vec<_> = notices.shown(Instant::now()).collect();
+                let full = [(Notice::Full, 1.0)];
+                assert_eq!(shown, full[..round], "{round}");
+                part(session) > 0.8
+            })
+            .await;
             hold(&mut session, down, dig, |session| part(session) < 0.5).await;
             assert!(session.game.as_ref().unwrap().digging.is_some());
         }
+        // If there is room, it must have been refused for another reason.
+        let game = session.game_mut().unwrap();
+        let full = std::mem::replace(&mut game.inventory, Inventory::new(u32::MAX));
+        game.notices = Notices::default();
+        hold(&mut session, down, dig, |session| part(session) > 0.8).await;
+        hold(&mut session, down, dig, |session| part(session) < 0.5).await;
+        assert_eq!(notices(&session, Instant::now()), []);
+        session.game_mut().unwrap().inventory = full;
         let game = session.game.as_ref().unwrap();
         assert_eq!(game.terrain.block(ground), kind);
         assert_eq!(game.inventory.total(), settings.carry_limit());

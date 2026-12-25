@@ -22,6 +22,12 @@ fn inventory(limit: u32, items: &[(&str, u32)]) -> Inventory {
     inventory
 }
 
+const ONCE: NonZeroU32 = NonZeroU32::MIN;
+
+fn times(times: u32) -> NonZeroU32 {
+    NonZeroU32::new(times).unwrap()
+}
+
 fn missing(item: &str) -> Result<(), InventoryError> {
     Err(InventoryError::Missing { item: item.into() })
 }
@@ -88,19 +94,94 @@ fn crafts_in_one_step_from_any_items() {
 
     // Taking the inputs makes just enough room.
     let mut bag = inventory(10, &[("brick", 2), ("mud", 8)]);
-    bag.craft(&catalog, &wall).unwrap();
+    bag.craft(&catalog, &wall, ONCE).unwrap();
     assert_eq!(bag.counts().collect::<Vec<_>>(), [("mud", 7), ("wall", 3)]);
 
     let before = bag.clone();
-    assert_eq!(bag.craft(&catalog, &wall), missing("brick"));
+    assert_eq!(bag.craft(&catalog, &wall, ONCE), missing("brick"));
     let big = recipe(&[("mud", 1)], "wall", 2);
-    assert_eq!(bag.craft(&catalog, &big), Err(InventoryError::Full));
+    assert_eq!(bag.craft(&catalog, &big, ONCE), Err(InventoryError::Full));
     assert_eq!(bag, before);
 
     // An item can be both input and output.
     let more = recipe(&[("wall", 2)], "wall", 1);
-    bag.craft(&catalog, &more).unwrap();
+    bag.craft(&catalog, &more, ONCE).unwrap();
     assert_eq!(bag.count("wall"), 2);
+}
+
+#[test]
+fn crafts_several_times_at_once_or_not_at_all() {
+    let catalog = catalog(&[("mud", "raw = true"), ("clay", "raw = true"), ("wall", "")]);
+    let wall = recipe(&[("mud", 2), ("clay", 1)], "wall", 5);
+    let mut bag = inventory(20, &[("mud", 7), ("clay", 9)]);
+    let before = bag.clone();
+    // Enough for three times, but with room for only two.
+    assert_eq!(bag.most_crafts(&catalog, &wall), NonZeroU32::new(2));
+    assert_eq!(
+        bag.craft(&catalog, &wall, times(3)),
+        Err(InventoryError::Full)
+    );
+    assert_eq!(bag.craft(&catalog, &wall, times(4)), missing("mud"));
+    assert_eq!(bag, before);
+
+    bag.craft(&catalog, &wall, times(2)).unwrap();
+    let left = [("clay", 7), ("mud", 3), ("wall", 10)];
+    assert_eq!(bag.counts().collect::<Vec<_>>(), left);
+    assert_eq!(bag.total(), 20);
+}
+
+#[test]
+fn crafting_very_often_never_overflows() {
+    let catalog = catalog(&[("mud", "raw = true"), ("wall", "")]);
+    // Times 2^30, one side of each is 0 in 32 bits, and times 2^30 + 1, it is 4.
+    let costly = recipe(&[("mud", 4)], "wall", 1);
+    let plenty = recipe(&[("mud", 1)], "wall", 4);
+    let all = recipe(&[("mud", 1)], "wall", 1);
+    let mut bag = inventory(u32::MAX, &[("mud", u32::MAX - 1)]);
+    let before = bag.clone();
+    for many in [1 << 30, (1 << 30) + 1, u32::MAX] {
+        let result = bag.craft(&catalog, &costly, times(many));
+        assert_eq!(result, missing("mud"), "{many}");
+        let result = bag.craft(&catalog, &plenty, times(many));
+        assert_eq!(result, Err(InventoryError::Full), "{many}");
+    }
+    assert_eq!(bag.craft(&catalog, &all, times(u32::MAX)), missing("mud"));
+    assert_eq!(bag, before);
+    bag.craft(&catalog, &all, times(u32::MAX - 1)).unwrap();
+    let made = [("wall", u32::MAX - 1)];
+    assert_eq!(bag.counts().collect::<Vec<_>>(), made);
+}
+
+#[test]
+fn the_most_crafts_are_those_that_work() {
+    let catalog = catalog(&[
+        ("a", "raw = true"),
+        ("b", "raw = true"),
+        ("new", ""),
+        ("old", "retired = true"),
+    ]);
+    for (inputs, output, count) in [
+        (vec![("a", 1)], "new", 4),
+        (vec![("a", 4)], "new", 4),
+        (vec![("a", 3), ("b", 2)], "new", 1),
+        (vec![("a", 2), ("b", 1)], "new", 5),
+        (vec![("a", 2)], "a", 3),
+        (vec![("a", 1)], "old", 1),
+    ] {
+        let recipe = recipe(&inputs, output, count);
+        for (a, b, limit) in (0..14)
+            .flat_map(|a| (0..6).map(move |b| (a, b)))
+            .flat_map(|(a, b)| [3, 10, 19, 40].map(|limit| (a, b, limit)))
+        {
+            // Some start above the limit.
+            let items = [("a", a), ("b", b)].map(|(id, count)| (id.to_owned(), count));
+            let bag = Inventory::with_items(limit, items).unwrap();
+            let works = |&many: &u32| bag.clone().craft(&catalog, &recipe, times(many)).is_ok();
+            let most = (1..100).rev().find(works).and_then(NonZeroU32::new);
+            let found = bag.most_crafts(&catalog, &recipe);
+            assert_eq!(found, most, "{a} {b} of {limit}: {recipe:?}");
+        }
+    }
 }
 
 #[test]
@@ -109,12 +190,12 @@ fn retired_and_unknown_items_cannot_be_crafted() {
     let mut bag = inventory(10, &[("mud", 1), ("old", 1)]);
     let before = bag.clone();
     for output in ["old", "unknown"] {
-        let result = bag.craft(&catalog, &recipe(&[("mud", 1)], output, 1));
+        let result = bag.craft(&catalog, &recipe(&[("mud", 1)], output, 1), ONCE);
         assert_eq!(result, Err(InventoryError::NotCraftable));
     }
     assert_eq!(bag, before);
     // Those that exist still work.
-    bag.craft(&catalog, &recipe(&[("old", 1)], "new", 1))
+    bag.craft(&catalog, &recipe(&[("old", 1)], "new", 1), ONCE)
         .unwrap();
     assert_eq!(bag.count("new"), 1);
 }
@@ -162,7 +243,13 @@ fn random_actions_never_create_or_lose_items() {
         let nothing = ItemCounts::new();
         let action = below(8);
         let recipe = &catalog.recipes()[below(catalog.recipes().len())];
-        let output = counts(&[(&recipe.output.item, recipe.output.count.get())]);
+        let many = times([1, 1, 2, 5, 60][below(5)]);
+        let inputs: Vec<_> = (recipe.inputs.iter())
+            .map(|(id, count)| (id.as_str(), count.get() * many.get()))
+            .collect();
+        let inputs = counts(&inputs);
+        let output = &recipe.output;
+        let output = counts(&[(&output.item, output.count.get() * many.get())]);
         let (result, taken, added) = match action {
             0 => (bag.take(&some), &some, &nothing),
             1..=2 => (bag.add(&some), &nothing, &some),
@@ -170,7 +257,7 @@ fn random_actions_never_create_or_lose_items() {
                 let gives = &digs[below(digs.len())].gives;
                 (bag.add(gives), &nothing, gives)
             }
-            _ => (bag.craft(&catalog, recipe), &recipe.inputs, &output),
+            _ => (bag.craft(&catalog, recipe, many), &inputs, &output),
         };
 
         let mut after = expected.clone();

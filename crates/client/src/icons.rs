@@ -65,8 +65,6 @@ impl Icons {
         // The first look is for unknown numbers, and number 0 is air.
         let mut looks = vec![Look::default()];
         let mut pictures = Vec::new();
-        let mut parts = HashMap::new();
-        let rows = (items.len() as u32).div_ceil(COLUMNS).max(1);
         let layers: Vec<Vec<_>> = (items.iter())
             .map(|item| {
                 (layers(catalog, item).into_iter())
@@ -79,20 +77,16 @@ impl Icons {
             .collect();
         let (shapes, materials): (_, Vec<_>) = looks.iter().map(look_of).unzip();
         let shapes = Looks(shapes);
-        for (number, (item, layers)) in (0..).zip(items.iter().zip(layers)) {
-            let place = [number % COLUMNS, number / COLUMNS];
+        for (number, layers) in (0..).zip(layers) {
             let meshes = layers.into_iter().flat_map(|(block, pieces)| {
                 let only = |pos| Some(if pos == PLACE { block } else { 0 });
                 let meshes = mesh::build(&shapes, ORIGIN, MAX_DETAIL, only);
                 meshes.into_iter().map(|mesh| arrange(&mesh, pieces))
             });
             pictures.push(Picture {
-                corner: place.map(|pictures| pictures * SIZE),
+                corner: place(number).map(|pictures| pictures * SIZE),
                 meshes: meshes.collect(),
             });
-            let part = vec2(1.0 / COLUMNS as f32, 1.0 / rows as f32);
-            let corner = pos2(place[0] as f32 * part.x, place[1] as f32 * part.y);
-            parts.insert(item.id.clone(), Rect::from_min_size(corner, part));
         }
 
         let format = scene.format();
@@ -102,7 +96,7 @@ impl Icons {
             label: Some("items"),
             size: wgpu::Extent3d {
                 width: SIZE * COLUMNS,
-                height: SIZE * rows,
+                height: SIZE * rows(items),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -133,7 +127,16 @@ impl Icons {
         let filter = wgpu::FilterMode::Linear;
         Self {
             texture: renderer.register_native_texture(&gpu.device, &shown, filter),
-            parts,
+            parts: parts(items),
+        }
+    }
+
+    /// Knows which part of the texture each item would have, without drawing it.
+    #[cfg(test)]
+    pub fn not_drawn(catalog: &Catalog) -> Self {
+        Self {
+            texture: egui::TextureId::default(),
+            parts: parts(catalog.items()),
         }
     }
 
@@ -141,6 +144,27 @@ impl Icons {
     pub fn part(&self, item: &str) -> Option<Rect> {
         self.parts.get(item).copied()
     }
+}
+
+fn rows(items: &[Item]) -> u32 {
+    (items.len() as u32).div_ceil(COLUMNS).max(1)
+}
+
+/// The column and row of a picture.
+fn place(number: u32) -> [u32; 2] {
+    [number % COLUMNS, number / COLUMNS]
+}
+
+fn parts(items: &[Item]) -> HashMap<String, Rect> {
+    let size = vec2(1.0 / COLUMNS as f32, 1.0 / rows(items) as f32);
+    let part = |(number, item): (u32, &Item)| {
+        let [column, row] = place(number);
+        let corner = pos2(column as f32 * size.x, row as f32 * size.y);
+        // Without the outermost pixels, where the picture next to it would shine through.
+        let part = Rect::from_min_size(corner, size).shrink2(size / SIZE as f32);
+        (item.id.clone(), part)
+    };
+    (0..).zip(items).map(part).collect()
 }
 
 /// What to draw for an item: blocks, and which pieces to make of each.

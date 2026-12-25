@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use game_core::catalog::{Catalog, CatalogError};
 use game_proto::{
     ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Pong,
     ServerMessage, client_message, server_message,
@@ -53,11 +54,36 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 type Socket = WebSocketStream<TcpStream>;
 
+/// The text of the files with all items and recipes.
+#[derive(Clone, Debug)]
+pub struct CatalogText {
+    pub items: String,
+    pub recipes: String,
+}
+
+impl Default for CatalogText {
+    /// The files in `data/`, which are built in.
+    fn default() -> Self {
+        Self {
+            items: include_str!("../../../data/items.toml").to_owned(),
+            recipes: include_str!("../../../data/recipes.toml").to_owned(),
+        }
+    }
+}
+
+impl CatalogText {
+    fn parse(&self) -> Result<Catalog, CatalogError> {
+        Catalog::parse(&self.items, &self.recipes)
+    }
+}
+
 pub struct Config {
     /// Where the world is saved. Without a file, it ends with the server.
     pub world: Option<WorldFile>,
     /// What a world without a file is generated from.
     pub seed: u64,
+    /// The items and recipes of a world without a file.
+    pub catalog: CatalogText,
     pub clock: ClockOptions,
     /// Whether this is a solo game, where the player may move to any free place at once.
     pub solo: bool,
@@ -75,6 +101,7 @@ impl Default for Config {
         Self {
             world: None,
             seed: saving::DEFAULT_SEED,
+            catalog: CatalogText::default(),
             clock: ClockOptions::default(),
             solo: false,
             join_limit: Duration::from_secs(10),
