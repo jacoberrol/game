@@ -44,6 +44,9 @@ const RETRY_DELAYS: [Duration; 3] = [
 /// Events that wait for the window. When it is full, the network waits. A server sends far
 /// less than this between two frames, except for land.
 pub const EVENT_QUEUE: usize = 256;
+/// Most bytes that wait to be sent. Bounds the automatic replies to a server that sends pings
+/// and never reads. Inputs need much less.
+const MAX_WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 /// Most players that a server can list. The game is made for about 20.
 const MAX_PLAYERS: usize = 256;
 /// Most columns that a server can drop at once. More than a client ever has.
@@ -196,7 +199,8 @@ async fn join(
 ) -> Result<(Connection, Box<Joined>, UnboundedReceiver<Input>), Problem> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
-        .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE));
+        .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE))
+        .max_write_buffer_size(MAX_WRITE_BUFFER_SIZE);
     let disable_nagle = true;
     // Another program can use the port. On a Mac, AirPlay answers on 7000 with status 403.
     let (mut connection, _) = connect_async_with_config(url, Some(config), disable_nagle)

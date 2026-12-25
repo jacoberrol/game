@@ -264,7 +264,9 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use game_core::chunk::Chunk;
-    use game_proto::{ChunkColumn, Pong, Positions, ServerMessage, Welcome, server_message};
+    use game_proto::{
+        ChunkColumn, PlayerList, Pong, Positions, ServerMessage, Welcome, server_message,
+    };
     use game_server::Config;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -703,6 +705,61 @@ mod tests {
 
         let ended = timeout(Duration::from_secs(4), server).await;
         assert!(ended.is_ok(), "still connected");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replies_to_a_server_that_does_not_read_are_limited() {
+        // The replies need about 20 MB, so even keeping all of them is harmless.
+        const PINGS: usize = 160_000;
+        let (listener, address) = listen().await;
+        let (start_reading, may_read) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut to_player, mut from_player) = accept_async(stream).await.unwrap().split();
+            to_player.send(frame(welcome())).await.unwrap();
+            for ping in 0..PINGS {
+                // The longest that is allowed.
+                let ping_frame = Frame::Ping(vec![0; 125].into());
+                to_player.feed(ping_frame).await.unwrap();
+                if ping % 1000 == 0 {
+                    to_player.feed(frame(positions(0))).await.unwrap();
+                }
+            }
+            let last = server_message::Message::PlayerList(PlayerList {
+                players: vec![Default::default()],
+            });
+            to_player.send(frame(last)).await.unwrap();
+            may_read.await.unwrap();
+
+            // The client sends what it kept whenever something arrives.
+            tokio::spawn(async move {
+                while to_player.send(frame(positions(0))).await.is_ok() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let mut replies = 0;
+            while let Ok(Some(Ok(message))) =
+                timeout(Duration::from_secs(1), from_player.next()).await
+            {
+                replies += usize::from(message.is_pong());
+            }
+            replies
+        });
+        let mut session = join(address, "polite");
+        let has_list =
+            |session: &Session| (session.game.as_ref()).is_some_and(|game| !game.names.is_empty());
+        play_until(&mut session, "the end of the pings", has_list).await;
+
+        start_reading.send(()).unwrap();
+        while !server.is_finished() {
+            session.receive();
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        // The operating system keeps some too.
+        let replies = server.await.unwrap();
+        println!("{replies} replies");
+        assert!((1..PINGS / 2).contains(&replies), "{replies}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
