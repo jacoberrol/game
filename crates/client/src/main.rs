@@ -6,6 +6,7 @@ mod hud;
 mod icons;
 mod inventory;
 mod limiter;
+mod login;
 mod menu;
 mod network;
 mod noise;
@@ -33,14 +34,18 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use game_server::ClockOptions;
 
+use crate::login::Login;
 use crate::session::Session;
 use crate::solo::Solo;
+
+/// The name of players who did not choose one.
+const DEFAULT_NAME: &str = "Player";
 
 /// The game client. Joins a server and opens a window, unless asked for a screenshot.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Server to join; use wss:// for TLS
+    /// Server to join. Use wss://, unless it is on this computer or in your home network
     #[arg(
         long,
         value_name = "URL",
@@ -67,9 +72,12 @@ struct Args {
     people: Option<u8>,
     #[command(flatten)]
     clock: ClockOptions,
-    /// Name that other players see, up to 24 characters
-    #[arg(long, default_value = "Player")]
-    name: String,
+    /// Name that other players see, up to 24 characters [default: Player, or the one of your login]
+    #[arg(long)]
+    name: Option<String>,
+    /// Ask for an invite code, which gives you a login on the server with --name. Only needed once
+    #[arg(long, conflicts_with = "solo")]
+    invite: bool,
     /// Draw a fixed scene to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
@@ -105,6 +113,11 @@ fn main() -> ExitCode {
 
 fn play(args: Args) -> Result<(), Box<dyn Error>> {
     let everything = args.solo && !args.normal;
+    let (name, login) = if args.solo {
+        (args.name.unwrap_or(DEFAULT_NAME.to_owned()), Login::None)
+    } else {
+        login::choose(&args.server, args.name, args.invite)?
+    };
     let solo = if args.solo {
         let world = args.world.as_deref();
         Some(Solo::start(world, args.seed, args.clock, everything)?)
@@ -118,11 +131,11 @@ fn play(args: Args) -> Result<(), Box<dyn Error>> {
         // Such a world is a new one each time.
         (None, false) => (!args.solo).then(|| args.server.clone()),
     };
-    let bar = world.and_then(|world| bar::path(&world, &args.name));
+    let bar = world.and_then(|world| bar::path(&world, &name));
     let server = solo.as_ref().map_or(args.server, |solo| solo.url.clone());
-    let session = Session::new(server.clone(), args.name.clone(), everything)?;
+    let session = Session::new(server.clone(), name.clone(), login, everything)?;
     if let Some(count) = args.people {
-        strollers::start(server, session.position(), &args.name, count)?;
+        strollers::start(server, session.position(), &name, count)?;
     }
     window::run(session, solo, bar)
 }

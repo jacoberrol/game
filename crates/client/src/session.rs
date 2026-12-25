@@ -20,6 +20,7 @@ use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
 
+use crate::login::Login;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
 use crate::noise::{self, Noise, Noises};
 use crate::notices::{Notices, Refusal};
@@ -129,9 +130,9 @@ pub struct Message {
 impl Session {
     /// Starts to connect. `everything` says that the server gives every item without limit, as
     /// only one in this program can.
-    pub fn new(url: String, name: String, everything: bool) -> std::io::Result<Self> {
+    pub fn new(url: String, name: String, login: Login, everything: bool) -> std::io::Result<Self> {
         Ok(Self {
-            events: network::start(url.clone(), name)?,
+            events: network::start(url.clone(), name, login)?,
             url,
             status: Status::Connecting,
             clock: Clock::new(Instant::now()),
@@ -647,7 +648,7 @@ mod tests {
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
         ServerMessage, Welcome, server_message,
     };
-    use game_server::{CatalogText, ClockOptions, Config, WorldFile};
+    use game_server::{CatalogText, ClockOptions, Config, Logins, WorldFile};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -658,6 +659,7 @@ mod tests {
     use super::*;
     use crate::bar::Bar;
     use crate::icons::Icons;
+    use crate::login::Store;
     use crate::menu::Menu;
     use crate::menu::tests::Page;
     use crate::notices::Notice;
@@ -781,7 +783,13 @@ mod tests {
     }
 
     fn join(address: SocketAddr, name: &str) -> Session {
-        Session::new(format!("ws://{address}/play"), name.to_owned(), false).unwrap()
+        Session::new(
+            format!("ws://{address}/play"),
+            name.to_owned(),
+            Login::None,
+            false,
+        )
+        .unwrap()
     }
 
     /// Runs the session as the window does, until `done`.
@@ -1002,7 +1010,8 @@ mod tests {
         let solo = Solo::start(None, None, ClockOptions::default(), false).unwrap();
         let url = solo.url.clone();
         // One of the names that they would use.
-        let mut session = Session::new(url.clone(), " Fern ".to_owned(), false).unwrap();
+        let mut session =
+            Session::new(url.clone(), " Fern ".to_owned(), Login::None, false).unwrap();
         crate::strollers::start(url, session.position(), " Fern ", 3).unwrap();
 
         let positions = |session: &Session| -> HashMap<String, Vec3> {
@@ -1084,7 +1093,8 @@ mod tests {
         tokio::spawn(game_server::serve(listener, config));
         let mut online = join(address, "online");
         let world = Solo::start(None, Some(SEED), ClockOptions::default(), false).unwrap();
-        let mut solo = Session::new(world.url.clone(), "solo".to_owned(), false).unwrap();
+        let mut solo =
+            Session::new(world.url.clone(), "solo".to_owned(), Login::None, false).unwrap();
 
         play_until(&mut online, "land", can_walk).await;
         play_until(&mut solo, "land in the solo world", can_walk).await;
@@ -1201,7 +1211,7 @@ mod tests {
         };
         let solo = Solo::start(None, None, options, false).unwrap();
         let url = solo.url.clone();
-        let mut session = Session::new(url, "solo".to_owned(), false).unwrap();
+        let mut session = Session::new(url, "solo".to_owned(), Login::None, false).unwrap();
         play_until(&mut session, "the welcome", |session| {
             session.game.is_some()
         })
@@ -1250,6 +1260,51 @@ mod tests {
         assert_eq!(message.lines, ["the name must have 1 to 24 characters"]);
         let ended = timeout(Duration::from_secs(5), session.events.recv()).await;
         assert!(matches!(ended, Ok(None)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invite_code_gives_a_login_that_is_kept() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("world.db");
+        let file = WorldFile::open(&world, None).unwrap();
+        let mut logins = Logins::open(&world).unwrap();
+        let code = logins.invite(None).unwrap();
+        let (listener, server) = listen().await;
+        let config = Config {
+            world: Some(file),
+            logins: Some(logins),
+            ..Config::default()
+        };
+        tokio::spawn(game_server::serve(listener, config));
+        let (listener, address) = listen().await;
+        let relay = start_relay(listener, server, Duration::ZERO);
+        let url = format!("ws://{address}/play");
+        let store = Store::new(folder.path(), &url);
+        let start = |login| Session::new(url.clone(), "Ann".to_owned(), login, false).unwrap();
+        let playing = |session: &Session| matches!(session.status, Status::Playing);
+
+        let mut session = start(Login::None);
+        let refused = |session: &Session| title(session) == "The server did not let you in";
+        play_until(&mut session, "the refusal", refused).await;
+        let message = session.message(Instant::now()).unwrap();
+        assert!(message.lines[0].contains("--invite"), "{message:?}");
+
+        let mut session = start(Login::Code { code, store });
+        play_until(&mut session, "the game", playing).await;
+        relay.abort();
+        play_until(&mut session, "the lost connection", |session| {
+            !playing(session)
+        })
+        .await;
+        let listener = TcpListener::bind(address).await.unwrap();
+        start_relay(listener, server, Duration::ZERO);
+        // The code no longer works.
+        play_until(&mut session, "the game again", playing).await;
+
+        let (name, token) = Store::new(folder.path(), &url).read().unwrap().unwrap();
+        assert_eq!(name, "Ann");
+        let mut later = start(Login::Token(token));
+        play_until(&mut later, "the game with the token", playing).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1646,7 +1701,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_solo_player_builds_with_everything() {
         let solo = Solo::start(None, None, ClockOptions::default(), true).unwrap();
-        let mut session = Session::new(solo.url.clone(), "Ann".to_owned(), true).unwrap();
+        let mut session =
+            Session::new(solo.url.clone(), "Ann".to_owned(), Login::None, true).unwrap();
         play_until(&mut session, "land", can_walk).await;
         Walk::settle(&mut session).await;
         let down = Input {

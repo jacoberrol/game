@@ -171,9 +171,9 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     fs::rename(new, path)
 }
 
-/// The file for the bar of a player in a world, which can be any text that names it. `None` if the
-/// system does not say where programs keep their data.
-pub fn path(world: &str, player: &str) -> Option<PathBuf> {
+/// Where the client keeps its files. `None` if the system does not say where programs keep their
+/// data.
+pub fn folder() -> Option<PathBuf> {
     let home = || var_os("HOME").map(PathBuf::from);
     let folder = if cfg!(target_os = "macos") {
         home()?.join("Library/Application Support")
@@ -183,12 +183,13 @@ pub fn path(world: &str, player: &str) -> Option<PathBuf> {
         let folder = var_os("XDG_DATA_HOME").map(PathBuf::from);
         folder.or_else(|| Some(home()?.join(".local/share")))?
     };
+    Some(folder.join("game-client"))
+}
+
+/// The file for the bar of a player in a world, which can be any text that names it.
+pub fn path(world: &str, player: &str) -> Option<PathBuf> {
     let name = random::hash(&format!("{world}\n{player}"));
-    Some(
-        folder
-            .join("game-client/bars")
-            .join(format!("{name:016x}.txt")),
-    )
+    Some(folder()?.join("bars").join(format!("{name:016x}.txt")))
 }
 
 #[cfg(test)]

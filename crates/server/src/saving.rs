@@ -71,6 +71,22 @@ const MIGRATIONS: &[&str] = &[
     // The tables stay. Blocks can now say how they were placed, which older games would take for
     // unknown blocks, so they must refuse the file.
     "",
+    // Codes and tokens are SHA-256 hashes. `made` counts seconds since 1970. `name` is the player
+    // that the code is for, or nothing if it is for a new one.
+    "
+    CREATE TABLE accounts (
+        number INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        token BLOB NOT NULL UNIQUE
+    ) STRICT;
+    CREATE TABLE invites (
+        number INTEGER PRIMARY KEY,
+        code BLOB NOT NULL UNIQUE,
+        name TEXT,
+        made INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'used', 'taken back'))
+    ) STRICT;
+",
 ];
 
 /// Marks the file as a world of this game. Spells "game".
@@ -165,7 +181,7 @@ pub struct WorldFile {
     pub writer: Writer,
 }
 
-/// The only connection that changes the file.
+/// The only connection that changes the file, apart from the tables of [`crate::logins`].
 pub struct Writer {
     path: PathBuf,
     connection: Connection,
@@ -266,21 +282,14 @@ impl WorldFile {
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut connection = Connection::open_with_flags(&path, flags)?;
-        // Closing must not change a file that turns out to be no world or a newer one.
-        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         let version = version(&connection, migrations.len())?;
-        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
 
         let mode: String =
             connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
         if mode != "wal" {
             return Err("SQLite cannot use its write-ahead log here".into());
         }
-        // A commit is on the disk when it returns, even if the power fails. On a Mac, that takes
-        // the second and third setting.
-        connection.pragma_update(None, "synchronous", "FULL")?;
-        connection.pragma_update(None, "fullfsync", true)?;
-        connection.pragma_update(None, "checkpoint_fullfsync", true)?;
+        make_durable(&connection)?;
 
         if (1..migrations.len()).contains(&version) {
             back_up(&connection, &path, version)?;
@@ -317,6 +326,26 @@ impl WorldFile {
     }
 }
 
+/// Opens the world at `path` for another connection that writes, also while a server uses it. Never
+/// makes or migrates one.
+pub(crate) fn open_beside(path: &Path) -> Result<Connection, Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(path, flags)?;
+    if version(&connection, MIGRATIONS.len())? < MIGRATIONS.len() {
+        return Err("it has an older format. Start the server with it once".into());
+    }
+    make_durable(&connection)?;
+    Ok(connection)
+}
+
+/// A commit is on the disk when it returns, even if the power fails. On a Mac, that takes the second
+/// and third setting.
+fn make_durable(connection: &Connection) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    connection.pragma_update(None, "fullfsync", true)?;
+    connection.pragma_update(None, "checkpoint_fullfsync", true)
+}
+
 /// `path` with more at the end of the file name.
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
@@ -341,11 +370,14 @@ fn lock(path: &Path) -> Result<File, Error> {
 /// The version of the format, which is 0 for an empty file. Fails if this program cannot use the
 /// file.
 fn version(connection: &Connection, newest: usize) -> Result<usize, Error> {
+    // Closing must not change a file that turns out to be no world or a newer one.
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     let number = |name| connection.pragma_query_value(None, name, |row| row.get::<_, i32>(0));
     let (application, version) = (number("application_id")?, number("user_version")?);
     let sql = "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)";
     let empty: bool = connection.query_row(sql, [], |row| row.get(0))?;
     if empty && application == 0 && version == 0 {
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         return Ok(0);
     }
     if application != APPLICATION_ID || version < 1 {
@@ -359,6 +391,7 @@ fn version(connection: &Connection, newest: usize) -> Result<usize, Error> {
         )
         .into());
     }
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(version)
 }
 
@@ -627,6 +660,7 @@ mod tests {
     const VERSION_2: &str = include_str!("../tests/worlds/version-2.sql");
     const VERSION_3: &str = include_str!("../tests/worlds/version-3.sql");
     const VERSION_4: &str = include_str!("../tests/worlds/version-4.sql");
+    const VERSION_5: &str = include_str!("../tests/worlds/version-5.sql");
 
     fn catalog(ids: &[&str]) -> CatalogText {
         let item = |id| {
@@ -820,8 +854,16 @@ mod tests {
 
         assert_eq!(
             files(&folder),
-            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+            [
+                "world.db",
+                "world.db-shm",
+                "world.db-wal",
+                "world.db.lock",
+                "world.db.v4-backup"
+            ]
         );
+        assert_eq!(world.players.len(), 2);
+        assert_eq!(world.players["Ann"].inventory.count("wood"), 5000);
         assert_eq!(world.numbers.id(4), Some("door"));
         let open_door = BlockState {
             number: 4,
@@ -832,6 +874,33 @@ mod tests {
         let expected = [([1, 0, 0], 2), ([2, 0, 0], open_door.value())];
         assert_eq!(blocks_in(&world, chunk), expected);
         assert_eq!(world.storages.len(), 2);
+    }
+
+    #[test]
+    fn a_world_of_version_5_opens_with_its_logins() {
+        let (folder, path) = world_from(VERSION_5);
+
+        let world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(
+            files(&folder),
+            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+        );
+        assert_eq!((world.players.len(), world.storages.len()), (2, 2));
+        let read = |path: &Path, sql: &str| -> Vec<String> {
+            let file = Connection::open(path).unwrap();
+            let mut rows = file.prepare(sql).unwrap();
+            let rows = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+            rows.map(|row| row.unwrap().split_whitespace().collect())
+                .collect()
+        };
+        let logins = "SELECT number || name FROM accounts UNION ALL SELECT state FROM invites";
+        assert_eq!(read(&path, logins), ["7Ben", "used", "open", "takenback"]);
+        // An older world has the same tables after its migration.
+        let (_folder, older) = world_from(VERSION_4);
+        drop(WorldFile::open(&older, None).unwrap());
+        let tables = "SELECT sql FROM sqlite_schema WHERE sql NOT NULL ORDER BY name";
+        assert_eq!(read(&older, tables), read(&path, tables));
     }
 
     #[test]
@@ -898,6 +967,7 @@ mod tests {
             MIGRATIONS[1],
             MIGRATIONS[2],
             MIGRATIONS[3],
+            MIGRATIONS[4],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
         let open = |seed| WorldFile::open_with(&path, seed, catalog(&["stone"]), &newer);
@@ -927,6 +997,7 @@ mod tests {
             MIGRATIONS[1],
             MIGRATIONS[2],
             MIGRATIONS[3],
+            MIGRATIONS[4],
             "DROP TABLE players; DROP TABLE missing",
         ];
 

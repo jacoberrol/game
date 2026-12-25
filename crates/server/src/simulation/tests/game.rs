@@ -136,6 +136,8 @@ impl Game {
         let (accepted, mut accept) = oneshot::channel();
         let join = Join {
             name: name.to_owned(),
+            account: None,
+            token: String::new(),
             outbound,
             accepted,
         };

@@ -94,5 +94,6 @@ pub fn hello(protocol_version: u32, name: &str) -> Message {
     frame(Some(client_message::Message::Hello(Hello {
         protocol_version,
         name: name.to_owned(),
+        ..Hello::default()
     })))
 }

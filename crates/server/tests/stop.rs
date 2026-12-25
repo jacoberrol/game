@@ -15,7 +15,7 @@ async fn sigterm_saves_everything_and_ends_without_an_error() {
     let folder = TempDir::new().unwrap();
     let world = folder.path().join("world.db");
     let mut server = Command::new(env!("CARGO_BIN_EXE_game-server"))
-        .args(["--listen", "127.0.0.1:0", "--world"])
+        .args(["--no-login", "--listen", "127.0.0.1:0", "--world"])
         .arg(&world)
         .stdout(Stdio::piped())
         .spawn()

@@ -55,6 +55,9 @@ struct Args {
     /// Dig and place blocks around the start instead of walking
     #[arg(long)]
     build: bool,
+    /// Read an invite code for each bot from the input, one on each line
+    #[arg(long)]
+    invite: bool,
 }
 
 fn positive_seconds(text: &str) -> Result<Duration, String> {
@@ -95,8 +98,12 @@ struct Walking {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Arc::new(Args::parse());
+    let mut lines = std::io::stdin().lines();
     let bots: Vec<_> = (1..=args.bots)
-        .map(|number| tokio::spawn(run_bot(args.clone(), number)))
+        .map(|number| {
+            let code = args.invite.then(|| lines.next()?.ok()).flatten();
+            tokio::spawn(run_bot(args.clone(), number, code.unwrap_or_default()))
+        })
         .collect();
     let mut reports = Vec::new();
     let mut failed = false;
@@ -121,24 +128,24 @@ async fn main() -> ExitCode {
 
 /// Plays as one bot and returns what it measured and whether it lasted to the end, or `None`
 /// if it could not join. Prints the reason if it fails.
-async fn run_bot(args: Arc<Args>, number: u32) -> Option<(Report, bool)> {
+async fn run_bot(args: Arc<Args>, number: u32, invite_code: String) -> Option<(Report, bool)> {
     let name = format!("bot-{number}");
     let mut report = Report::default();
-    let (connection, welcome) =
-        match timeout(args.pong_timeout, connect(&args.url, &name, &mut report)).await {
-            Ok(Ok(joined)) => joined,
-            Ok(Err(error)) => {
-                eprintln!("{name} could not connect: {error}");
-                return None;
-            }
-            Err(_) => {
-                eprintln!(
-                    "{name} could not connect: no welcome within {:?}",
-                    args.pong_timeout
-                );
-                return None;
-            }
-        };
+    let joining = connect(&args.url, &name, invite_code, &mut report);
+    let (connection, welcome) = match timeout(args.pong_timeout, joining).await {
+        Ok(Ok(joined)) => joined,
+        Ok(Err(error)) => {
+            eprintln!("{name} could not connect: {error}");
+            return None;
+        }
+        Err(_) => {
+            eprintln!(
+                "{name} could not connect: no welcome within {:?}",
+                args.pong_timeout
+            );
+            return None;
+        }
+    };
     let connected = Instant::now();
     println!("{name} connected to {}", args.url);
 
@@ -235,6 +242,7 @@ fn average(values: impl ExactSizeIterator<Item = f64>) -> f64 {
 async fn connect(
     url: &str,
     name: &str,
+    invite_code: String,
     report: &mut Report,
 ) -> Result<(Connection, Welcome), Box<dyn Error + Send + Sync>> {
     let config = WebSocketConfig::default()
@@ -246,6 +254,8 @@ async fn connect(
     let hello = client_message::Message::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
         name: name.to_owned(),
+        invite_code,
+        token: String::new(),
     });
     send(&mut connection, hello, report).await?;
     match next_message(&mut connection, report).await? {

@@ -212,6 +212,7 @@ impl Simulation {
             inventory: None,
             yaw: 0.0,
             pitch: 0.0,
+            token: String::new(),
         };
         let building = building();
         let everything = (config.solo && config.everything).then(|| Inventory::endless(&catalog));

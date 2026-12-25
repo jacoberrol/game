@@ -1,10 +1,12 @@
 //! Runs the server program and talks to it over a WebSocket.
 
 mod common;
+#[path = "common/server.rs"]
+mod server;
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::{Player, frame, hello};
@@ -13,77 +15,13 @@ use game_proto::{
     server_message,
 };
 use game_server::Config;
+use server::{PROGRAM, ServerProcess, refusal_to_start};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{Error, Message};
-
-const PROGRAM: &str = env!("CARGO_BIN_EXE_game-server");
-
-struct ServerProcess {
-    child: Child,
-    address: String,
-    /// Holds the world, unless the test chose a file.
-    _folder: TempDir,
-}
-
-impl ServerProcess {
-    fn start() -> Self {
-        Self::spawn(&mut Command::new(PROGRAM))
-    }
-
-    fn open(world: &Path) -> Self {
-        Self::spawn(Command::new(PROGRAM).arg("--world").arg(world))
-    }
-
-    /// The world is `world.db` in the current folder, unless `command` chooses another file.
-    fn spawn(command: &mut Command) -> Self {
-        let folder = TempDir::new().unwrap();
-        let mut child = command
-            .current_dir(folder.path())
-            .args(["--listen", "127.0.0.1:0"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line.trim().strip_prefix("listening on ").unwrap();
-        let address = address.to_string();
-        Self {
-            child,
-            address,
-            _folder: folder,
-        }
-    }
-
-    /// Presses Control-C and waits for the end.
-    fn interrupt(mut self) {
-        let id = self.child.id().to_string();
-        let sent = Command::new("kill").args(["-INT", &id]).status().unwrap();
-        assert!(sent.success());
-        assert!(self.child.wait().unwrap().success());
-    }
-
-    async fn connect(&self) -> Player {
-        Player::connect(&self.address).await
-    }
-
-    /// Connects and gets welcomed.
-    async fn join(&self) -> Player {
-        Player::join(&self.address, "bot").await
-    }
-}
-
-impl Drop for ServerProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn ping(id: u64) -> Message {
     frame(Some(client_message::Message::Ping(Ping { id })))
@@ -198,7 +136,7 @@ async fn recovers_after_running_out_of_file_descriptors() {
     let mut command = Command::new("sh");
     command
         .args(["-c", "ulimit -n 32 && exec \"$0\" \"$@\""])
-        .arg(PROGRAM)
+        .args([PROGRAM, "--no-login"])
         .stderr(Stdio::piped());
     let mut server = ServerProcess::spawn(&mut command);
     let mut player = Player::join(&server.address, "other").await;
@@ -210,7 +148,11 @@ async fn recovers_after_running_out_of_file_descriptors() {
     // Stays open until the end, so the server can keep logging.
     let mut log = BufReader::new(server.child.stderr.take().unwrap());
     let mut line = String::new();
-    log.read_line(&mut line).unwrap();
+    // The first says that there are no logins.
+    for _ in 0..2 {
+        line.clear();
+        log.read_line(&mut line).unwrap();
+    }
     assert!(line.starts_with("cannot accept a connection: "), "{line}");
 
     player.send(ping(1)).await;
@@ -330,25 +272,10 @@ async fn a_player_is_in_the_same_place_after_a_restart() {
     assert_eq!(returned, place);
 }
 
-/// What a server that should not start says.
 fn refusal(world: &Path, seed: &str) -> String {
-    let mut child = Command::new(PROGRAM)
-        .args(["--listen", "127.0.0.1:0", "--seed", seed, "--world"])
-        .arg(world)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    // Ends without a line if the program does.
-    (BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)).unwrap();
-    if !line.is_empty() {
-        child.kill().unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(line, "");
-    assert_eq!(output.status.code(), Some(1));
-    String::from_utf8(output.stderr).unwrap()
+    let mut command = Command::new(PROGRAM);
+    command.args(["--listen", "127.0.0.1:0", "--seed", seed, "--world"]);
+    refusal_to_start(command.arg(world))
 }
 
 #[test]

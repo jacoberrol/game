@@ -4,6 +4,7 @@
 //! window gets [`Event`]s from a queue and never waits for the network.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -19,7 +20,7 @@ use game_draw::{Column, in_world};
 use game_proto::{
     BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS,
     MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, ServerMessage, StorageClosed,
-    StorageContents, Vector, Welcome, client_message, server_message,
+    StorageContents, Vector, Welcome, client_message, is_private, server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -34,6 +35,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
+use crate::login::Login;
 use crate::server_clock::ServerClock;
 use crate::world::World;
 
@@ -161,17 +163,36 @@ impl Problem {
     }
 }
 
-/// Checks the address of a server.
+/// Longest token to accept, in characters.
+const MAX_TOKEN_LENGTH: usize = 200;
+
+/// Checks the address of a server. Only this computer and those in a private network can be reached
+/// without encryption.
 pub fn check_url(text: &str) -> Result<String, String> {
     let uri: Uri = text.parse().map_err(|error| format!("{error}"))?;
     if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none_or(str::is_empty) {
         return Err("it must look like ws://127.0.0.1:7000/play".to_owned());
     }
+    let is_allowed = |address: IpAddr| address.is_loopback() || is_private(address);
+    if uri.scheme_str() == Some("ws") && !is_local(&uri) && !address(&uri).is_some_and(is_allowed) {
+        return Err("others could read along. Use wss:// instead of ws://".to_owned());
+    }
     Ok(text.to_owned())
 }
 
+/// The address in `uri`, if it is not a name.
+fn address(uri: &Uri) -> Option<IpAddr> {
+    let host = uri.host()?;
+    host.trim_matches(['[', ']']).parse().ok()
+}
+
+/// Whether what is sent to `uri` stays on this computer.
+fn is_local(uri: &Uri) -> bool {
+    uri.host() == Some("localhost") || address(uri).is_some_and(|address| address.is_loopback())
+}
+
 /// Starts connecting. The thread ends soon after the returned queue is dropped.
-pub fn start(url: String, name: String) -> std::io::Result<Receiver<Event>> {
+pub fn start(url: String, name: String, login: Login) -> std::io::Result<Receiver<Event>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -180,7 +201,7 @@ pub fn start(url: String, name: String) -> std::io::Result<Receiver<Event>> {
         .name("network".to_owned())
         .spawn(move || {
             // Fails when the window is gone.
-            let _ = runtime.block_on(run(&url, &name, &events));
+            let _ = runtime.block_on(run(&url, &name, login, &events));
         })?;
     Ok(queue)
 }
@@ -193,10 +214,10 @@ async fn report(events: &Sender<Event>, event: Event) -> Result<(), Gone> {
 }
 
 /// Stays connected until the server refuses the client.
-async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> {
+async fn run(url: &str, name: &str, mut login: Login, events: &Sender<Event>) -> Result<(), Gone> {
     let mut failures = 0;
     loop {
-        let problem = match timeout(JOIN_LIMIT, join(url, name)).await {
+        let problem = match timeout(JOIN_LIMIT, join(url, name, &mut login)).await {
             Ok(Ok((connection, joined, items, outbound))) => {
                 failures = 0;
                 report(events, Event::Joined(joined)).await?;
@@ -228,15 +249,43 @@ type Outbound = UnboundedReceiver<client_message::Message>;
 async fn join(
     url: &str,
     name: &str,
+    login: &mut Login,
 ) -> Result<(Connection, Box<Joined>, Items, Outbound), Problem> {
-    let (connection, welcome) = connect(url, name).await?;
+    let (connection, mut welcome) = connect(url, name, login).await?;
+    if let Login::Code { store, .. } = login {
+        let token = std::mem::take(&mut welcome.token);
+        let is_token = token.len() <= MAX_TOKEN_LENGTH
+            && token.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        if token.is_empty() || !is_token {
+            return Err(bad_data("a login"));
+        }
+        if let Err(error) = store.write(name, &token) {
+            eprintln!("cannot keep your login, so ask for another invite code: {error}");
+        }
+        *login = Login::Token(token);
+    }
     let (outbound, queue) = unbounded_channel();
     let (joined, items) = read_welcome(welcome, outbound).map_err(bad_data)?;
     Ok((connection, Box::new(joined), items, queue))
 }
 
 /// Connects, says hello and waits for the welcome.
-pub async fn connect(url: &str, name: &str) -> Result<(Connection, Welcome), Problem> {
+pub async fn connect(
+    url: &str,
+    name: &str,
+    login: &Login,
+) -> Result<(Connection, Welcome), Problem> {
+    let (invite_code, token) = match login {
+        Login::None => ("", ""),
+        Login::Token(token) => ("", token.as_str()),
+        Login::Code { code, .. } => (code.as_str(), ""),
+    };
+    let uri: Uri = url.parse().unwrap_or_default();
+    if !matches!(login, Login::None) && uri.scheme_str() != Some("wss") && !is_local(&uri) {
+        return Err(Problem::Refused(
+            "others could read your login on the way. Use wss:// instead of ws://".to_owned(),
+        ));
+    }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE))
@@ -249,6 +298,8 @@ pub async fn connect(url: &str, name: &str) -> Result<(Connection, Welcome), Pro
     let hello = client_message::Message::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
         name: name.to_owned(),
+        invite_code: invite_code.to_owned(),
+        token: token.to_owned(),
     });
     // If this fails, reading tells why.
     let _ = send(&mut connection, hello).await;
@@ -573,6 +624,7 @@ mod tests {
             inventory: Some(inventory([(1, 5)])),
             yaw: 1.0,
             pitch: 0.5,
+            token: String::new(),
         }
     }
 
@@ -801,6 +853,36 @@ mod tests {
         assert!(check_url("wss://example.com/play").is_ok());
         for wrong in ["", "localhost:7000", "http://example.com/play", "/play"] {
             assert!(check_url(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_encrypted_connections_leave_the_network_and_only_they_carry_logins() {
+        // Nothing listens there, so no secret would arrive.
+        for (host, is_allowed, takes_login) in [
+            ("localhost", true, true),
+            ("127.0.0.1", true, true),
+            ("[::1]", true, true),
+            ("192.168.1.5", true, false),
+            ("10.0.0.5", true, false),
+            ("[fd00::5]", true, false),
+            ("192.0.2.1", false, false),
+            ("example.com", false, false),
+            ("localhost.example.com", false, false),
+            ("127.0.0.1.example.com", false, false),
+        ] {
+            let url = format!("ws://{host}:1/play");
+            assert_eq!(check_url(&url).is_ok(), is_allowed, "{url}");
+            assert!(check_url(&format!("wss://{host}:1/play")).is_ok());
+            if takes_login {
+                continue;
+            }
+            let login = Login::Token("SECRET".to_owned());
+            let refused = connect(&url, "Ann", &login).await.err().unwrap();
+            let Problem::Refused(reason) = refused else {
+                panic!("{url}: {refused:?}");
+            };
+            assert!(reason.contains("Use wss://"), "{reason}");
         }
     }
 }

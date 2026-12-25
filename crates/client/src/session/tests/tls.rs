@@ -72,7 +72,7 @@ async fn second_copy() {
     let Ok(url) = std::env::var(URL) else {
         return;
     };
-    let mut session = Session::new(url, "Ann".to_owned(), false).unwrap();
+    let mut session = Session::new(url, "Ann".to_owned(), Login::None, false).unwrap();
     let has_ended = |session: &Session| {
         can_walk(session) || title(session).starts_with("No game server answers")
     };
