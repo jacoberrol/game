@@ -427,9 +427,10 @@ only as a hash.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
 - A changed block replaces the old one at once, and all chunks that show it are built again:
-  those within 1 block, within 2 of a slope that changes, and within 4 for leaves and doors.
-  Threads of their own build them ahead of new land. They appear in the same frame, so there is no hole or seam between them. The
-  light of all chunks that the change can reach is part of this.
+  those within 1 block, or 2 below it, and within 4 for leaves and doors. The same goes for a
+  slope up to 2 blocks away, whose shape can change too. Threads of their own build them ahead of
+  new land. They appear in the same frame, so there is no hole or seam between them. The light of
+  all chunks that the change can reach is part of this.
 - The client finds the block looked at with the same code as the server. It shows how far digging
   is, but only the server changes blocks and items. If the server refuses, digging starts again.
 - The pictures of items in the bar are the blocks themselves, drawn once for each game into one

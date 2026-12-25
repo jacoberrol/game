@@ -125,25 +125,27 @@ fn corners(side: usize, [first, middle, last]: Ends) -> Vec<Vec3> {
     // Without points that change nothing, so that they are the same as those of the top and of
     // the next block.
     let has_middle = |end: usize| middle[end] != (first[end] + last[end]) / 2.0;
+    let folds = [0, 1].map(|end| has_middle(end).then(|| corner(0.5, middle[end])));
     let mut points = Vec::new();
-    if has_middle(0) {
-        points.push(corner(0.5, middle[0]));
-    }
+    points.extend(folds[0]);
     points.push(corner(1.0, last[0]));
     if last[1] > last[0] {
         points.push(corner(1.0, last[1]));
     }
-    if has_middle(1) {
-        points.push(corner(0.5, middle[1]));
-    }
+    points.extend(folds[1]);
     if first[1] > first[0] {
         points.push(corner(0.0, first[1]));
     }
     points.push(corner(0.0, first[0]));
     if along == v {
         points.reverse();
-        // Still starts in the middle.
-        points.rotate_right(usize::from(has_middle(0)));
+    }
+    // The shape can have an inner corner in the middle. Only from there, triangles to all others
+    // stay inside.
+    if let Some(fold) = folds[0].or(folds[1])
+        && let Some(start) = points.iter().position(|point| *point == fold)
+    {
+        points.rotate_left(start);
     }
     points
 }
@@ -297,9 +299,13 @@ impl Builder<'_> {
         ends: Option<Ends>,
     ) {
         let (u, v) = CUBE[side];
-        let normal = (points[1] - points[0])
-            .cross(points[2] - points[0])
-            .normalize();
+        let normal = if ends.is_some() {
+            u.cross(v).as_vec3()
+        } else {
+            (points[1] - points[0])
+                .cross(points[2] - points[0])
+                .normalize()
+        };
         let shades = self.corner_shades(pos + u.cross(v), u, v);
         let edges = [-u, u, -v, v].map(|edge| !self.has_shape(pos + edge, Shape::Cube));
         let kind = Kind::new(pos, look, Side::Cube(side), edges, Paint::Own);

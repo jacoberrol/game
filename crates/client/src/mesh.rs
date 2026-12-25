@@ -1169,6 +1169,44 @@ mod tests {
         });
     }
 
+    /// Also those that are cut to a shape with an inner corner.
+    #[test]
+    fn all_parts_of_a_roof_are_lit_from_their_front() {
+        // The light in the notches next to rounded edges is another matter.
+        let mut looks = looks();
+        looks.0.iter_mut().for_each(|look| look.rounding = 0.0);
+        let mut parts = 0;
+        for seed in 0..60_u32 {
+            let random = |pos, salt| hash(pos, 100 * seed + salt);
+            let block = |pos: IVec3| {
+                let at = pos - 8;
+                if at.min_element() < 0 || at.max_element() > 4 {
+                    return AIR;
+                }
+                match at.y - at.x.min(4 - at.x) {
+                    2 if random(at, 2) < 0.8 => TILE,
+                    ..2 if random(at.with_y(0), 1) < 0.3 => BRICK,
+                    _ => AIR,
+                }
+            };
+            for mesh in build(&looks, IVec3::ZERO, MAX_DETAIL, |pos| Some(block(pos))) {
+                for triangle in mesh.indices.as_chunks::<3>().0 {
+                    let vertices = triangle.map(|index| &mesh.vertices[usize::from(index)]);
+                    let [a, b, c] = vertices.map(position);
+                    let front = (b - a).cross(c - a);
+                    if front.length() < 0.001 {
+                        continue;
+                    }
+                    let [x, y, z, _] = vertices[0].normal.map(f32::from);
+                    let facing = front.normalize().dot(Vec3::new(x, y, z) / 127.0);
+                    assert!(facing > 0.99, "seed {seed}: {a} {b} {c} faces {facing}");
+                    parts += 1;
+                }
+            }
+        }
+        assert!(parts > 5000, "{parts}");
+    }
+
     /// Looks from many places at 5 x 5 x 5 blocks, for each seed. `block` gets places from 0 to 4.
     #[track_caller]
     fn assert_no_holes(seeds: u32, block: impl Fn(u32, IVec3) -> u16) {

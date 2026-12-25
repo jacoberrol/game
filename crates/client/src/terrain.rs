@@ -340,15 +340,19 @@ impl Terrain {
     }
 
     /// Whether a change at `place` can be seen in the mesh of a chunk not far away. Leaves and
-    /// doors in it look far around them, and all other blocks only at those next to them. The shape
-    /// of a slope there also changes with the blocks around the slope.
+    /// doors in it look [`REACH`] far. All other blocks look only at those next to them, corners
+    /// too, and at the slopes there. They also look at slopes two blocks above them, because those
+    /// can hang down to the edges of the block in between. The shape of a slope changes with
+    /// the blocks up to [`slope::REACH`] around it.
     fn shows_change(&self, origin: IVec3, place: IVec3) -> bool {
         let last = origin + CHUNK_SIZE as i32 - 1;
-        if place.clamp(origin - 1, last + 1) == place {
+        let [first_seen, last_seen] = [origin - 1, last + 1 + IVec3::Y];
+        // Also where a slope was until now.
+        if place.clamp(first_seen, last_seen) == place {
             return true;
         }
-        let low = (place - REACH).max(origin - 1);
-        let high = (place + REACH).min(last + 1);
+        let low = (place - REACH).max(first_seen);
+        let high = (place + REACH).min(last_seen);
         (low.y..=high.y).any(|y| {
             (low.z..=high.z).any(|z| {
                 (low.x..=high.x).any(|x| {
@@ -1126,6 +1130,50 @@ pub mod tests {
                         "{origin} after change {step} at {offset}, above: {is_above}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A post on the ground beside the lowest row of a roof, at all places around the corner where
+    /// 8 chunks meet. There is nothing else that has the same chunks built again.
+    #[test]
+    fn a_chunk_that_is_not_built_again_shows_no_change() {
+        let corner = IVec3::new(31 * 32, 64, 31 * 32);
+        let origins = [0, 1, 2, 3, 4, 5, 6, 7].map(|index| {
+            corner - (IVec3::new(index, index >> 1, index >> 2) & 1) * CHUNK_SIZE as i32
+        });
+        let mut terrain = terrain_of_many_kinds();
+        let set = |terrain: &mut Terrain, at: IVec3, block| {
+            terrain.set_block(BlockPos::new(at.x, at.y, at.z).unwrap(), block);
+        };
+        let places = (-3..2).flat_map(|y| (-2..1).map(move |side| IVec3::new(side, y, side)));
+        for (place, rows) in places.flat_map(|place| [(place, 0..=0), (place, -1..=1)]) {
+            let post = corner + place;
+            let tiles = rows.flat_map(|z| (1..4).map(move |x| (post + IVec3::new(x, x, z), 8)));
+            let blocks: Vec<_> = tiles.chain([(post, 2), (post - IVec3::Y, 1)]).collect();
+            for &(at, block) in &blocks {
+                set(&mut terrain, at, block);
+            }
+            let build = |terrain: &Terrain| {
+                origins.map(|origin| {
+                    let around = neighborhood(&terrain.columns, column_of(origin)).unwrap();
+                    build_chunk(&terrain.looks, origin, 2, &around)
+                })
+            };
+            let before = build(&terrain);
+            for step in 1..3 {
+                let tile = post + IVec3::new(step, step, 0);
+                set(&mut terrain, tile, 0);
+                for ((origin, before), after) in origins.iter().zip(&before).zip(build(&terrain)) {
+                    assert!(
+                        *before == after || terrain.shows_change(*origin, tile),
+                        "{origin} shows that {tile} is gone"
+                    );
+                }
+                set(&mut terrain, tile, 8);
+            }
+            for (at, _) in blocks {
+                set(&mut terrain, at, 0);
             }
         }
     }
