@@ -1,6 +1,6 @@
 use game_core::catalog::{
-    AIR, Catalog, CatalogError, Color, Dig, ItemNumbers, ItemNumbersError, Look, Lumps, Pattern,
-    Sprinkle,
+    AIR, Catalog, CatalogError, Color, Dig, ItemNumbers, ItemNumbersError, Look, Lumps, Material,
+    Pattern, Sprinkle,
 };
 
 const ITEMS: &str = include_str!("../../../data/items.toml");
@@ -60,6 +60,32 @@ fn every_block_has_a_look() {
         .map(|item| item.id.as_str())
         .collect();
     assert!(missing.is_empty(), "these blocks have no look: {missing:?}");
+}
+
+#[test]
+fn every_item_has_a_material() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    for item in catalog.items() {
+        assert!(item.material.is_some(), "{} has no material", item.id);
+    }
+}
+
+#[test]
+fn materials_are_optional_and_from_a_fixed_list() {
+    let parse = |line: &str| {
+        let catalog = Catalog::parse(&items(&[("a", line)]), NO_RECIPES)?;
+        Ok::<_, CatalogError>(catalog.items()[0].material)
+    };
+    assert_eq!(parse("").unwrap(), None);
+    let names = [
+        "earth", "stone", "wood", "metal", "glass", "cloth", "leaves",
+    ];
+    let all = names.map(|name| parse(&format!("material = \"{name}\"")).unwrap());
+    assert_eq!(all, Material::ALL.map(Some));
+    for wrong in ["\"jelly\"", "\"Stone\"", "1"] {
+        let error = parse(&format!("material = {wrong}")).unwrap_err();
+        assert!(matches!(error, CatalogError::Items(_)), "{error}");
+    }
 }
 
 #[test]

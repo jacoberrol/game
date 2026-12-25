@@ -44,11 +44,18 @@ impl Players {
     }
 
     /// Moves everyone's legs on for a new frame. `in_air` tells whether there is no ground
-    /// under someone's feet.
-    pub fn walk(&mut self, now: Instant, in_air: impl Fn(Vec3) -> bool) {
+    /// under someone's feet, and `step` hears where the feet of someone are who makes a step.
+    pub fn walk(
+        &mut self,
+        now: Instant,
+        in_air: impl Fn(Vec3) -> bool,
+        mut step: impl FnMut(Vec3),
+    ) {
         for track in self.tracks.values_mut() {
             let OtherPlayer { position, yaw, .. } = position_at(&track.positions, now);
-            track.walk.advance(now, position, yaw, in_air(position));
+            if track.walk.advance(now, position, yaw, in_air(position)) {
+                step(position);
+            }
         }
     }
 
@@ -129,6 +136,39 @@ mod tests {
             assert!(halfway.yaw.sin().abs() < 0.001, "{}", halfway.yaw);
             assert!(halfway.yaw.cos() > 0.0);
         }
+    }
+
+    #[test]
+    fn steps_of_others_are_heard_where_they_are() {
+        let walk = |speed: f32, in_air: bool| {
+            let start = Instant::now();
+            let mut players = Players::default();
+            let mut steps = Vec::new();
+            for frame in 0..300_u32 {
+                let now = start + Duration::from_millis(10) * frame;
+                if frame.is_multiple_of(10) {
+                    let x = speed * frame as f32 / 100.0;
+                    players.update(now, &[player(1, x, 0.0), player(2, -9.0, 0.0)]);
+                }
+                let mut heard = Vec::new();
+                players.walk(now, |_| in_air, |feet| heard.push(feet));
+                let walker = players.at(now).find(|(other, _)| other.id == 1).unwrap().0;
+                assert!(
+                    heard.iter().all(|feet| *feet == walker.position),
+                    "{heard:?}"
+                );
+                steps.extend(heard);
+            }
+            steps
+        };
+        let steps = walk(4.5, false);
+        assert!((9..=12).contains(&steps.len()), "{}", steps.len());
+        for pair in steps[2..].windows(2) {
+            let length = pair[0].distance(pair[1]);
+            assert!((1.0..1.4).contains(&length), "{length}");
+        }
+        assert_eq!(walk(0.0, false), []);
+        assert_eq!(walk(4.5, true), []);
     }
 
     #[test]

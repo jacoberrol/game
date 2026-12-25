@@ -8,6 +8,7 @@ One Rust server process, one SQLite file, one native Rust client. No game engine
 |---|---|---|
 | Language | Rust for client and server | Game rules are written once and shared |
 | Graphics | `wgpu` + `winit` | Uses Metal on macOS; also runs on Windows and Linux |
+| Sound | `kira`, with only its `cpal` output | Mixes, pans and starts sounds on the thread of the sound device; runs on macOS, Windows and Linux |
 | UI | `egui` | Menus and market screens in plain code |
 | Network | Protobuf (`prost`) over a WebSocket (`tokio-tungstenite`) | Typed, efficient, and passes through exe.dev's HTTP/1.1 proxy |
 | Storage | SQLite (`rusqlite`), WAL mode | No database server to run |
@@ -82,6 +83,9 @@ inputs = { ore = 1, coal = 1 }
   - `autumn`: the part of the trees whose leaves have turned, and to which colors. Leaves
     without a trunk, such as hedges, keep their own.
 - **A block without `look`** is plain, in colors worked out from its ID.
+- **`material`** is what the item sounds like: `earth`, `stone`, `wood`, `metal`, `glass`, `cloth`
+  or `leaves`. An item without one sounds like `earth`. How a material sounds is in code, in
+  `crates/client/src/sound.rs`.
 - **`texture`** names the item's picture in the saved pixel art set. The client does not use it
   now.
 - **The server sends the catalog when a player joins.** New items therefore appear without a
@@ -362,6 +366,19 @@ only as a hash.
 - Without a position update for 5 seconds, the connection counts as lost. The client then
   shows why and joins again after 1, 2, and then every 5 seconds. A player who comes back
   continues in the same place. If the server refuses the client (close code 1008), it does not try again.
+- Sounds are made in code (`sound.rs`) from filtered noise. `noise.rs` finds out what there is to
+  hear from what the client knows already: changed blocks, the inventory and movement. The server
+  sends nothing for it. So a block breaks or is placed when the server says so, while hits,
+  steps and jumps of your own are heard at once.
+- `audio.rs` plays them on a thread of its own, which opens the sound device and makes six
+  variants of each sound at the start. The window only puts what is heard into a queue. At most 24
+  sounds play at once, and at most 4 of them are steps of others. The nearest go first. When the
+  sum gets too high for the sound device, `limiter.rs` turns everything down for a moment. No
+  single sound is that loud.
+- Only the window opens the sound device. Without one, the client says so once and stays silent.
+  Tests record the sound instead.
+- `--sounds <folder>` saves all sounds as WAV files and exits, with a folder for each material
+  that has walking, digging and placing.
 - `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player

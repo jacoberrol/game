@@ -3,6 +3,7 @@
 # `retired = true` instead of deleting it.
 # `block.dig` has the seconds it takes to dig by hand and what that gives. A block without it
 # cannot be dug.
+# `material` is what an item sounds like: earth, stone, wood, metal, glass, cloth or leaves.
 
 # Raw resources
 
@@ -11,6 +12,7 @@ id = "wood"
 name = "Wood"
 category = "resource"
 texture = "wood"
+material = "wood"
 raw = true
 
 [[item]]
@@ -18,6 +20,7 @@ id = "stone"
 name = "Stone"
 category = "resource"
 texture = "stone"
+material = "stone"
 raw = true
 
 [[item]]
@@ -25,6 +28,7 @@ id = "ore"
 name = "Ore"
 category = "resource"
 texture = "ore"
+material = "stone"
 raw = true
 
 [[item]]
@@ -32,6 +36,7 @@ id = "fiber"
 name = "Fiber"
 category = "resource"
 texture = "fiber"
+material = "leaves"
 raw = true
 
 [[item]]
@@ -39,6 +44,7 @@ id = "coal"
 name = "Coal"
 category = "resource"
 texture = "coal"
+material = "stone"
 raw = true
 
 # Terrain
@@ -48,6 +54,7 @@ id = "grass"
 name = "Grass"
 category = "terrain"
 texture = "grass"
+material = "earth"
 block.solid = true
 block.dig = { seconds = 0.5, gives = { dirt = 1 } }
 [item.block.look]
@@ -62,6 +69,7 @@ id = "dirt"
 name = "Dirt"
 category = "terrain"
 texture = "dirt"
+material = "earth"
 block.solid = true
 block.dig = { seconds = 0.5, gives = { dirt = 1 } }
 [item.block.look]
@@ -74,6 +82,7 @@ id = "rock"
 name = "Rock"
 category = "terrain"
 texture = "rock"
+material = "stone"
 block.solid = true
 block.dig = { seconds = 2.5, gives = { stone = 1 } }
 [item.block.look]
@@ -86,6 +95,7 @@ id = "coal_seam"
 name = "Coal seam"
 category = "terrain"
 texture = "coal_seam"
+material = "stone"
 block.solid = true
 block.dig = { seconds = 3.0, gives = { coal = 2 } }
 [item.block.look]
@@ -99,6 +109,7 @@ id = "ore_vein"
 name = "Ore vein"
 category = "terrain"
 texture = "ore_vein"
+material = "stone"
 block.solid = true
 block.dig = { seconds = 3.0, gives = { ore = 2 } }
 [item.block.look]
@@ -112,6 +123,7 @@ id = "log"
 name = "Log"
 category = "terrain"
 texture = "log"
+material = "wood"
 block.solid = true
 block.dig = { seconds = 1.5, gives = { wood = 1 } }
 [item.block.look]
@@ -124,6 +136,7 @@ id = "leaves"
 name = "Leaves"
 category = "terrain"
 texture = "leaves"
+material = "leaves"
 block.solid = true
 block.dig = { seconds = 0.5 }
 [item.block.look]
@@ -136,6 +149,7 @@ id = "fiber_plant"
 name = "Fiber plant"
 category = "terrain"
 texture = "fiber_plant"
+material = "leaves"
 block.solid = false
 block.dig = { seconds = 0.5, gives = { fiber = 2 } }
 [item.block.look]
@@ -147,6 +161,7 @@ id = "wood_deposit"
 name = "Wood deposit"
 category = "terrain"
 texture = "wood_deposit"
+material = "earth"
 block.solid = true
 [item.block.look]
 pattern = "dirt"
@@ -159,6 +174,7 @@ id = "stone_deposit"
 name = "Stone deposit"
 category = "terrain"
 texture = "stone_deposit"
+material = "earth"
 block.solid = true
 [item.block.look]
 pattern = "dirt"
@@ -171,6 +187,7 @@ id = "ore_deposit"
 name = "Ore deposit"
 category = "terrain"
 texture = "ore_deposit"
+material = "earth"
 block.solid = true
 [item.block.look]
 pattern = "dirt"
@@ -183,6 +200,7 @@ id = "fiber_deposit"
 name = "Fiber deposit"
 category = "terrain"
 texture = "fiber_deposit"
+material = "earth"
 block.solid = true
 [item.block.look]
 pattern = "dirt"
@@ -195,6 +213,7 @@ id = "coal_deposit"
 name = "Coal deposit"
 category = "terrain"
 texture = "coal_deposit"
+material = "earth"
 block.solid = true
 [item.block.look]
 pattern = "dirt"
@@ -209,6 +228,7 @@ id = "planks"
 name = "Planks"
 category = "building"
 texture = "planks"
+material = "wood"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { planks = 1 } }
 [item.block.look]
@@ -221,6 +241,7 @@ id = "stone_brick"
 name = "Stone brick"
 category = "building"
 texture = "stone_brick"
+material = "stone"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { stone_brick = 1 } }
 [item.block.look]
@@ -233,6 +254,7 @@ id = "glass"
 name = "Glass"
 category = "building"
 texture = "glass"
+material = "glass"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { glass = 1 } }
 [item.block.look]
@@ -245,6 +267,7 @@ id = "roof_tile"
 name = "Roof tile"
 category = "building"
 texture = "roof_tile"
+material = "stone"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { roof_tile = 1 } }
 [item.block.look]
@@ -257,6 +280,7 @@ id = "cloth_block"
 name = "Cloth block"
 category = "building"
 texture = "cloth_block"
+material = "cloth"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { cloth_block = 1 } }
 [item.block.look]
@@ -269,6 +293,7 @@ id = "metal_block"
 name = "Metal block"
 category = "building"
 texture = "metal_block"
+material = "metal"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { metal_block = 1 } }
 [item.block.look]
@@ -281,6 +306,7 @@ id = "lantern"
 name = "Lantern"
 category = "lighting"
 texture = "lantern"
+material = "metal"
 light = 12
 block.solid = true
 block.dig = { seconds = 0.5, gives = { lantern = 1 } }
@@ -294,18 +320,21 @@ id = "door"
 name = "Door"
 category = "building"
 texture = "door"
+material = "wood"
 
 [[item]]
 id = "ladder"
 name = "Ladder"
 category = "building"
 texture = "ladder"
+material = "wood"
 
 [[item]]
 id = "better_tools"
 name = "Better tools"
 category = "tools"
 texture = "better_tools"
+material = "metal"
 tool = { speed = 3.0 }
 
 [[item]]
@@ -313,6 +342,7 @@ id = "storage"
 name = "Storage"
 category = "machines"
 texture = "storage"
+material = "wood"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { storage = 1 } }
 [item.block.look]
@@ -325,15 +355,18 @@ id = "extractor"
 name = "Extractor"
 category = "machines"
 texture = "extractor"
+material = "metal"
 
 [[item]]
 id = "workshop"
 name = "Workshop"
 category = "machines"
 texture = "workshop"
+material = "wood"
 
 [[item]]
 id = "trade_depot"
 name = "Trade depot"
 category = "machines"
 texture = "trade_depot"
+material = "wood"

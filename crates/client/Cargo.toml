@@ -18,6 +18,7 @@ game-core.workspace = true
 game-proto.workspace = true
 game-server.workspace = true
 glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
+kira = { version = "0.12.6", default-features = false, features = ["cpal"] }
 png.workspace = true
 pollster = "0.4.0"
 prost.workspace = true

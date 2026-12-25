@@ -1,0 +1,373 @@
+//! What there is to hear in the game: turns changed blocks and movement into sounds. It plays
+//! nothing itself.
+
+use game_core::TICKS_PER_SECOND;
+use game_core::catalog::{AIR, Catalog, ItemNumbers, Material};
+use game_core::inventory::Inventory;
+use game_core::movement::Player;
+use game_core::position::BlockPos;
+use glam::{DVec3, Vec3};
+
+use crate::pose::step_length;
+use crate::sound::Sound;
+
+/// Inputs from one hit to the next while digging, a quarter of a second.
+const HIT_EVERY: u64 = TICKS_PER_SECOND as u64 / 4;
+
+/// Falling slower than this makes no sound, in blocks per second.
+const SOFT_LANDING: f64 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Noise {
+    pub sound: Sound,
+    /// Where it is, or `None` for what the player's own body does.
+    pub at: Option<Vec3>,
+}
+
+impl Noise {
+    pub fn own(sound: Sound) -> Self {
+        Self { sound, at: None }
+    }
+
+    fn at_block(sound: Sound, pos: BlockPos) -> Self {
+        let corner = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
+        Self {
+            sound,
+            at: Some(corner + 0.5),
+        }
+    }
+}
+
+/// Collects what there is to hear until it is taken.
+pub struct Noises {
+    waiting: Vec<Noise>,
+    /// How much of the next step the player has made, from 0 to 1.
+    step: f32,
+}
+
+/// Someone who starts to walk is soon heard.
+const FIRST_STEP: f32 = 0.5;
+
+impl Default for Noises {
+    fn default() -> Self {
+        Self {
+            waiting: Vec::new(),
+            step: FIRST_STEP,
+        }
+    }
+}
+
+impl Noises {
+    pub fn take(&mut self) -> Vec<Noise> {
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// The server changed a block, whoever did it. `before` is `None` if it was not loaded.
+    pub fn block_changed(
+        &mut self,
+        pos: BlockPos,
+        before: Option<u16>,
+        after: u16,
+        material: impl Fn(Option<u16>) -> Material,
+    ) {
+        let sound = match before {
+            None => return,
+            Some(before) if before == after => return,
+            Some(_) if after != AIR => Sound::Place(material(Some(after))),
+            Some(_) => Sound::Break(material(before)),
+        };
+        self.waiting.push(Noise::at_block(sound, pos));
+    }
+
+    /// The player carries something else now.
+    pub fn carries(&mut self, before: &Inventory, after: &Inventory) {
+        if (after.counts()).any(|(item, count)| count > before.count(item)) {
+            self.waiting.push(Noise::own(Sound::PickUp));
+        }
+    }
+
+    /// The player digs a block, after `done` inputs in a row that did so too.
+    pub fn dug(&mut self, block: BlockPos, done: u64, material: Material) {
+        if done.is_multiple_of(HIT_EVERY) {
+            let sound = Sound::Hit(material);
+            self.waiting.push(Noise::at_block(sound, block));
+        }
+    }
+
+    /// The player moved for one tick. `material` is that of the ground under someone's feet.
+    pub fn moved(
+        &mut self,
+        before: &Player,
+        after: &Player,
+        material: impl FnOnce(Vec3) -> Material,
+    ) {
+        if !(before.on_ground && after.on_ground) {
+            self.step = FIRST_STEP;
+            if before.on_ground && after.velocity[1] > 0.0 {
+                self.waiting.push(Noise::own(Sound::Jump));
+            } else if after.on_ground && before.velocity[1] < -SOFT_LANDING {
+                self.waiting.push(Noise::own(Sound::Land));
+            }
+            return;
+        }
+        let feet = DVec3::from(after.position);
+        let way = (feet - DVec3::from(before.position)).length() as f32;
+        if way < 0.001 {
+            self.step = FIRST_STEP;
+            return;
+        }
+        self.step += way / step_length(way * TICKS_PER_SECOND as f32);
+        if self.step >= 1.0 {
+            self.step = self.step.fract();
+            let sound = Sound::Step(material(feet.as_vec3()));
+            self.waiting.push(Noise::own(sound));
+        }
+    }
+
+    pub fn step_of_other(&mut self, feet: Vec3, material: Material) {
+        self.waiting.push(Noise {
+            sound: Sound::Step(material),
+            at: Some(feet),
+        });
+    }
+}
+
+/// What a kind of block sounds like, by its number.
+pub fn material(catalog: &Catalog, numbers: &ItemNumbers, block: Option<u16>) -> Material {
+    let id = block.and_then(|number| numbers.id(number));
+    let item = id.and_then(|id| catalog.item(id));
+    item.and_then(|item| item.material).unwrap_or_default()
+}
+
+/// The block that someone stands on: the one under the middle of the feet, or at an edge, one
+/// under a side.
+pub fn ground(feet: Vec3, is_solid: impl Fn(BlockPos) -> bool) -> Option<BlockPos> {
+    /// Half of the width of a player, or a little less.
+    const SIDE: f32 = 0.29;
+    let places = [
+        (0.0, 0.0),
+        (-SIDE, -SIDE),
+        (-SIDE, SIDE),
+        (SIDE, -SIDE),
+        (SIDE, SIDE),
+    ];
+    // Others are drawn between two places, so their feet can be a little above the ground.
+    let depths: [f32; 2] = [0.05, 0.3];
+    let mut below = depths.iter().flat_map(|depth| {
+        places.map(|(x, z)| {
+            let pos = (feet + Vec3::new(x, -depth, z)).floor().as_ivec3();
+            BlockPos::new(pos.x, pos.y, pos.z)
+        })
+    });
+    below.find_map(|pos| pos.filter(|pos| is_solid(*pos)))
+}
+
+#[cfg(test)]
+mod tests {
+    use game_core::movement::{self, Input, Settings};
+
+    use super::*;
+    use crate::world::tests::MOVEMENT;
+
+    const STONE: Material = Material::Stone;
+
+    fn pos(x: i32, y: i32, z: i32) -> BlockPos {
+        BlockPos::new(x, y, z).unwrap()
+    }
+
+    #[test]
+    fn changed_blocks_break_or_are_placed() {
+        // Block 1 is glass, and block 2 is metal.
+        let material = |block| match block {
+            Some(1) => Material::Glass,
+            Some(2) => Material::Metal,
+            _ => Material::Earth,
+        };
+        let heard = |before, after| {
+            let mut noises = Noises::default();
+            noises.block_changed(pos(3, 4, 5), before, after, material);
+            let taken = noises.take();
+            assert_eq!(noises.take(), []);
+            taken
+        };
+        let at = Some(Vec3::new(3.5, 4.5, 5.5));
+        let sound = Sound::Break(Material::Glass);
+        assert_eq!(heard(Some(1), AIR), [Noise { sound, at }]);
+        let sound = Sound::Place(Material::Metal);
+        assert_eq!(heard(Some(AIR), 2), [Noise { sound, at }]);
+        assert_eq!(heard(Some(1), 2), [Noise { sound, at }]);
+        // Nothing changed, and land that was not there.
+        assert_eq!(heard(Some(2), 2), []);
+        assert_eq!(heard(None, 2), []);
+        assert_eq!(heard(None, AIR), []);
+    }
+
+    #[test]
+    fn items_and_blocks_without_a_material_sound_like_the_default() {
+        let item = |id: &str, more: &str| {
+            let names = format!("id = \"{id}\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"");
+            format!("[[item]]\n{names}\n{more}\n")
+        };
+        let items = item("bell", "material = \"metal\"") + &item("thing", "");
+        let catalog = Catalog::parse(&items, "recipe = []").unwrap();
+        let ids = ["bell", "thing", "gone"].map(str::to_owned);
+        let numbers = ItemNumbers::from_entries((1..).zip(ids)).unwrap();
+
+        let of = |block| material(&catalog, &numbers, block);
+        assert_eq!(of(Some(1)), Material::Metal);
+        // Without a material, not in the catalog, without an ID, and not loaded.
+        for block in [Some(2), Some(3), Some(9), None] {
+            assert_eq!(of(block), Material::Earth, "{block:?}");
+        }
+    }
+
+    #[test]
+    fn only_more_of_something_is_picked_up() {
+        let carry = |items: &[(&str, u32)]| {
+            let items = items.iter().map(|(id, count)| (id.to_string(), *count));
+            Inventory::with_items(100, items).unwrap()
+        };
+        let heard = |before: &[(&str, u32)], after: &[(&str, u32)]| {
+            let mut noises = Noises::default();
+            noises.carries(&carry(before), &carry(after));
+            noises.take()
+        };
+        let picked_up = [Noise::own(Sound::PickUp)];
+        assert_eq!(heard(&[], &[("a", 1)]), picked_up);
+        assert_eq!(heard(&[("a", 1)], &[("a", 3)]), picked_up);
+        // One thing was placed just when another one was picked up.
+        assert_eq!(heard(&[("a", 5)], &[("a", 1), ("b", 1)]), picked_up);
+        assert_eq!(heard(&[("a", 2)], &[("a", 1)]), []);
+        assert_eq!(heard(&[("a", 2)], &[("a", 2)]), []);
+        assert_eq!(heard(&[("a", 2)], &[]), []);
+    }
+
+    #[test]
+    fn digging_hits_at_once_and_then_four_times_a_second() {
+        let mut noises = Noises::default();
+        let mut hits = Vec::new();
+        for done in 0..u64::from(TICKS_PER_SECOND) {
+            noises.dug(pos(1, 2, 3), done, STONE);
+            let heard = noises.take();
+            if !heard.is_empty() {
+                let at = Some(Vec3::new(1.5, 2.5, 3.5));
+                let sound = Sound::Hit(STONE);
+                assert_eq!(heard, [Noise { sound, at }]);
+                hits.push(done);
+            }
+        }
+        assert_eq!(hits, [0, 5, 10, 15]);
+    }
+
+    /// Someone on flat ground at height 10, with a wall at x = 30.
+    struct Someone {
+        body: Player,
+        noises: Noises,
+    }
+
+    impl Someone {
+        fn standing() -> Self {
+            Self {
+                body: Player {
+                    position: [5.0, 10.0, 5.0],
+                    velocity: [0.0; 3],
+                    on_ground: true,
+                },
+                noises: Noises::default(),
+            }
+        }
+
+        /// Moves by the real rules. Returns what was heard, all of which has no place.
+        fn go(&mut self, input: Input, ticks: u32) -> Vec<Sound> {
+            let settings = Settings::parse(MOVEMENT).unwrap();
+            for _ in 0..ticks {
+                let is_solid = |pos: BlockPos| pos.y() < 10 || pos.x() >= 30;
+                let before = self.body;
+                self.body = movement::step(&settings, before, input, is_solid);
+                self.noises.moved(&before, &self.body, |feet| {
+                    assert_eq!(feet, DVec3::from(self.body.position).as_vec3());
+                    STONE
+                });
+            }
+            let heard = self.noises.take();
+            assert!(heard.iter().all(|noise| noise.at.is_none()));
+            heard.iter().map(|noise| noise.sound).collect()
+        }
+    }
+
+    const STAND: Input = Input {
+        right: 0.0,
+        forward: 0.0,
+        jump: false,
+        yaw: 0.0,
+        pitch: 0.0,
+    };
+    const WALK: Input = Input {
+        right: 1.0,
+        ..STAND
+    };
+    const JUMP: Input = Input { jump: true, ..WALK };
+
+    #[test]
+    fn walking_makes_steps() {
+        let mut someone = Someone::standing();
+        assert_eq!(someone.go(STAND, 100), []);
+        // Soon after starting, and then as often as a figure at this speed puts a foot down.
+        assert_eq!(someone.go(WALK, 3), [Sound::Step(STONE)]);
+        let steps = someone.go(WALK, 80);
+        assert!(steps.iter().all(|sound| *sound == Sound::Step(STONE)));
+        assert!((14..=16).contains(&steps.len()), "{}", steps.len());
+        // Each time after standing still.
+        for _ in 0..3 {
+            assert_eq!(someone.go(STAND, 1), []);
+            assert_eq!(someone.go(WALK, 3), [Sound::Step(STONE)]);
+        }
+
+        // Against the wall, nobody gets anywhere.
+        someone.go(WALK, 200);
+        assert_eq!(someone.go(WALK, 100), []);
+    }
+
+    #[test]
+    fn a_jump_and_its_landing_are_heard_once() {
+        let mut someone = Someone::standing();
+        assert_eq!(someone.go(JUMP, 1), [Sound::Jump]);
+        // No steps in the air.
+        let mut heard = Vec::new();
+        while !someone.body.on_ground {
+            assert_eq!(heard, []);
+            heard = someone.go(WALK, 1);
+        }
+        assert_eq!(heard, [Sound::Land]);
+        assert_eq!(someone.go(STAND, 50), []);
+
+        // A very small drop, such as after a correction by the server.
+        someone.body.position[1] += 0.12;
+        someone.body.on_ground = false;
+        assert_eq!(someone.go(STAND, 20), []);
+        assert!(someone.body.on_ground);
+    }
+
+    #[test]
+    fn the_ground_is_under_the_middle_or_else_under_a_side() {
+        let on = |feet: Vec3, blocks: &[BlockPos]| ground(feet, |pos| blocks.contains(&pos));
+        let (left, right) = (pos(4, 9, 5), pos(5, 9, 5));
+        let feet = |x, y| Vec3::new(x, y, 5.5);
+        assert_eq!(on(feet(4.9, 10.0), &[left, right]), Some(left));
+        assert_eq!(on(feet(5.1, 10.0), &[left, right]), Some(right));
+        // Over the edge, with only a side of the foot on the block.
+        assert_eq!(on(feet(5.1, 10.0), &[left]), Some(left));
+        for (x, z) in [(4, 4), (4, 6), (6, 4), (6, 6)] {
+            let feet = Vec3::new(
+                if x < 5 { 5.1 } else { 5.9 },
+                10.0,
+                if z < 5 { 5.1 } else { 5.9 },
+            );
+            assert_eq!(on(feet, &[pos(x, 9, z)]), Some(pos(x, 9, z)));
+        }
+        assert_eq!(on(feet(5.5, 10.0), &[left]), None);
+        // Others are drawn a little above the ground.
+        assert_eq!(on(feet(4.5, 10.2), &[left]), Some(left));
+        assert_eq!(on(feet(4.5, 10.6), &[left]), None);
+    }
+}

@@ -1,5 +1,6 @@
 //! The game client.
 
+mod audio;
 mod bar;
 mod body;
 mod camera;
@@ -11,8 +12,10 @@ mod hair;
 mod hud;
 mod icons;
 mod light;
+mod limiter;
 mod mesh;
 mod network;
+mod noise;
 mod overlay;
 mod people;
 mod players;
@@ -25,6 +28,7 @@ mod screenshot;
 mod server_clock;
 mod session;
 mod solo;
+mod sound;
 mod strollers;
 mod terrain;
 mod window;
@@ -74,6 +78,9 @@ struct Args {
     /// Draw a fixed scene to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
+    /// Save the sound effects as WAV files in a folder and exit, without opening a window
+    #[arg(long, value_name = "FOLDER", conflicts_with = "screenshot")]
+    sounds: Option<PathBuf>,
     #[command(flatten)]
     options: screenshot::Options,
 }
@@ -85,9 +92,12 @@ fn main() -> ExitCode {
         let error = Args::command().error(ErrorKind::MissingRequiredArgument, problem);
         error.exit();
     }
-    let result = match &args.screenshot {
-        Some(path) => screenshot::save(path, &args.options),
-        None => play(args),
+    let result = if let Some(folder) = &args.sounds {
+        sound::save(folder)
+    } else if let Some(path) = &args.screenshot {
+        screenshot::save(path, &args.options)
+    } else {
+        play(args)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

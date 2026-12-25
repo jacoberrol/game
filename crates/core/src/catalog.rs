@@ -26,6 +26,35 @@ pub struct Item {
     /// Light level the item gives off.
     pub light: Option<u8>,
     pub tool: Option<Tool>,
+    /// What it sounds like. Without one, it sounds like the default.
+    pub material: Option<Material>,
+}
+
+/// What an item sounds like when it is dug, placed or walked on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Material {
+    /// Also for items without a material, because it is the least remarkable sound.
+    #[default]
+    Earth,
+    Stone,
+    Wood,
+    Metal,
+    Glass,
+    Cloth,
+    Leaves,
+}
+
+impl Material {
+    pub const ALL: [Self; 7] = [
+        Self::Earth,
+        Self::Stone,
+        Self::Wood,
+        Self::Metal,
+        Self::Glass,
+        Self::Cloth,
+        Self::Leaves,
+    ];
 }
 
 /// Behavior of an item that makes digging faster for whoever carries it.
