@@ -51,7 +51,7 @@ pub struct Config {
     pub join_limit: Duration,
     /// How long sending one message may take before the player is disconnected.
     pub send_limit: Duration,
-    /// Gets the time each simulation step took, for tests.
+    /// Gets the time each simulation step took. Closes if the simulation stops.
     pub step_times: Option<Sender<Duration>>,
 }
 

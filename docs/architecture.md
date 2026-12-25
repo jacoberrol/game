@@ -201,6 +201,20 @@ only as a hash.
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`.
 
+### Playing alone
+
+`cargo solo` is short for `cargo play --solo`. The client then runs the game server on a thread
+of its own and joins it like any other server, so the rules and the land are the same. The
+server listens on 127.0.0.1 only, on a free port that the system chooses, so it does not get in
+the way of another server or another solo game. `--seed` chooses the world. Closing the window
+ends the world, and nothing is saved. If the world cannot start, no window opens and the
+terminal shows why.
+
+F switches a flying camera on and off, only in a solo game and only for testing. It exists only
+in the client: the player stands still and the server does not know about it. Detail and
+drawing order follow the camera, but land still loads around the player, so the view ends about
+140 m from them.
+
 ### Playing on one Mac
 
 Run each of these in its own terminal, and stop the server with Control-C:

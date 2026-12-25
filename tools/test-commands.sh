@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks that `cargo play` and `cargo serve` reach the right program, with
+# Checks that `cargo play`, `cargo serve` and `cargo solo` reach the right program, with
 # options, from a subfolder.
 set -uo pipefail
 cd "$(dirname "$0")/../docs"
@@ -15,4 +15,5 @@ check() {
 }
 check play game-client --screenshot
 check serve game-server --listen
+check solo game-client --seed
 exit "$failed"

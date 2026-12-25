@@ -263,6 +263,7 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::{SinkExt, StreamExt};
+    use game_core::WORLD_HEIGHT;
     use game_core::chunk::Chunk;
     use game_proto::{
         ChunkColumn, PlayerList, Pong, Positions, ServerMessage, Welcome, server_message,
@@ -492,6 +493,35 @@ mod tests {
         play_until(&mut ben, "Ann", |ben| sees(ben, "Ann")).await;
         drop(ben);
         play_until(&mut ann, "Ben leaving", |ann| !sees(ann, "Ben")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_solo_world_is_the_same_as_on_a_server() {
+        const SEED: u64 = 2;
+        let (listener, address) = listen().await;
+        let config = Config {
+            seed: SEED,
+            ..Config::default()
+        };
+        tokio::spawn(game_server::serve(listener, config));
+        let mut online = join(address, "online");
+        let url = crate::solo::start(SEED).unwrap();
+        let mut solo = Session::new(url, "solo".to_owned()).unwrap();
+
+        play_until(&mut online, "land", can_walk).await;
+        play_until(&mut solo, "land in the solo world", can_walk).await;
+
+        let blocks = |session: &Session| {
+            let terrain = &session.game.as_ref().unwrap().terrain;
+            let start = session.eyes(Instant::now()).unwrap().floor().as_ivec3();
+            let around = (-8..8).flat_map(|x| (-8..8).map(move |z| (x, z)));
+            around
+                .flat_map(|(x, z)| (0..WORLD_HEIGHT as i32).map(move |y| (x, y, z)))
+                .map(|(x, y, z)| BlockPos::new(start.x + x, y, start.z + z).unwrap())
+                .map(|pos| terrain.block(pos).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(blocks(&solo) == blocks(&online));
     }
 
     #[tokio::test(flavor = "multi_thread")]

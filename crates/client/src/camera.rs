@@ -39,13 +39,23 @@ impl Camera {
         self.pitch = (self.pitch - down * LOOK_SENSITIVITY).clamp(-MAX_PITCH, MAX_PITCH);
     }
 
-    /// Maps world space to clip space for an image of the given width divided by height.
-    pub fn view_projection(&self, aspect_ratio: f32) -> Mat4 {
+    /// Where it looks, with length 1.
+    pub fn direction(&self) -> Vec3 {
         let (yaw_sin, yaw_cos) = self.yaw.sin_cos();
         let (pitch_sin, pitch_cos) = self.pitch.sin_cos();
-        let direction = Vec3::new(yaw_sin * pitch_cos, pitch_sin, -yaw_cos * pitch_cos);
+        Vec3::new(yaw_sin * pitch_cos, pitch_sin, -yaw_cos * pitch_cos)
+    }
+
+    /// To the right of where it looks, level with the ground and with length 1.
+    pub fn right(&self) -> Vec3 {
+        let (sin, cos) = self.yaw.sin_cos();
+        Vec3::new(cos, 0.0, sin)
+    }
+
+    /// Maps world space to clip space for an image of the given width divided by height.
+    pub fn view_projection(&self, aspect_ratio: f32) -> Mat4 {
         perspective(VERTICAL_FOV, aspect_ratio, NEAR, FAR)
-            * look_to_mat4(self.position, direction, Vec3::Y)
+            * look_to_mat4(self.position, self.direction(), Vec3::Y)
     }
 }
 

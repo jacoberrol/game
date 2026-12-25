@@ -16,6 +16,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::Camera;
+use crate::flight::Flight;
 use crate::overlay::{self, Contents, Name};
 use crate::render::{Gpu, PlayerBox, Scene};
 use crate::session::Session;
@@ -28,8 +29,9 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Bytes of new terrain to accept in one frame. More could make the frame late.
 const UPLOAD_LIMIT: u64 = 512 * 1024;
 
-/// Opens the window, joins the server and runs until the window is closed.
-pub fn run(server: String, name: String) -> Result<(), Box<dyn Error>> {
+/// Opens the window, joins the server and runs until the window is closed. Only a solo game has
+/// the flying camera.
+pub fn run(server: String, name: String, solo: bool) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
         Box::new(event_loop.owned_display_handle()),
@@ -37,6 +39,7 @@ pub fn run(server: String, name: String) -> Result<(), Box<dyn Error>> {
     let mut app = App {
         instance,
         session: Some(Session::new(server, name)?),
+        solo,
         game: None,
         result: Ok(()),
     };
@@ -48,6 +51,7 @@ struct App {
     instance: wgpu::Instance,
     /// Moves to the game window once that opens.
     session: Option<Session>,
+    solo: bool,
     /// Set once the event loop has started.
     game: Option<GameWindow>,
     /// Why the event loop was stopped.
@@ -64,7 +68,7 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(session) = self.session.take() {
-            match GameWindow::open(&self.instance, event_loop, session) {
+            match GameWindow::open(&self.instance, event_loop, session, self.solo) {
                 Ok(game) => self.game = Some(game),
                 Err(error) => self.fail(event_loop, error),
             }
@@ -96,10 +100,17 @@ impl ApplicationHandler for App {
                 state: ElementState::Pressed,
                 ..
             } => game.capture_mouse(),
-            WindowEvent::KeyboardInput { event, .. } => {
+            // Repeats of a held key would press it again after switching the camera.
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == KeyCode::Escape {
                         game.release_mouse();
+                    } else if key == KeyCode::KeyF
+                        && event.state.is_pressed()
+                        // Before that, the camera is not at the player's eyes yet.
+                        && game.session.game_mut().is_some()
+                    {
+                        game.flight.toggle(&mut game.camera, &mut game.controls);
                     } else {
                         game.controls.key(key, event.state.is_pressed());
                     }
@@ -135,6 +146,7 @@ struct GameWindow {
     egui_renderer: egui_wgpu::Renderer,
     camera: Camera,
     controls: Controls,
+    flight: Flight,
     /// When to try again to draw the window, if that failed.
     draw_at: Option<Instant>,
     frame_rate: FrameRate,
@@ -145,6 +157,7 @@ impl GameWindow {
         instance: &wgpu::Instance,
         event_loop: &ActiveEventLoop,
         session: Session,
+        solo: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let attributes = Window::default_attributes()
             .with_title("Game")
@@ -189,6 +202,7 @@ impl GameWindow {
             egui_input,
             camera: Camera::new(Vec3::ZERO, 0.0, 0.0),
             controls: Controls::default(),
+            flight: Flight::new(solo, Instant::now()),
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
         };
@@ -245,7 +259,8 @@ impl GameWindow {
         if let Some(materials) = self.session.receive() {
             self.scene = Scene::new(&self.gpu, self.surface_config.format, &materials);
         }
-        if self.session.tick(now, self.controls.input(&self.camera)) {
+        let input = self.flight.input(&self.camera, &self.controls);
+        if self.session.tick(now, input) {
             self.controls.tapped.clear();
         }
         if self.draw_at.is_some_and(|at| at <= now) {
@@ -282,9 +297,12 @@ impl GameWindow {
 
         let mut status = vec![format!("{:.0} frames/s", self.frame_rate.per_second)];
         if let Some(eyes) = self.session.eyes(now) {
-            self.camera.position = eyes;
-            let [x, y, z] = eyes.to_array();
+            (self.flight).move_camera(&mut self.camera, &self.controls, eyes, now);
+            let [x, y, z] = self.camera.position.to_array();
             status.push(format!("x {x:.1}  y {y:.1}  z {z:.1}"));
+            if self.flight.is_on() {
+                status.push("Flying: press F to return".to_owned());
+            }
         }
         let mut players = Vec::new();
         let mut names = Vec::new();
@@ -337,15 +355,21 @@ impl GameWindow {
 
 /// Whether the game has the mouse, and the keys held since it got it.
 #[derive(Default)]
-struct Controls {
-    captured: bool,
-    held: HashSet<KeyCode>,
+pub struct Controls {
+    pub captured: bool,
+    pub held: HashSet<KeyCode>,
     /// Keys pressed since the last tick, so that a short press between two ticks counts.
     tapped: HashSet<KeyCode>,
 }
 
 impl Controls {
-    fn key(&mut self, key: KeyCode, pressed: bool) {
+    /// Forgets the pressed keys and keeps the mouse.
+    pub fn release_keys(&mut self) {
+        self.held.clear();
+        self.tapped.clear();
+    }
+
+    pub fn key(&mut self, key: KeyCode, pressed: bool) {
         if !pressed {
             self.held.remove(&key);
         } else if self.captured {
@@ -355,7 +379,7 @@ impl Controls {
     }
 
     /// What the player wants to do in the next tick.
-    fn input(&self, camera: &Camera) -> Input {
+    pub fn input(&self, camera: &Camera) -> Input {
         let pressed = |key| self.held.contains(&key) || self.tapped.contains(&key);
         let axis = |positive, negative| f64::from(pressed(positive)) - f64::from(pressed(negative));
         Input {
