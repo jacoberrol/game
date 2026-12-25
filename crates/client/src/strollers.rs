@@ -376,6 +376,7 @@ mod tests {
                         jump: input.jump,
                         yaw: input.yaw,
                         pitch: input.pitch,
+                        fly: None,
                     };
                     body = movement::step(&settings, body, input, space);
                 }

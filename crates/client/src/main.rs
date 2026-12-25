@@ -6,7 +6,6 @@ mod body;
 mod camera;
 mod decorations;
 mod figure;
-mod flight;
 mod foliage;
 mod glow;
 mod hair;

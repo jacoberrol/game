@@ -86,7 +86,7 @@ pub struct Config {
     /// The items and recipes of a world without a file.
     pub catalog: CatalogText,
     pub clock: ClockOptions,
-    /// Whether this is a solo game, where the player may move to any free place at once.
+    /// Whether this is a solo game, where players can fly.
     pub solo: bool,
     /// Whether the players of a solo game have every item without limit. What they carry in the
     /// world is kept for later. A shared server ignores this.
@@ -332,7 +332,6 @@ async fn pass_on_messages(
         };
         let delivered = match next {
             Some(Message::Input(input)) => requests.send(PlayerRequest::Input(input)).await.is_ok(),
-            Some(Message::MoveTo(to)) => requests.send(PlayerRequest::MoveTo(to)).await.is_ok(),
             Some(Message::Ping(ping)) => {
                 let pong = encode(server_message::Message::Pong(Pong { id: ping.id }));
                 outbound.send(pong).await.is_ok()

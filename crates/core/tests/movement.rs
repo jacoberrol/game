@@ -6,7 +6,7 @@ use game_core::block::BlockState;
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::movement::{
-    self, Input, Player, Settings, SettingsError, Space, Spaces, fit, fly, is_in_reach, raise,
+    self, Flight, Input, Player, Settings, SettingsError, Space, Spaces, fly, raise,
 };
 use game_core::position::{BlockPos, ChunkPos};
 use game_core::worldgen::{self, WorldGenerator};
@@ -28,6 +28,7 @@ const IDLE: Input = Input {
     jump: false,
     yaw: 0.0,
     pitch: 0.0,
+    fly: None,
 };
 const JUMP: Input = Input { jump: true, ..IDLE };
 const EAST: Input = Input { right: 1.0, ..IDLE };
@@ -343,6 +344,7 @@ fn bad_input_is_harmless() {
                     jump: false,
                     yaw: angle,
                     pitch: angle,
+                    fly: None,
                 };
                 let end = move_once(&settings, start, input, flat);
                 let moved = (end.position[0] - 50.5).hypot(end.position[2] - 50.5);
@@ -644,7 +646,7 @@ fn a_flight_slides_along_walls_and_through_a_narrow_tunnel() {
 }
 
 #[test]
-fn a_flight_stays_where_a_player_can_be_moved_to() {
+fn a_flight_stays_in_and_above_the_world() {
     let start = [50.5, 200.0, 50.5];
     for way in [
         [-90.0, 0.0, 0.0],
@@ -652,8 +654,85 @@ fn a_flight_stays_where_a_player_can_be_moved_to() {
         [9000.0, -900.0, 9000.0],
     ] {
         let end = glide(start, way, |_| false);
-        assert!(is_in_reach(&settings(), end), "{end:?}");
+        let sides = HALF_WIDTH..=2048.0 - HALF_WIDTH;
+        assert!(
+            sides.contains(&end[0]) && sides.contains(&end[2]),
+            "{end:?}"
+        );
+        assert!((0.0..=512.0).contains(&end[1]), "{end:?}");
     }
+}
+
+#[test]
+fn players_fly_where_they_look_and_straight_up_and_down() {
+    let start = at(50.5, 50.0, 50.5);
+    let (yaw, pitch) = (1.0_f64, 0.5_f64);
+    let ahead = [
+        yaw.sin() * pitch.cos(),
+        pitch.sin(),
+        -yaw.cos() * pitch.cos(),
+    ];
+    let right = [yaw.cos(), 0.0, yaw.sin()];
+    let hover = Input {
+        yaw,
+        pitch,
+        fly: Some(Flight::default()),
+        ..IDLE
+    };
+    let with = |right, forward, up, fast| Input {
+        right,
+        forward,
+        fly: Some(Flight { up, fast }),
+        ..hover
+    };
+    for (input, way) in [
+        (hover, [0.0; 3]),
+        // Jumping is for walking.
+        (
+            Input {
+                jump: true,
+                ..hover
+            },
+            [0.0; 3],
+        ),
+        (with(0.0, 1.0, 0.0, false), ahead),
+        (with(0.0, -1.0, 0.0, false), ahead.map(|part| -part)),
+        (with(1.0, 0.0, 0.0, false), right),
+        (with(0.0, 0.0, 1.0, false), [0.0, 1.0, 0.0]),
+        (with(0.0, 0.0, -9.0, false), [0.0, -1.0, 0.0]),
+        (with(0.0, 0.0, f64::NAN, false), [0.0; 3]),
+        (with(0.0, 1.0, 0.0, true), ahead.map(|part| part * 4.0)),
+    ] {
+        // For a second.
+        let end = run(start, input, 20, |_| false);
+        let expected = [0, 1, 2].map(|axis| start.position[axis] + 10.0 * way[axis]);
+        assert_close(end.position, expected);
+    }
+
+    // The flight ends in a fall from a stand, wherever it was going, and begins without one.
+    let fast_down = with(0.0, 0.0, -1.0, true);
+    let falling = run(start, IDLE, 10, flat);
+    assert_eq!(run(falling, hover, 5, flat).position, falling.position);
+    let flown = run(falling, fast_down, 5, flat);
+    let stopped = run(flown, IDLE, 1, flat);
+    assert_eq!(
+        stopped,
+        run(
+            Player {
+                velocity: [0.0; 3],
+                ..flown
+            },
+            IDLE,
+            1,
+            flat
+        )
+    );
+    let fallen = flown.position[1] - stopped.position[1];
+    assert!(fallen > 0.0 && fallen < 0.1, "{fallen}");
+    // On the ground, too, the next step stands there.
+    let landed = run(start, fast_down, 40, flat);
+    assert_eq!(landed.position[1], f64::from(GROUND));
+    assert!(run(landed, IDLE, 1, flat).on_ground);
 }
 
 #[test]
@@ -683,6 +762,7 @@ fn a_long_walk_is_repeatable_and_never_enters_a_block() {
                     jump: tick / 30 % 2 == 0,
                     yaw: f64::from(tick / 200) * 0.7,
                     pitch: 0.0,
+                    fly: None,
                 };
                 player = move_once(&settings, player, input, |pos| world.is_solid(pos));
                 assert!(!is_inside_solid(player, |pos| world.is_solid(pos)));
@@ -696,6 +776,40 @@ fn a_long_walk_is_repeatable_and_never_enters_a_block() {
     assert!(
         (first.iter()).any(|p| (p.position[0] - x).hypot(p.position[2] - z) > 20.0),
         "the walk should get somewhere"
+    );
+}
+
+/// The numbers are from before players could fly. They only come from operations that are exact in
+/// the same way on every computer.
+#[test]
+fn walking_is_the_same_to_the_last_bit() {
+    // Steps up to a height of 3, and then a deep fall.
+    let steps = |pos| {
+        let (_, y, z) = coordinates(pos);
+        y < 5 || (y < GROUND + (100 - z) / 4 && z > 88)
+    };
+    let mut player = standing(50.5, 101.5);
+    let mut path = Vec::new();
+    for tick in 0..120 {
+        let input = Input {
+            jump: tick % 40 > 5,
+            ..NORTH
+        };
+        player = move_once(&settings(), player, input, steps);
+        if tick % 20 == 19 {
+            path.push((player.position[1], player.position[2], player.velocity[1]));
+        }
+    }
+    assert_eq!(
+        path,
+        [
+            (10.696666666666665, 97.300001, 6.266666666666667),
+            (11.383333333333333, 93.300001, 7.666666666666667),
+            (12.0, 89.2500010000001, 0.0),
+            (6.366666666666664, 84.75000100000021, -18.933333333333334),
+            (5.696666666666667, 80.25000100000032, 6.266666666666667),
+            (5.683333333333333, 75.75000100000044, -4.933333333333335),
+        ]
     );
 }
 
@@ -724,71 +838,6 @@ fn settings_out_of_range_are_rejected() {
         Settings::parse(&unknown),
         Err(SettingsError::Syntax(_))
     ));
-}
-
-#[test]
-fn only_places_in_and_above_the_world_are_in_reach() {
-    let reach = |x, y, z| is_in_reach(&settings(), [x, y, z]);
-    let far = 2048.0 - HALF_WIDTH;
-    for (x, y, z) in [
-        (5.0, 0.0, 5.0),
-        (HALF_WIDTH, 60.0, HALF_WIDTH),
-        (far, 60.0, far),
-        // Rounded in the camera.
-        (HALF_WIDTH - 1e-4, -1e-4, far + 1e-4),
-        (5.0, 512.0, 5.0),
-    ] {
-        assert!(reach(x, y, z), "{x} {y} {z}");
-    }
-    for bad in [
-        -1.0,
-        far + 0.01,
-        9_000.0,
-        1e300,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-    ] {
-        assert!(!reach(bad, 60.0, 5.0), "{bad}");
-        assert!(!reach(5.0, 60.0, bad), "{bad}");
-    }
-    for bad in [-0.01, 512.01, 1e300, f64::NAN, f64::INFINITY] {
-        assert!(!reach(5.0, bad, 5.0), "{bad}");
-    }
-}
-
-#[test]
-fn a_moved_player_fits_where_there_is_room_except_for_rounding() {
-    let fits = |x, y, z| fit(&settings(), [x, y, z], spaces(flat_with(7, GROUND, 5)));
-    let ground = f64::from(GROUND);
-    // Exactly there, also in the air and above the world.
-    for y in [ground, ground + 0.4, 200.0] {
-        assert_eq!(fits(5.5, y, 5.5), Some([5.5, y, 5.5]));
-    }
-    // A little in the ground, in the wall to the east or west of it, and in both.
-    assert_eq!(fits(5.5, ground - 1e-4, 5.5), Some([5.5, ground, 5.5]));
-    let wall = |x: f64, y, expected| {
-        let [x, y, _] = fits(x, y, 5.5).unwrap();
-        assert_close([x, y, 0.0], [expected, ground, 0.0]);
-        let there = at(x, y, 5.5);
-        assert!(!is_inside_solid(there, flat_with(7, GROUND, 5)));
-    };
-    wall(6.7 + 1e-4, ground, 6.7);
-    wall(8.3 - 1e-4, ground, 8.3);
-    wall(6.7 + 1e-4, ground - 1e-4, 6.7);
-    // The edges of the world count too.
-    let [x, y, _] = fit(&settings(), [0.2999, -1e-4, 5.5], spaces(|_| false)).unwrap();
-    assert_close([x, y, 0.0], [0.3, 0.0, 0.0]);
-
-    // More than that is inside.
-    for (x, y) in [
-        (5.5, ground - 0.01),
-        (6.72, ground),
-        (7.5, ground),
-        (5.5, 3.0),
-    ] {
-        assert_eq!(fits(x, y, 5.5), None, "{x} {y}");
-    }
 }
 
 #[test]

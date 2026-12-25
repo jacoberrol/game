@@ -17,8 +17,8 @@ use game_core::position::BlockPos;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{
     BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS,
-    MAX_SERVER_MESSAGE_SIZE, MoveAnswer, MoveRefusal, PROTOCOL_VERSION, Positions, ServerMessage,
-    StorageClosed, StorageContents, Vector, Welcome, client_message, move_answer, server_message,
+    MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, ServerMessage, StorageClosed,
+    StorageContents, Vector, Welcome, client_message, server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -68,9 +68,6 @@ const MAX_POSITION: f64 = 10_000.0;
 /// Fastest possible movement, in blocks per second. More than the movement settings allow.
 const MAX_SPEED: f64 = 1_000.0;
 
-/// Why a player cannot be moved to land that the server or this client does not have.
-pub const LAND_MISSING: &str = "the land there is not loaded";
-
 /// What happened, in order.
 pub enum Event {
     /// A new game starts. Everything from an earlier connection is outdated.
@@ -88,12 +85,6 @@ pub enum Event {
     StorageContents(BlockPos, Inventory),
     /// The player can no longer use this storage.
     StorageClosed(BlockPos),
-    /// The server's answer to the request with this ID: where the player's feet are now, or why
-    /// they stay where they were.
-    MoveAnswer {
-        id: u64,
-        result: Result<[f64; 3], &'static str>,
-    },
     Disconnected {
         problem: Problem,
         /// How long until the next attempt, or `None` if there is none.
@@ -102,7 +93,6 @@ pub enum Event {
 }
 
 pub struct Joined {
-    pub player_id: u32,
     pub world: World,
     pub rules: BlockRules,
     pub inventory: Inventory,
@@ -110,7 +100,7 @@ pub struct Joined {
     /// Where the player looked when leaving.
     pub look: Look,
     pub clock: ServerClock,
-    /// Where to send the inputs and requests of this connection.
+    /// Where to send the inputs of this connection.
     pub outbound: UnboundedSender<client_message::Message>,
 }
 
@@ -402,7 +392,6 @@ fn read_welcome(
         return Err("a look direction".to_owned());
     }
     let joined = Joined {
-        player_id: welcome.player_id,
         rules: BlockRules::new(building, &world.catalog, &world.numbers),
         inventory: items.read(welcome.inventory.unwrap_or_default())?,
         world,
@@ -455,7 +444,6 @@ fn read_message(
             Ok(Event::ChangedBlocks(blocks.collect::<Result<_, _>>()?))
         }
         Message::Inventory(inventory) => Ok(Event::Inventory(items.read(inventory)?)),
-        Message::MoveAnswer(answer) => read_move_answer(answer),
         Message::StorageContents(StorageContents { position, contents }) => {
             let pos = read_block(position)?;
             let contents = items.read(contents.ok_or("a storage without contents")?)?;
@@ -508,20 +496,6 @@ fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String>
         others,
         clock: positions.clock.map(read_clock).transpose()?,
     }))
-}
-
-fn read_move_answer(answer: MoveAnswer) -> Result<Event, String> {
-    let result = match answer.result.ok_or("an answer without a result")? {
-        move_answer::Result::Position(position) => Ok(vector(Some(position), MAX_POSITION)?),
-        move_answer::Result::Refusal(refusal) => Err(match MoveRefusal::try_from(refusal) {
-            Ok(MoveRefusal::Outside) => "outside the world",
-            Ok(MoveRefusal::NotLoaded) => LAND_MISSING,
-            Ok(MoveRefusal::InBlock) => "inside a block",
-            Ok(MoveRefusal::Unspecified) | Err(_) => return Err("a refusal".to_owned()),
-        }),
-    };
-    let id = answer.id;
-    Ok(Event::MoveAnswer { id, result })
 }
 
 fn read_clock(clock: game_proto::Clock) -> Result<ServerClock, &'static str> {
@@ -777,43 +751,6 @@ mod tests {
         assert!(matches!(closed(position(2)), Ok(Event::StorageClosed(at)) if at == pos));
         assert!(closed(position(-2)).is_err());
         assert!(closed(None).is_err());
-    }
-
-    #[test]
-    fn answers_to_moves_are_checked() {
-        let read = |result| read_later(Message::MoveAnswer(MoveAnswer { id: 7, result }));
-        let read_refusal = |refusal| read(Some(move_answer::Result::Refusal(refusal)));
-        let there = |x| Some(move_answer::Result::Position(Vector { x, y: 2.0, z: 3.0 }));
-
-        for (answer, expected) in [
-            (read(there(1.0)), Ok([1.0, 2.0, 3.0])),
-            (
-                read_refusal(MoveRefusal::Outside.into()),
-                Err("outside the world"),
-            ),
-            (
-                read_refusal(MoveRefusal::NotLoaded.into()),
-                Err("the land there is not loaded"),
-            ),
-            (
-                read_refusal(MoveRefusal::InBlock.into()),
-                Err("inside a block"),
-            ),
-        ] {
-            let Ok(Event::MoveAnswer { id: 7, result }) = answer else {
-                panic!("the answer is valid");
-            };
-            assert_eq!(result, expected);
-        }
-        for bad in [
-            read(None),
-            read(there(f64::NAN)),
-            read(there(1e5)),
-            read_refusal(0),
-            read_refusal(99),
-        ] {
-            assert!(bad.is_err());
-        }
     }
 
     #[test]

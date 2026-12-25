@@ -11,18 +11,18 @@ use crate::block::BlockState;
 use crate::catalog::{AIR, Catalog, ItemNumbers};
 use crate::position::BlockPos;
 use crate::slope::{Role, Slope};
-use crate::{TICKS_PER_SECOND, WORLD_HEIGHT, WORLD_SIZE};
+use crate::{TICKS_PER_SECOND, WORLD_HEIGHT};
 
 const TICK: f64 = 1.0 / TICKS_PER_SECOND as f64;
 /// Just short of straight up.
 const MAX_PITCH: f64 = FRAC_PI_2 - 0.01;
 /// Space left to walls and ceilings, so that rounding never puts a player inside them.
 const GAP: f64 = 1e-6;
-/// Highest place to move a player to, in blocks. Well above the world, to fall from there.
-const MAX_MOVE_HEIGHT: f64 = 512.0;
-/// How far a place to move to can be inside something by rounding, in blocks. The camera has
-/// 32-bit numbers, which are less exact than this at the far end of the world.
-const ROUNDING: f64 = 0.001;
+/// Blocks per second.
+const FLY_SPEED: f64 = 10.0;
+const FAST_FLY_SPEED: f64 = 40.0;
+/// Highest place to fly to, in blocks. Well above the world.
+const MAX_FLY_HEIGHT: f64 = 512.0;
 /// How much the height of a slope can differ by rounding, in blocks.
 const SLOPE_ROUNDING: f64 = 1e-9;
 
@@ -253,6 +253,17 @@ pub struct Input {
     pub yaw: f64,
     /// Radians, growing upward.
     pub pitch: f64,
+    /// Flies instead of walking. The server allows it only in a solo game.
+    pub fly: Option<Flight>,
+}
+
+/// How to fly, besides going to the right and forward, where the player looks. The default stays
+/// in the air.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Flight {
+    /// Going straight up, from -1 to 1.
+    pub up: f64,
+    pub fast: bool,
 }
 
 impl Input {
@@ -268,6 +279,10 @@ impl Input {
             jump: self.jump,
             yaw: finite(self.yaw).rem_euclid(TAU),
             pitch: finite(self.pitch).clamp(-MAX_PITCH, MAX_PITCH),
+            fly: self.fly.map(|flight| Flight {
+                up: finite(flight.up).clamp(-1.0, 1.0),
+                ..flight
+            }),
         }
     }
 }
@@ -303,6 +318,14 @@ pub fn step(
     };
 
     let stuck = body.is_stuck() && !body.lift(1.0);
+    if let Some(flight) = input.fly {
+        return Player {
+            position: fly(settings, body.position, flight_way(input, flight), space),
+            // The player falls from a stand when the flight ends.
+            velocity: [0.0; 3],
+            on_ground: false,
+        };
+    }
     let [x, y, z] = body.position.map(|value| value.floor() as i32);
     let on_ladder = BlockPos::new(x, y, z).is_some_and(|feet| space(feet) == Space::Ladder);
     let top_fall_speed = if on_ladder {
@@ -343,6 +366,29 @@ pub fn step(
     }
 }
 
+/// How far a player flies in one tick, always at full speed.
+fn flight_way(input: Input, flight: Flight) -> [f64; 3] {
+    let (yaw_sin, yaw_cos) = input.yaw.sin_cos();
+    let (pitch_sin, pitch_cos) = input.pitch.sin_cos();
+    let ahead = input.forward * pitch_cos;
+    let way = [
+        input.right * yaw_cos + ahead * yaw_sin,
+        input.forward * pitch_sin + flight.up,
+        input.right * yaw_sin - ahead * yaw_cos,
+    ];
+    let length = way.iter().map(|part| part * part).sum::<f64>().sqrt();
+    let speed = if flight.fast {
+        FAST_FLY_SPEED
+    } else {
+        FLY_SPEED
+    };
+    if length > 0.0 {
+        way.map(|part| part / length * speed * TICK)
+    } else {
+        way
+    }
+}
+
 /// Moves a flying player up to this far, in blocks. Something solid stops them only in its own
 /// direction, so they slide along it, and up slopes. Inside something solid, they can only move
 /// out of it.
@@ -367,7 +413,7 @@ pub fn fly(
             body.slide(axis, way[axis] / steps);
         }
     }
-    body.position[Y] = body.position[Y].min(MAX_MOVE_HEIGHT);
+    body.position[Y] = body.position[Y].min(MAX_FLY_HEIGHT);
     body.position
 }
 
@@ -387,43 +433,6 @@ pub fn raise(settings: &Settings, player: Player, space: impl Fn(BlockPos) -> Sp
         position: body.position,
         ..player
     }
-}
-
-/// Whether a player can be moved to `position`, as far as the edges of the world go. False for
-/// numbers that are not finite.
-pub fn is_in_reach(settings: &Settings, position: [f64; 3]) -> bool {
-    let [x, y, z] = position;
-    let side = settings.width / 2.0 - ROUNDING;
-    let sides = side..=f64::from(WORLD_SIZE) - side;
-    sides.contains(&x) && sides.contains(&z) && (-ROUNDING..=MAX_MOVE_HEIGHT).contains(&y)
-}
-
-/// Where a player fits who is moved to `position`, which must be [in reach](is_in_reach), or
-/// `None` if that is inside something solid. Differs from `position` only to undo rounding.
-pub fn fit(
-    settings: &Settings,
-    position: [f64; 3],
-    space: impl Fn(BlockPos) -> Space,
-) -> Option<[f64; 3]> {
-    let mut body = Body {
-        settings,
-        position,
-        space,
-    };
-    if body.is_stuck() {
-        for axis in [X, Y, Z] {
-            let ((low, high), (down, up)) = (body.ends(axis), body.reach(axis));
-            // Feet touch the ground exactly.
-            let gap = if axis == Y { 0.0 } else { GAP };
-            if low.ceil() - low < ROUNDING {
-                body.position[axis] = low.ceil() + down + gap;
-            } else if high - high.floor() < ROUNDING {
-                body.position[axis] = high.floor() - up - GAP;
-            }
-        }
-    }
-    // On a slope, rounding sideways changes the height as well.
-    (!body.is_stuck() || body.lift(2.0 * ROUNDING)).then_some(body.position)
 }
 
 /// The box a player fills. It never enters a slope, so on one it stands on its highest edge.

@@ -18,10 +18,9 @@ use game_core::slope;
 use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
 use game_proto::{
-    BlockPosition, ChangedBlock, ChangedBlocks, ColumnPosition, Craft, DropColumns, Input,
-    ListedPlayer, MAX_CHANGED_BLOCKS, MoveAnswer, MoveItems, MoveRefusal, MoveTo, OtherPlayer,
-    Place, PlayerList, Positions, StorageClosed, StorageContents, TurnDoor, Vector, Welcome,
-    move_answer, server_message,
+    BlockPosition, ChangedBlock, ChangedBlocks, ColumnPosition, Craft, DropColumns, Flight, Input,
+    ListedPlayer, MAX_CHANGED_BLOCKS, MoveItems, OtherPlayer, Place, PlayerList, Positions,
+    StorageClosed, StorageContents, TurnDoor, Vector, Welcome, server_message,
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -83,7 +82,6 @@ pub struct Accepted {
 /// What a joined player asks the simulation for.
 pub enum PlayerRequest {
     Input(Input),
-    MoveTo(MoveTo),
     /// The content of a pong of the WebSocket.
     Pong(Bytes),
 }
@@ -144,7 +142,7 @@ struct Simulation {
     spaces: Spaces,
     world: World,
     clock: WorldClock,
-    /// Whether players may move to any free place at once.
+    /// Whether players can fly.
     solo: bool,
     /// What everyone uses instead of what they carry, in a solo game with every item.
     everything: Option<Inventory>,
@@ -281,7 +279,7 @@ impl Simulation {
 
         let left: Vec<_> = (self.players)
             .extract_if(.., |player| {
-                !player.receive(self.solo, self.steps) || player.pace.is_stuck(self.send_limit)
+                !player.receive(self.steps) || player.pace.is_stuck(self.send_limit)
             })
             .collect();
         for player in &left {
@@ -293,7 +291,6 @@ impl Simulation {
         }
 
         for index in 0..self.players.len() {
-            self.move_player(index);
             self.run_inputs(index);
         }
         self.close_storages();
@@ -336,40 +333,6 @@ impl Simulation {
         self.save();
     }
 
-    /// Does the move that a player asked for, if there is one and it is allowed.
-    fn move_player(&mut self, index: usize) {
-        let Some(MoveTo { id, position }) = self.players[index].move_to.take() else {
-            return;
-        };
-        let place = self.free_place(position);
-        let player = &mut self.players[index];
-        let result = match place {
-            Ok(place) => {
-                player.move_to_place(place);
-                move_answer::Result::Position(vector(place))
-            }
-            Err(refusal) => move_answer::Result::Refusal(refusal.into()),
-        };
-        player.move_answer = Some(MoveAnswer {
-            id,
-            result: Some(result),
-        });
-    }
-
-    /// Where a player can stand or fall who asks to be at `position`, or why that is not possible.
-    fn free_place(&self, position: Option<Vector>) -> Result<[f64; 3], MoveRefusal> {
-        let Vector { x, y, z } = position.ok_or(MoveRefusal::Outside)?;
-        let place = [x, y, z];
-        if !movement::is_in_reach(&self.movement, place) {
-            return Err(MoveRefusal::Outside);
-        }
-        if !has_land(&self.movement, &self.world, place) {
-            return Err(MoveRefusal::NotLoaded);
-        }
-        let space = |pos| self.spaces.space(pos, |pos| self.world.block(pos));
-        movement::fit(&self.movement, place, space).ok_or(MoveRefusal::InBlock)
-    }
-
     /// Runs as many of a player's inputs as real time allows.
     fn run_inputs(&mut self, index: usize) {
         let space = |pos| self.spaces.space(pos, |pos| self.world.block(pos));
@@ -381,11 +344,11 @@ impl Simulation {
         if player.allowance < MAX_ALLOWANCE {
             player.allowance += 1;
         } else if player.waiting.is_empty() && !player.arriving {
-            // Without inputs for this long, the player still falls. This uses up the step
+            // Without inputs for this long, the player still falls or flies. This uses up the step
             // that did not fit in the allowance.
             player.body = movement::step(&self.movement, player.body, player.look, space);
         }
-        while let Some((input, action)) = self.players[index].next_input() {
+        while let Some((input, action)) = self.players[index].next_input(self.solo) {
             // First, because the player chose it before moving.
             self.act(index, action);
             let space = |pos| self.spaces.space(pos, |pos| self.world.block(pos));
@@ -623,7 +586,6 @@ impl Simulation {
             return;
         }
         self.players[index].send_changed_blocks();
-        self.players[index].send_move_answer();
         if self.players[index].needs_inventory {
             let inventory = self.inventory_message(&self.players[index].inventory);
             let message = encode(server_message::Message::Inventory(inventory));
@@ -829,7 +791,7 @@ struct Player {
     body: movement::Player,
     /// The land here was not loaded yet, so it is not known whether the place is free.
     arriving: bool,
-    /// An input that only looks where the player looks.
+    /// An input that only looks where the player looks, and stays in the air while they fly.
     look: movement::Input,
     /// What the player digs, builds and crafts with.
     inventory: Inventory,
@@ -841,8 +803,6 @@ struct Player {
     requests: mpsc::Receiver<PlayerRequest>,
     /// Inputs that have not run yet, oldest first.
     waiting: VecDeque<Input>,
-    /// A move that the player asked for after all waiting inputs.
-    move_to: Option<MoveTo>,
     /// How many inputs may run now. It grows by one each step, so that nobody moves faster
     /// than real time.
     allowance: u32,
@@ -868,9 +828,6 @@ struct Player {
     needs_storage: bool,
     /// The storage that was closed for the player, who was not told yet.
     lost_storage: Option<BlockPos>,
-    /// What the player was not told yet about the last move. If moves follow each other faster
-    /// than answers can be sent, only the newest gets one.
-    move_answer: Option<MoveAnswer>,
 }
 
 struct Digging {
@@ -908,7 +865,6 @@ impl Player {
             digging: None,
             requests,
             waiting: VecDeque::new(),
-            move_to: None,
             allowance: 0,
             last_input: 0,
             outbound,
@@ -923,7 +879,6 @@ impl Player {
             open_storage: None,
             needs_storage: false,
             lost_storage: None,
-            move_answer: None,
         }
     }
 
@@ -945,36 +900,12 @@ impl Player {
         }
     }
 
-    /// Puts the player somewhere else, standing still. The inputs from before no longer count.
-    fn move_to_place(&mut self, position: [f64; 3]) {
-        self.body = movement::Player {
-            position,
-            velocity: [0.0; 3],
-            on_ground: false,
-        };
-        self.digging = None;
-        if let Some(last) = self.waiting.back() {
-            self.last_input = last.number;
-        }
-        self.waiting.clear();
-        // The player sends nothing until the answer arrives. With steps left over from before,
-        // the server would let them fall in that time, and their prediction would be wrong.
-        self.allowance = 0;
-    }
-
-    /// Takes in new requests, up to the next move. Returns false if the player left.
-    fn receive(&mut self, may_move: bool, step: u64) -> bool {
+    /// Takes in new requests. Returns false if the player left.
+    fn receive(&mut self, step: u64) -> bool {
         // Limited, because a player could send faster than this loop reads.
         for _ in 0..REQUEST_QUEUE {
             match self.requests.try_recv() {
                 Ok(PlayerRequest::Input(input)) => self.waiting.push_back(input),
-                Ok(PlayerRequest::MoveTo(to)) if may_move => {
-                    self.move_to = Some(to);
-                    // What follows is for the new place.
-                    break;
-                }
-                // On a shared server, nobody can.
-                Ok(PlayerRequest::MoveTo(_)) => {}
                 Ok(PlayerRequest::Pong(content)) => self.pace.pong(&content, step),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return false,
@@ -984,7 +915,7 @@ impl Player {
     }
 
     /// Takes the next input that may run now, and looks where it looks.
-    fn next_input(&mut self) -> Option<(movement::Input, Option<Action>)> {
+    fn next_input(&mut self, may_fly: bool) -> Option<(movement::Input, Option<Action>)> {
         if self.allowance == 0 {
             return None;
         }
@@ -998,9 +929,14 @@ impl Player {
             jump: input.jump,
             yaw: input.yaw,
             pitch: input.pitch,
+            fly: (input.fly.filter(|_| may_fly))
+                .map(|Flight { up, fast }| movement::Flight { up, fast }),
         }
         .limited();
-        self.look = look(input.yaw, input.pitch);
+        self.look = movement::Input {
+            fly: input.fly.map(|_| movement::Flight::default()),
+            ..look(input.yaw, input.pitch)
+        };
         Some((input, action))
     }
 
@@ -1024,7 +960,6 @@ impl Player {
             + usize::from(self.needs_inventory)
             + usize::from(self.needs_storage && self.open_storage.is_some())
             + usize::from(self.lost_storage.is_some())
-            + usize::from(self.move_answer.is_some())
     }
 
     /// Sends the blocks that changed, as far as the queue has room.
@@ -1059,15 +994,6 @@ impl Player {
             });
             if self.outbound.try_send(encode(message)).is_ok() {
                 self.lost_storage = None;
-            }
-        }
-    }
-
-    fn send_move_answer(&mut self) {
-        if let Some(answer) = self.move_answer {
-            let message = encode(server_message::Message::MoveAnswer(answer));
-            if self.outbound.try_send(message).is_ok() {
-                self.move_answer = None;
             }
         }
     }
@@ -1211,6 +1137,7 @@ mod tests {
         yaw: 0.0,
         pitch: 0.0,
         action: None,
+        fly: None,
     };
 
     struct Game {
@@ -1240,19 +1167,11 @@ mod tests {
         storage: Option<(BlockPos, HashMap<u32, u32>)>,
         /// How often the server closed one.
         lost_storages: u32,
-        move_answers: Vec<MoveAnswer>,
     }
 
     impl Game {
         fn start() -> Self {
             Self::with(Config::default())
-        }
-
-        fn solo() -> Self {
-            Self::with(Config {
-                solo: true,
-                ..Config::default()
-            })
         }
 
         /// Starts a game with the world at `path`.
@@ -1337,7 +1256,6 @@ mod tests {
                 inventory,
                 storage: None,
                 lost_storages: 0,
-                move_answers: Vec::new(),
             }
         }
 
@@ -1369,11 +1287,6 @@ mod tests {
             let number = self.last_number;
             let input = Input { number, ..input };
             (self.requests.try_send(PlayerRequest::Input(input))).unwrap();
-        }
-
-        fn ask_to_move(&mut self, id: u64, position: Option<Vector>) {
-            let request = PlayerRequest::MoveTo(MoveTo { id, position });
-            self.requests.try_send(request).unwrap();
         }
 
         fn read(&mut self) {
@@ -1421,7 +1334,6 @@ mod tests {
                         }
                     }
                     Message::Inventory(inventory) => self.inventory = inventory.items,
-                    Message::MoveAnswer(answer) => self.move_answers.push(answer),
                     Message::StorageContents(StorageContents { position, contents }) => {
                         let pos = block_pos(position.unwrap()).unwrap();
                         self.storage = Some((pos, contents.unwrap().items));
@@ -2726,339 +2638,109 @@ mod tests {
         }
     }
 
-    /// A place on the ground, 40 blocks to the east of the spawn, and the block below.
-    fn elsewhere(game: &Game) -> ([f64; 3], BlockPos) {
-        let ground = beside(ground(game), 40, 0, 0);
-        let height = (1..WORLD_HEIGHT as i32)
-            .rev()
-            .find(|&y| {
-                let pos = BlockPos::new(ground.x() as i32, y, ground.z() as i32).unwrap();
-                (game.simulation.spaces).is_solid(game.simulation.world.block(pos))
-            })
-            .unwrap();
-        let below = BlockPos::new(ground.x() as i32, height, ground.z() as i32).unwrap();
-        let [x, y, z] = [below.x(), below.y(), below.z()].map(f64::from);
-        ([x + 0.5, y + 1.0, z + 0.5], below)
-    }
-
-    fn moved_to(id: u64, position: [f64; 3]) -> MoveAnswer {
-        MoveAnswer {
-            id,
-            result: Some(move_answer::Result::Position(vector(position))),
-        }
+    fn fly(up: f64) -> Option<Flight> {
+        Some(Flight { up, fast: false })
     }
 
     #[test]
-    fn a_solo_player_moves_at_once_and_stands_still_and_that_is_saved() {
+    fn nobody_flies_on_a_shared_server() {
+        let mut game = Game::start();
+        let (mut ann, mut ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        game.load(&mut ben);
+        for client in [&ann, &ben] {
+            game.player(client).allowance = 0;
+            game.player(client).body.position[1] += 5.0;
+        }
+        let start = game.player(&ann).body.position;
+        let mut both_do = |input, fly| {
+            ann.send(Input { fly, ..input });
+            ben.send(input);
+            game.simulation.step();
+            let [ann, ben] = [&ann, &ben].map(|client| game.player(client).body);
+            assert_eq!(ann, ben, "{fly:?}");
+        };
+        let fast = Some(Flight {
+            up: 1.0,
+            fast: true,
+        });
+        for fly in [fly(0.0), fly(1.0), fly(-1.0), fly(f64::NAN), fast] {
+            (0..10).for_each(|_| both_do(NORTH_EAST, fly));
+            both_do(DOWN, fly);
+        }
+        // Nor by sending nothing after that.
+        both_do(NORTH_EAST, fast);
+        (0..2 * MAX_ALLOWANCE).for_each(|_| game.simulation.step());
+        let [ann, ben] = [&ann, &ben].map(|client| game.player(client).body);
+        assert_eq!(ann, ben);
+        assert!(ann.position[1] < start[1]);
+    }
+
+    #[test]
+    fn a_flying_player_builds_and_stays_in_the_air_until_they_leave() {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
         let mut game = Game::with(Config {
             world: Some(WorldFile::open(&path, None).unwrap()),
             solo: true,
+            everything: true,
             ..Config::default()
         });
         let mut client = game.join("Ann");
         game.load(&mut client);
-        let (there, below) = elsewhere(&game);
-        let above = [there[0], there[1] + 20.0, there[2]];
-        game.player(&client).body.velocity = [1.0, -30.0, 2.0];
-
-        client.ask_to_move(7, Some(vector(above)));
-        game.simulation.step();
-
-        client.read();
-        assert_eq!(client.move_answers, [moved_to(7, above)]);
-        let body = game.player(&client).body;
-        assert_eq!((body.position[0], body.position[2]), (above[0], above[2]));
-        // One step of falling from a stand at most.
-        assert!(body.velocity[1] > -3.0, "{body:?}");
-        assert!(above[1] - body.position[1] < 0.2, "{body:?}");
-
-        // Digging starts from nothing, also at a block that was half done.
-        client.ask_to_move(8, Some(vector(there)));
-        game.simulation.step();
-        let digs = Input {
-            action: dig(below),
+        let ground = ground(&game);
+        let up = Input {
+            fly: fly(1.0),
             ..DOWN
         };
-        assert!(!game.act(&mut client, digs, below));
-        assert!(game.player(&client).digging.is_some());
-        client.ask_to_move(9, Some(vector(there)));
-        game.simulation.step();
-        assert!(game.player(&client).digging.is_none());
-        game.dig_down(&mut client, below);
-        assert_eq!(game.block(below), AIR);
-        client.read();
-        assert_eq!(client.move_answers.len(), 3);
+        // Half a block for each.
+        for _ in 0..41 {
+            client.send(up);
+            game.simulation.step();
+        }
+        let [glass, door] = ["glass", "door"].map(|id| game.number(id));
+        // The feet are in the middle of this place.
+        let feet = beside(ground, 0, 21, 0);
+        let height = f64::from(feet.y()) + 0.5;
+        assert_eq!(game.player(&client).body.position[1], height);
+        game.simulation.change_block(beside(feet, 0, -1, 0), glass);
 
-        let left = game.player(&client).state();
-        assert_eq!(left.position[0], there[0]);
+        let stay = |action| Input {
+            action,
+            fly: fly(0.0),
+            ..DOWN
+        };
+        assert!(!game.act(&mut client, stay(place(glass, feet)), feet));
+        // Once they are above it.
+        client.send(up);
+        game.simulation.step();
+        assert!(game.act(&mut client, stay(place(glass, feet)), feet));
+        while !game.act(&mut client, stay(dig(feet)), feet) {}
+        let ahead = beside(feet, 1, 0, 0);
+        game.simulation.change_block(ahead, door);
+        let action = turn(ahead, true);
+        let look = Input {
+            yaw: std::f64::consts::FRAC_PI_2,
+            pitch: -1.15,
+            ..stay(action)
+        };
+        assert!(game.act(&mut client, look, ahead));
+
+        // Also without inputs, such as while the client waits for land.
+        (0..3 * MAX_ALLOWANCE).for_each(|_| game.simulation.step());
+        let place_left = game.player(&client).body.position;
+        assert_eq!(place_left[1], height + 0.5);
+
         game.simulation.stop().unwrap();
         let mut game = Game::open(&path);
-        assert_eq!(game.join("Ann").spawn, left.position);
-    }
-
-    #[test]
-    fn a_move_is_refused_with_the_reason_and_changes_nothing() {
-        let mut game = Game::solo();
         let mut client = game.join("Ann");
+        assert_eq!(client.spawn, place_left);
         game.load(&mut client);
-        let (there, _) = elsewhere(&game);
-        let [x, y, z] = there;
-        let before = game.player(&client).body;
-        let blocks = f64::from(game_core::CHUNK_SIZE);
-        let edge = f64::from(game_core::WORLD_SIZE);
-
-        let mut tries = vec![
-            (None, MoveRefusal::Outside),
-            (Some([x, y - 1.0, z]), MoveRefusal::InBlock),
-            (Some([x, y - 0.5, z]), MoveRefusal::InBlock),
-            // Only the head would be in the block above.
-            (Some([x, y - 2.0, z]), MoveRefusal::InBlock),
-            (Some([x + 30.0 * blocks, 100.0, z]), MoveRefusal::NotLoaded),
-            (Some([x, 600.0, z]), MoveRefusal::Outside),
-            (Some([x, -1.0, z]), MoveRefusal::Outside),
-            (Some([-5.0, 100.0, z]), MoveRefusal::Outside),
-            (Some([x, 100.0, edge + 5.0]), MoveRefusal::Outside),
-        ];
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300] {
-            for axis in 0..3 {
-                let mut place = there;
-                place[axis] = bad;
-                tries.push((Some(place), MoveRefusal::Outside));
-            }
-        }
-        for (index, (place, refusal)) in tries.into_iter().enumerate() {
-            let id = index as u64;
-            client.ask_to_move(id, place.map(vector));
-            game.simulation.step();
-            client.read();
-            let result = Some(move_answer::Result::Refusal(refusal.into()));
-            let expected = MoveAnswer { id, result };
-            assert_eq!(client.move_answers.pop(), Some(expected), "{place:?}");
-            assert_eq!(game.player(&client).body.position, before.position);
-        }
-
-        // A refusal ends nothing that the player does.
-        client.send(NORTH_EAST);
-        client.ask_to_move(99, None);
-        client.send(NORTH_EAST);
-        for last_input in [1, 2] {
-            game.simulation.step();
-            assert_eq!(game.player(&client).last_input, last_input);
-        }
-        assert_ne!(game.player(&client).body.position, before.position);
-    }
-
-    #[test]
-    fn a_shared_server_ignores_moves() {
-        let mut game = Game::start();
-        let mut client = game.join("Ann");
-        game.load(&mut client);
-        let (there, _) = elsewhere(&game);
-        let before = game.player(&client).body.position;
-
-        client.ask_to_move(1, Some(vector(there)));
-        client.ask_to_move(2, None);
-        for _ in 0..10 {
-            game.simulation.step();
-            client.read();
-        }
-
-        assert_eq!(game.player(&client).body.position, before);
-        assert_eq!(client.move_answers, []);
-        // The player goes on as if nothing had been asked.
-        client.ask_to_move(3, Some(vector(there)));
-        client.send(NORTH_EAST);
-        game.simulation.step();
-        assert_eq!(game.player(&client).last_input, 1);
-        let walked = game.player(&client).body.position;
-        assert_ne!(walked, before);
-        assert!((walked[0] - before[0]).abs() < 1.0);
-    }
-
-    #[test]
-    fn a_move_is_not_lost_among_skipped_inputs() {
-        let mut game = Game::solo();
-        let mut client = game.join("Ann");
-        game.load(&mut client);
-        let (there, _) = elsewhere(&game);
-        let above = [there[0], there[1] + 20.0, there[2]];
-        game.player(&client).allowance = 0;
-
-        (0..20).for_each(|_| client.send(NORTH_EAST));
-        client.ask_to_move(1, Some(vector(above)));
-        game.simulation.step();
-        client.read();
-
-        assert_eq!(client.move_answers, [moved_to(1, above)]);
-        // None of the inputs from before moves the player at the new place.
-        let player = game.player(&client);
-        assert_eq!((player.last_input, player.waiting.len()), (20, 0));
-        let [x, _, z] = player.body.position;
-        assert_eq!((x, z), (above[0], above[2]));
-
-        // Those that come after a move wait for it, however many there are.
-        client.ask_to_move(2, Some(vector(there)));
-        (0..20).for_each(|_| client.send(NORTH_EAST));
-        game.simulation.step();
-        assert_eq!(game.player(&client).body.position, there);
-        assert_eq!(game.player(&client).last_input, 20);
-        game.simulation.step();
-        client.read();
-        assert_eq!(client.move_answers.len(), 2);
-        assert!(game.player(&client).last_input > 20);
-        assert_ne!(game.player(&client).body.position, there);
-    }
-
-    /// Moves a player with this allowance high into the air, and returns the state there.
-    fn move_into_the_air(game: &mut Game, client: &mut Client, allowance: u32) -> movement::Player {
-        let ([x, y, z], _) = elsewhere(game);
-        let above = [x, y + 40.0, z];
-        game.player(client).allowance = allowance;
-        client.ask_to_move(1, Some(vector(above)));
-        game.simulation.step();
-        client.read();
-        assert_eq!(client.move_answers.pop(), Some(moved_to(1, above)));
-        movement::Player {
-            position: above,
-            velocity: [0.0; 3],
-            on_ground: false,
-        }
-    }
-
-    /// The state after some more inputs like `NORTH_EAST`, as the client predicts it.
-    fn predict(game: &Game, body: movement::Player, inputs: u32) -> movement::Player {
-        let input = movement::Input {
-            right: NORTH_EAST.right,
-            forward: NORTH_EAST.forward,
-            jump: NORTH_EAST.jump,
-            yaw: NORTH_EAST.yaw,
-            pitch: NORTH_EAST.pitch,
-        };
-        let Simulation {
-            movement,
-            spaces,
-            world,
-            ..
-        } = &game.simulation;
-        (0..inputs).fold(body, |body, _| {
-            movement::step(movement, body, input, |pos| {
-                spaces.space(pos, |pos| world.block(pos))
-            })
-        })
-    }
-
-    #[test]
-    fn a_player_moved_into_the_air_falls_only_after_a_while_without_inputs() {
-        let mut game = Game::solo();
-        let mut client = game.join("Ann");
-        game.load(&mut client);
-        for allowance in 0..=MAX_ALLOWANCE {
-            let start = move_into_the_air(&mut game, &mut client, allowance);
-            assert_eq!(game.player(&client).body, start, "{allowance}");
-            // The answer and the first input are on the way for up to half a second.
-            for _ in 1..MAX_ALLOWANCE {
-                game.simulation.step();
-                assert_eq!(game.player(&client).body, start, "{allowance}");
-            }
-            // Nobody stays up there by sending nothing.
-            for steps in 1..=20 {
-                game.simulation.step();
-                let fallen = start.position[1] - game.player(&client).body.position[1];
-                assert!(fallen > 0.02 * f64::from(steps), "{fallen} in {steps}");
-            }
-            // Makes room for the next answer.
-            client.read();
-        }
-    }
-
-    #[test]
-    fn a_move_gives_no_extra_steps() {
-        let mut game = Game::solo();
-        let mut client = game.join("Ann");
-        game.load(&mut client);
-        let start = move_into_the_air(&mut game, &mut client, MAX_ALLOWANCE);
-
-        for steps in 1..=10 {
-            (0..5).for_each(|_| client.send(NORTH_EAST));
-            game.simulation.step();
-            // The step of the move counts too.
-            let expected = predict(&game, start, steps + 1);
-            assert_eq!(game.player(&client).body, expected, "{steps}");
-        }
-    }
-
-    #[test]
-    fn uneven_inputs_after_a_move_all_run_at_once() {
-        let mut game = Game::solo();
-        let mut client = game.join("Ann");
-        game.load(&mut client);
-        // How many arrive in each step after the move. In total, never more than there were steps
-        // since the answer, plus one.
-        for arrivals in [
-            vec![1; 15],
-            vec![2, 0, 1, 2, 0, 1, 1],
-            vec![0, 0, 3, 0, 0, 0, 4, 1, 0, 2, 1],
-            vec![0, 1, 0, 0, 0, 0, 5, 1, 1, 0, 2, 1],
-            vec![0, 0, 0, 0, 0, 0, 0, 0, 9, 1, 1],
-        ] {
-            for allowance in 0..=MAX_ALLOWANCE {
-                let start = move_into_the_air(&mut game, &mut client, allowance);
-                let mut sent = 0;
-                for &count in &arrivals {
-                    (0..count).for_each(|_| client.send(NORTH_EAST));
-                    sent += count;
-                    game.simulation.step();
-                    let expected = predict(&game, start, sent);
-                    let player = game.player(&client);
-                    assert_eq!(player.last_input, client.last_number, "{arrivals:?}");
-                    assert_eq!(player.body, expected, "{allowance} {arrivals:?}");
-                    client.read();
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_answer_to_a_move_waits_for_room_and_comes_before_the_new_position() {
-        let mut game = Game::solo();
-        let mut client = game.join("Ann");
-        game.load(&mut client);
-        let (there, _) = elsewhere(&game);
-        for _ in 0..3 * OUTBOUND_QUEUE as u64 * STEPS_PER_POSITIONS {
-            game.simulation.step();
-        }
-        assert_eq!(client.messages.len(), OUTBOUND_QUEUE);
-
-        client.ask_to_move(1, Some(vector(there)));
-        game.simulation.step();
-        // The network can make room at any moment, and then this keeps positions back.
-        assert!(game.player(&client).lacks_changes());
-        let mut answered = false;
-        for _ in 0..200 {
-            game.simulation.step();
-            let bytes = client.messages.try_recv().unwrap();
-            match ServerMessage::decode(bytes.into_data())
-                .unwrap()
-                .message
-                .unwrap()
-            {
-                Message::MoveAnswer(answer) => {
-                    assert_eq!(answer, moved_to(1, there));
-                    answered = true;
-                }
-                Message::Positions(positions) => {
-                    let is_there = positions.position == Some(vector(there));
-                    assert_eq!(is_there, answered);
-                    if is_there {
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
-        panic!("no position after the move");
+        (0..40).for_each(|_| game.run(&mut client, None));
+        // On the glass below.
+        let body = game.player(&client).body;
+        assert!(body.on_ground, "{body:?}");
+        assert_eq!(body.position[1], f64::from(feet.y()));
     }
 
     #[test]

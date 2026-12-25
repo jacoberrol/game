@@ -367,7 +367,8 @@ async fn a_connection_that_goes_silent_is_noticed_and_joined_again() {
         names.filter(|name| *name == "Ann").count() == 1
     })
     .await;
-    let own_id = ann.game.as_ref().unwrap().player_id;
+    let mut names = ann.game.as_ref().unwrap().names.iter();
+    let own_id = *names.find(|(_, name)| *name == "Ann").unwrap().0;
     play_until(&mut ben, "the new Ann", |ben| {
         ben.game.as_ref().unwrap().names.contains_key(&own_id)
     })

@@ -73,6 +73,7 @@ impl Walker {
             yaw: self.yaw,
             pitch: 0.0,
             action: None,
+            fly: None,
         }
     }
 }

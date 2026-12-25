@@ -14,8 +14,8 @@ You have every item without limit there, to try crafting and building at once. W
 `cargo solo --people 12` adds people who walk around near you, up to 20, for testing graphics.
 
 In a solo game, F starts and stops flying. Fly with W, A, S and D, go up with space and down with
-Shift, and faster with Control. Blocks and closed doors stop you like on foot. Press F again to go
-on from where you are.
+Shift, and faster with Control. Blocks and closed doors stop you like on foot, and you can dig, build
+and open everything as usual. Press F again to fall from where you are.
 
 T goes on to the next sunrise, midday, sunset or midnight, also only in a solo game. Time then goes
 on normally, and the top left says for a moment which one it is.

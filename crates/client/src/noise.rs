@@ -415,6 +415,7 @@ pub mod tests {
         jump: false,
         yaw: 0.0,
         pitch: 0.0,
+        fly: None,
     };
     const WALK: Input = Input {
         right: 1.0,
