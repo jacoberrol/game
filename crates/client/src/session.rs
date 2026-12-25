@@ -44,6 +44,8 @@ pub struct Session {
     clock: Clock,
     /// The current game, or the last one after losing the connection.
     game: Option<Game>,
+    /// The server is that of a solo game where players have every item without limit.
+    everything: bool,
     /// Where to look at the start of the first game, until it is taken.
     first_look: Option<network::Look>,
     /// The player's newest position along x and z.
@@ -147,14 +149,16 @@ pub struct Message {
 }
 
 impl Session {
-    /// Starts to connect.
-    pub fn new(url: String, name: String) -> std::io::Result<Self> {
+    /// Starts to connect. `everything` says that the server gives every item without limit, as
+    /// only one in this program can.
+    pub fn new(url: String, name: String, everything: bool) -> std::io::Result<Self> {
         Ok(Self {
             events: network::start(url.clone(), name)?,
             url,
             status: Status::Connecting,
             clock: Clock::new(Instant::now()),
             game: None,
+            everything,
             first_look: None,
             position: watch::Sender::new(None),
         })
@@ -217,7 +221,10 @@ impl Session {
 
     fn handle(&mut self, event: Event) -> Option<Vec<Material>> {
         match event {
-            Event::Joined(joined) => {
+            Event::Joined(mut joined) => {
+                if self.everything {
+                    joined.inventory = Inventory::endless(&joined.world.catalog);
+                }
                 if self.game.is_none() {
                     self.first_look = Some(joined.look);
                 }
@@ -608,6 +615,10 @@ impl Game {
             noise::material(&self.catalog, &self.numbers, ground)
         };
         (self.noises).moved(&before, self.prediction.body(), material);
+        if matches!(action, Some(Action::Craft(_))) && self.inventory.is_endless() {
+            // The server has no news about it.
+            self.noises.picked_up();
+        }
         let expected = match action {
             Some(Action::Craft(Craft { recipe, .. })) => {
                 let recipe = self.catalog.recipes().get(recipe as usize);
@@ -809,7 +820,7 @@ mod tests {
     }
 
     fn join(address: SocketAddr, name: &str) -> Session {
-        Session::new(format!("ws://{address}/play"), name.to_owned()).unwrap()
+        Session::new(format!("ws://{address}/play"), name.to_owned(), false).unwrap()
     }
 
     /// Runs the session as the window does, until `done`.
@@ -1027,10 +1038,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn people_walk_around_in_a_solo_world() {
-        let solo = Solo::start(None, None, ClockOptions::default()).unwrap();
+        let solo = Solo::start(None, None, ClockOptions::default(), false).unwrap();
         let url = solo.url.clone();
         // One of the names that they would use.
-        let mut session = Session::new(url.clone(), " Fern ".to_owned()).unwrap();
+        let mut session = Session::new(url.clone(), " Fern ".to_owned(), false).unwrap();
         crate::strollers::start(url, session.position(), " Fern ", 3).unwrap();
 
         let positions = |session: &Session| -> HashMap<String, Vec3> {
@@ -1111,8 +1122,8 @@ mod tests {
         };
         tokio::spawn(game_server::serve(listener, config));
         let mut online = join(address, "online");
-        let world = Solo::start(None, Some(SEED), ClockOptions::default()).unwrap();
-        let mut solo = Session::new(world.url.clone(), "solo".to_owned()).unwrap();
+        let world = Solo::start(None, Some(SEED), ClockOptions::default(), false).unwrap();
+        let mut solo = Session::new(world.url.clone(), "solo".to_owned(), false).unwrap();
 
         play_until(&mut online, "land", can_walk).await;
         play_until(&mut solo, "land in the solo world", can_walk).await;
@@ -1227,9 +1238,9 @@ mod tests {
             year_length: None,
             start_date: Some(start_date),
         };
-        let solo = Solo::start(None, None, options).unwrap();
+        let solo = Solo::start(None, None, options, false).unwrap();
         let url = solo.url.clone();
-        let mut session = Session::new(url, "solo".to_owned()).unwrap();
+        let mut session = Session::new(url, "solo".to_owned(), false).unwrap();
         play_until(&mut session, "the welcome", |session| {
             session.game.is_some()
         })
@@ -1669,9 +1680,59 @@ mod tests {
         stop().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_solo_player_builds_with_everything() {
+        let solo = Solo::start(None, None, ClockOptions::default(), true).unwrap();
+        let mut session = Session::new(solo.url.clone(), "Ann".to_owned(), true).unwrap();
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+        let down = Input {
+            pitch: -1.5,
+            ..Input::default()
+        };
+        let game = session.game.as_mut().unwrap();
+        assert!(game.inventory.is_endless());
+        // It can be heard, although nothing changes.
+        game.take_noises();
+        let craft = Some(Craft {
+            recipe: 0,
+            times: 1,
+        });
+        let hands = Hands {
+            craft,
+            ..Hands::default()
+        };
+        game.tick(true, down, hands);
+        let heard = game.take_noises();
+        assert!(heard.contains(&Noise::own(Sound::PickUp)));
+
+        let eye = session.eyes(Instant::now()).unwrap().as_dvec3();
+        let game = session.game.as_ref().unwrap();
+        let ahead = Input {
+            pitch: -0.5,
+            ..down
+        };
+        let target = game.target(eye, ahead.yaw, ahead.pitch).unwrap();
+        let there = target.in_front().unwrap();
+        let is = |id: Option<&str>| {
+            let block = id.map_or(AIR, |id| game.numbers.number(id).unwrap());
+            move |session: &Session| {
+                session.game.as_ref().unwrap().terrain.block(there) == Some(block)
+            }
+        };
+        let (is_gone, is_placed) = (is(None), is(Some("glass")));
+        let place = Hands {
+            place: game.numbers.number("glass"),
+            ..Hands::default()
+        };
+        hold(&mut session, ahead, place, is_placed).await;
+        hold(&mut session, ahead, DIG, is_gone).await;
+        assert!(session.game.as_ref().unwrap().inventory.is_endless());
+    }
+
     /// Joins a solo world, with the usual delay in between.
     async fn join_solo() -> (Solo, Session) {
-        let solo = Solo::start(None, None, ClockOptions::default()).unwrap();
+        let solo = Solo::start(None, None, ClockOptions::default(), false).unwrap();
         let server = solo.url.strip_prefix("ws://").unwrap();
         let server = server.strip_suffix("/play").unwrap().parse().unwrap();
         let (listener, address) = listen().await;

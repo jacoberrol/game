@@ -16,15 +16,36 @@ pub struct Inventory {
     /// Only above the limit if it was when loaded.
     total: u32,
     limit: u32,
+    is_endless: bool,
 }
 
 impl Inventory {
+    /// The count of each item in an [endless](Self::endless) inventory, and of all together.
+    pub const ENDLESS: u32 = u32::MAX;
+
+    /// Every item that is not retired, without limit. Nothing in it is ever used up, and what is
+    /// added disappears.
+    pub fn endless(catalog: &Catalog) -> Self {
+        let items = catalog.items().iter().filter(|item| !item.retired);
+        Self {
+            counts: (items.map(|item| (item.id.clone(), Self::ENDLESS))).collect(),
+            total: Self::ENDLESS,
+            limit: Self::ENDLESS,
+            is_endless: true,
+        }
+    }
+
+    pub fn is_endless(&self) -> bool {
+        self.is_endless
+    }
+
     /// An empty inventory that can hold `limit` items.
     pub fn new(limit: u32) -> Self {
         Self {
             counts: BTreeMap::new(),
             total: 0,
             limit,
+            is_endless: false,
         }
     }
 
@@ -69,6 +90,9 @@ impl Inventory {
 
     /// How many more items fit.
     pub fn room(&self) -> u32 {
+        if self.is_endless {
+            return Self::ENDLESS;
+        }
         self.limit.saturating_sub(self.total)
     }
 
@@ -115,10 +139,14 @@ impl Inventory {
         self.exchange(&inputs, &output)
     }
 
-    /// The most times that a recipe can be crafted at once, or `None` if it cannot.
+    /// The most times that a recipe can be crafted at once, or `None` if it cannot. That is once
+    /// in an endless inventory, where more makes no difference.
     pub fn most_crafts(&self, catalog: &Catalog, recipe: &Recipe) -> Option<NonZeroU32> {
         if !catalog.is_craftable(recipe) {
             return None;
+        }
+        if self.is_endless {
+            return Some(NonZeroU32::MIN);
         }
         let inputs = || recipe.inputs.iter();
         let by_inputs = inputs().map(|(item, count)| self.count(item) / count.get());
@@ -154,6 +182,12 @@ impl Inventory {
     }
 
     fn exchange(&mut self, take: &ItemCounts, add: &ItemCounts) -> Result<(), InventoryError> {
+        if self.is_endless {
+            let missing = take.keys().find(|item| !self.counts.contains_key(*item));
+            return missing.map_or(Ok(()), |item| {
+                Err(InventoryError::Missing { item: item.clone() })
+            });
+        }
         // Changing a copy leaves everything as it was after an error.
         let mut new = self.clone();
         for (item, count) in take {

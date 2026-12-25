@@ -73,6 +73,10 @@ struct Args {
     /// Number a new solo world is generated from [default: 1]
     #[arg(long, requires = "solo")]
     seed: Option<u64>,
+    /// Play with the rules of a shared server: gather what you build with. Without this, you have
+    /// every item, and what you carry in a saved world is kept for later
+    #[arg(long, requires = "solo")]
+    normal: bool,
     /// Let people walk around in the solo world, up to 20, for testing the graphics
     #[arg(long, value_name = "N", requires = "solo",
         value_parser = clap::value_parser!(u8).range(1..=i64::from(strollers::MAX_COUNT)))]
@@ -116,13 +120,15 @@ fn main() -> ExitCode {
 }
 
 fn play(args: Args) -> Result<(), Box<dyn Error>> {
+    let everything = args.solo && !args.normal;
     let solo = if args.solo {
-        Some(Solo::start(args.world.as_deref(), args.seed, args.clock)?)
+        let world = args.world.as_deref();
+        Some(Solo::start(world, args.seed, args.clock, everything)?)
     } else {
         None
     };
     let server = solo.as_ref().map_or(args.server, |solo| solo.url.clone());
-    let session = Session::new(server.clone(), args.name.clone())?;
+    let session = Session::new(server.clone(), args.name.clone(), everything)?;
     if let Some(count) = args.people {
         strollers::start(server, session.position(), &args.name, count)?;
     }

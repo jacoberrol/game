@@ -340,8 +340,20 @@ fn fade(painter: &Painter, end: f32, inward: f32, area: Rect) {
 }
 
 pub fn total_text(inventory: &Inventory) -> String {
+    if inventory.is_endless() {
+        return "Every item, without limit".to_owned();
+    }
     let [total, limit] = [inventory.total(), inventory.limit()].map(thousands);
     format!("{total} / {limit} items")
+}
+
+/// A count of items, or a sign for no end.
+pub fn amount(count: u32) -> String {
+    if count == Inventory::ENDLESS {
+        "∞".to_owned()
+    } else {
+        thousands(count)
+    }
 }
 
 /// `1234567` becomes `1,234,567`.
@@ -369,7 +381,7 @@ fn draw_carried(ui: &mut Ui, area: Rect, menu: &Menu) {
             let (_, row) = ui.allocate_space(vec2(ui.available_width(), 34.0));
             let picture = Align2::LEFT_CENTER.anchor_size(row.left_center(), Vec2::splat(28.0));
             show_picture(ui.painter(), menu.texture, slot, picture, 1.0);
-            let (count, style) = (thousands(slot.count), strong(16.0));
+            let (count, style) = (amount(slot.count), strong(16.0));
             let count_at = row.right() - width(ui.painter(), &count, style) - 2.0;
             let at = pos2(count_at, row.center().y);
             write(ui.painter(), at, &count, style, f32::INFINITY);
@@ -399,7 +411,7 @@ fn draw_carried_together(ui: &mut Ui, menu: &Menu) {
         .map(|slot| {
             (
                 slot,
-                format!("{} {}", thousands(slot.count), slot.name),
+                format!("{} {}", amount(slot.count), slot.name),
                 plain(15.0),
             )
         })
@@ -999,6 +1011,28 @@ pub mod tests {
             page.size = vec2(wide, high);
             page.assert_nothing_overlaps();
         }
+    }
+
+    #[test]
+    fn everything_without_limit_can_be_crafted_once() {
+        let catalog = catalog();
+        let mut page = Page::new(&catalog, &Inventory::endless(&catalog), "glass");
+        page.click("Craft 4");
+        let recipe = number(&catalog, "glass");
+        assert_eq!(page.menu().take_craft(), Some(Craft { recipe, times: 1 }));
+        let texts = page.texts();
+        let has = |text: &str| texts.iter().any(|(shown, _)| shown == text);
+        assert!(has("Every item, without limit") && has("∞"), "{texts:?}");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|(text, _)| text.starts_with("Craft "))
+                .count(),
+            1
+        );
+        // The sign is in the font.
+        let font = FontId::proportional(16.0);
+        assert!(page.context.fonts_mut(|fonts| fonts.has_glyph(&font, '∞')));
     }
 
     #[test]

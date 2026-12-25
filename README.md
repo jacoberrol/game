@@ -8,6 +8,9 @@ and Ubuntu). From anywhere in this folder:
 
     cargo solo     # play alone, without a server
 
+You have every item without limit there, to try crafting and building at once. With
+`cargo solo --normal`, you gather what you need, like on a server.
+
 `cargo solo --people 12` adds people who walk around near you, up to 20, for testing graphics.
 
 In a solo game, F switches a flying camera on and off. Fly with W, A, S and D, go

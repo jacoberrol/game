@@ -368,3 +368,34 @@ fn digging_takes_whole_steps() {
         assert_eq!(steps(seconds, &[("fast", 1)]), with_tool, "{seconds}");
     }
 }
+
+#[test]
+fn an_endless_inventory_has_all_but_retired_items_and_never_changes() {
+    let items = ITEMS.replace("id = \"planks\"", "retired = true\nid = \"planks\"");
+    let catalog = Catalog::parse(&items, RECIPES).unwrap();
+    let mut bag = Inventory::endless(&catalog);
+    let before = bag.clone();
+    let kinds = catalog.items().len() - 1;
+    assert_eq!(bag.counts().count(), kinds);
+    assert_eq!(bag.room(), Inventory::ENDLESS);
+
+    bag.take(&counts(&[("wood", 5000), ("storage", 1)]))
+        .unwrap();
+    bag.add(&counts(&[("wood", u32::MAX), ("planks", 3)]))
+        .unwrap();
+    assert_eq!(bag.take(&counts(&[("planks", 1)])), missing("planks"));
+    for recipe in catalog.recipes() {
+        let is_retired = recipe.output.item == "planks";
+        let most = (!is_retired).then_some(ONCE);
+        assert_eq!(bag.most_crafts(&catalog, recipe), most);
+        assert_eq!(bag.craft(&catalog, recipe, times(9)).is_ok(), !is_retired);
+    }
+    assert_eq!(bag, before);
+
+    // With the best tool.
+    let dig = Dig {
+        seconds: 3.0,
+        gives: ItemCounts::new(),
+    };
+    assert_eq!(bag.dig_seconds(&catalog, &dig), 1.0);
+}

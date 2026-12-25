@@ -13,6 +13,7 @@ use game_core::inventory::Inventory;
 
 use crate::bar::Bar;
 use crate::icons::Icons;
+use crate::menu::amount;
 use crate::notices::{Notice, Notices, Refusal};
 use crate::overlay::{INK, PAPER};
 
@@ -184,7 +185,7 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
             );
             painter.image(hud.texture, picture, slot.picture, Color32::WHITE);
             let corner = rect.right_bottom() - vec2(6.0, 1.0) * larger;
-            let count = slot.count.to_string();
+            let count = amount(slot.count);
             bold(painter, corner, Align2::RIGHT_BOTTOM, &count, 16.0 * larger);
         }
         let corner = rect.min + vec2(6.0, 3.0) * larger;

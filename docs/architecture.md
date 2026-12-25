@@ -120,6 +120,11 @@ Catalog changes take effect when the server restarts.
 - `crates/core/src/inventory.rs` counts what a player carries, by item ID, and crafts. A change
   happens completely or not at all. An inventory that is loaded above the carry limit keeps
   everything and takes nothing new until there is room.
+- **An endless inventory** (`Inventory::endless`) has every item that is not retired, and nothing
+  changes it. In a solo game with every item, the server lets each player dig, build and craft
+  with one and sets the real inventory aside, which is all that it saves. The server decides this:
+  it needs `Config::solo` and `Config::everything`, so a shared server never does it. Nothing in
+  the protocol says so, because the client starts such a server itself and knows it.
 - `Inventory` also counts what is in a storage block, with the limit of that item. Moving items
   from one to the other happens completely or not at all.
 - A storage block that holds something cannot be dug. If its item loses the `storage` behavior or
