@@ -34,6 +34,8 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use game_server::{ClockOptions, Config};
 
+use crate::session::Session;
+
 /// The game client. Joins a server and opens a window, unless asked for a screenshot.
 #[derive(Parser)]
 #[command(version)]
@@ -90,13 +92,13 @@ fn main() -> ExitCode {
 
 fn play(args: Args) -> Result<(), Box<dyn Error>> {
     let server = if args.solo {
-        let url = solo::start(args.seed, args.clock)?;
-        if let Some(count) = args.people {
-            strollers::start(url.clone(), &args.name, count)?;
-        }
-        url
+        solo::start(args.seed, args.clock)?
     } else {
         args.server
     };
-    window::run(server, args.name, args.solo)
+    let session = Session::new(server.clone(), args.name.clone())?;
+    if let Some(count) = args.people {
+        strollers::start(server, session.position(), &args.name, count)?;
+    }
+    window::run(session, args.solo)
 }

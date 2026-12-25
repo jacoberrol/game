@@ -30,16 +30,16 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Bytes of new terrain to accept in one frame. More could make the frame late.
 const UPLOAD_LIMIT: u64 = 512 * 1024;
 
-/// Opens the window, joins the server and runs until the window is closed. Only a solo game has
+/// Opens the window and runs the game until the window is closed. Only a solo game has
 /// the flying camera.
-pub fn run(server: String, name: String, solo: bool) -> Result<(), Box<dyn Error>> {
+pub fn run(session: Session, solo: bool) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
         Box::new(event_loop.owned_display_handle()),
     ));
     let mut app = App {
         instance,
-        session: Some(Session::new(server, name)?),
+        session: Some(session),
         solo,
         game: None,
         result: Ok(()),

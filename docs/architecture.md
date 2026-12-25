@@ -284,9 +284,10 @@ terminal shows why.
 
 `--people 12` lets that many people stroll around near the player, from 1 to 20. It is only for
 testing the graphics, such as `cargo solo --people 12`. They join over the network like any
-other player, all on one thread of the client, and see no land: someone who gets nowhere jumps,
-and then walks another way. Someone who is trapped for a minute or loses the connection joins
-again at spawn.
+other player, all on one thread of the client. The client tells them where its player is, because
+the server does not show players who are far apart to each other. So people left behind come
+back once the player stops. They see no land: someone who gets nowhere jumps, and then walks
+another way. Someone who is trapped for a minute or loses the connection joins again at spawn.
 
 F switches a flying camera on and off, only in a solo game and only for testing. It exists only
 in the client: the player stands still and the server does not know about it. Detail and

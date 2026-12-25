@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use game_proto::{Input, client_message, server_message};
 use glam::DVec2;
+use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use crate::network::{self, Problem};
@@ -51,21 +52,32 @@ const SHORTEST_DETOUR: f32 = 4.0;
 const LONGEST_DETOUR: f32 = 20.0;
 /// Radians that someone can turn in one step.
 const TURN: f64 = 0.2;
+/// Someone far away who gets less than this many meters closer to the player in so many seconds
+/// takes a long detour of up to so many meters, for example around a wide wall.
+const PROGRESS: f64 = 5.0;
+const PROGRESS_TIME: f32 = 20.0;
+const LONG_DETOUR: f32 = 60.0;
 /// Someone who stays within this many meters for this many seconds cannot get out.
 const TRAP_SIZE: f64 = 3.0;
 const TRAP_TIME: f32 = 60.0;
 
 /// Lets people join the world at `url`, on one thread that runs until the program ends.
-pub fn start(url: String, player: &str, count: u8) -> Result<(), Box<dyn Error>> {
+/// `player` holds where the player is, because the server tells nobody about someone far away.
+pub fn start(
+    url: String,
+    player: watch::Receiver<Option<DVec2>>,
+    player_name: &str,
+    count: u8,
+) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     // The server trims names too.
-    let player = player.trim().to_owned();
+    let player_name = player_name.trim().to_owned();
     std::thread::Builder::new()
         .name("strollers".to_owned())
         .spawn(move || {
-            let people = names(&player, count).zip(0..);
+            let people = names(&player_name, count).zip(0..);
             runtime.block_on(join_all(people.map(|(name, number)| {
                 let (url, player) = (&url, &player);
                 async move {
@@ -91,35 +103,27 @@ fn names(player: &str, count: u8) -> impl Iterator<Item = &'static str> {
 async fn stroll(
     url: &str,
     name: &str,
-    player: &str,
+    player: &watch::Receiver<Option<DVec2>>,
     stroller: &mut Stroller,
 ) -> Result<(), Problem> {
     use server_message::Message;
 
     let (mut connection, _) = network::connect(url, name).await?;
     stroller.arrive();
-    let mut player_id = None;
     let mut last_number = 0;
     let mut steps = interval(STEP);
     steps.set_missed_tick_behavior(MissedTickBehavior::Skip);
     while !stroller.is_trapped() {
         tokio::select! {
-            message = network::next_message(&mut connection) => match message? {
-                Message::PlayerList(list) => {
-                    let found = list.players.iter().find(|other| other.name == player);
-                    player_id = found.map(|other| other.id);
+            // The land shows only in where the person gets.
+            message = network::next_message(&mut connection) => {
+                if let Message::Positions(positions) = message?
+                    && let Some(own) = positions.position
+                {
+                    let player = *player.borrow();
+                    stroller.update(DVec2::new(own.x, own.z), player);
                 }
-                Message::Positions(positions) => {
-                    let seen = (positions.others.iter())
-                        .find(|other| Some(other.id) == player_id)
-                        .map(|other| DVec2::new(other.x.into(), other.z.into()));
-                    if let Some(own) = positions.position {
-                        stroller.update(DVec2::new(own.x, own.z), seen);
-                    }
-                }
-                // The land shows only in where the person gets.
-                _ => {}
-            },
+            }
             _ = steps.tick() => {
                 last_number += 1;
                 let input = Input { number: last_number, ..stroller.step() };
@@ -137,13 +141,17 @@ struct Stroller {
     yaw: f64,
     doing: Doing,
     position: Option<DVec2>,
-    /// Where the player was last seen, or where this person started.
+    /// Where the player is, or where this person started while that is not known.
     center: Option<DVec2>,
     /// Position updates in a row without getting anywhere.
     blocked: u32,
     /// A place that this person was at, and the position updates spent close to it since.
     landmark: DVec2,
     lingered: u32,
+    /// Position updates since this person was near the player or last checked for progress, and
+    /// the position then.
+    hurried: u32,
+    checkpoint: DVec2,
 }
 
 #[derive(Clone, Copy)]
@@ -176,22 +184,25 @@ impl Stroller {
             blocked: 0,
             landmark: DVec2::ZERO,
             lingered: 0,
+            hurried: 0,
+            checkpoint: DVec2::ZERO,
         }
     }
 
-    /// Starts in a new place, but still knows where the player was.
+    /// Starts in a new place.
     fn arrive(&mut self) {
         self.doing = Doing::Standing { left: 0 };
         self.position = None;
         self.blocked = 0;
         self.lingered = 0;
+        self.hurried = 0;
     }
 
     fn is_trapped(&self) -> bool {
         self.lingered > (TRAP_TIME * RATE) as u32
     }
 
-    /// Takes in a position update. `player` is `None` if the player is out of sight.
+    /// Takes in a position update. `player` is `None` before the player has joined.
     fn update(&mut self, position: DVec2, player: Option<DVec2>) {
         let last = self.position.replace(position).unwrap_or(position);
         let center = player.or(self.center).unwrap_or(position);
@@ -203,6 +214,22 @@ impl Stroller {
         self.lingered += 1;
 
         let is_far = position.distance(center) > TOO_FAR;
+        if !is_far || self.hurried == 0 {
+            self.checkpoint = position;
+        }
+        self.hurried = if is_far { self.hurried + 1 } else { 0 };
+        if self.hurried > (PROGRESS_TIME * RATE) as u32 {
+            self.hurried = 0;
+            // Both to where the player is now, so that it does not matter if the player walks.
+            let closer = self.checkpoint.distance(center) - position.distance(center);
+            if closer < PROGRESS {
+                // To one side of the way to the player.
+                let way = center - position;
+                let turn = way.x.atan2(-way.y) - self.yaw + self.random.pick(&[-1.5, 1.5]);
+                self.detour(position, turn, LONG_DETOUR, true);
+                return;
+            }
+        }
         match &mut self.doing {
             Doing::Standing { left } => {
                 if *left == 0 || is_far {
@@ -232,13 +259,9 @@ impl Stroller {
                 }
                 self.blocked += 1;
                 if self.blocked > PATIENCE {
-                    self.blocked = 0;
                     let side = self.random.pick(&[-1.0, 1.0]);
                     let turn = side * f64::from(1.5 + self.random.next());
-                    let more = self.random.next() * (LONGEST_DETOUR - SHORTEST_DETOUR);
-                    let distance = f64::from(SHORTEST_DETOUR + more);
-                    let to = position + direction(self.yaw + turn) * distance;
-                    self.walk(to, is_far, true);
+                    self.detour(position, turn, LONGEST_DETOUR, is_far);
                 }
             }
         }
@@ -252,6 +275,14 @@ impl Stroller {
         let distance = (near + self.random.next() * (far - near)).sqrt();
         let to = center + direction(angle) * f64::from(distance);
         self.walk(to, hurry, false);
+    }
+
+    /// Walks away for some distance, turned from where this person looks.
+    fn detour(&mut self, position: DVec2, turn: f64, longest: f32, hurry: bool) {
+        let distance = SHORTEST_DETOUR + self.random.next() * (longest - SHORTEST_DETOUR);
+        let to = position + direction(self.yaw + turn) * f64::from(distance);
+        self.blocked = 0;
+        self.walk(to, hurry, true);
     }
 
     fn walk(&mut self, to: DVec2, hurry: bool, detour: bool) {
@@ -292,35 +323,34 @@ fn direction(yaw: f64) -> DVec2 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
 
-    use game_core::movement::{self, Player, Settings};
+    use game_core::catalog::{Catalog, ItemNumbers};
+    use game_core::movement::{self, Player, Settings, SolidBlocks};
     use game_core::position::BlockPos;
+    use game_core::worldgen::{self, WorldGenerator};
 
     use super::*;
     use crate::people::PEOPLE;
-    use crate::world::tests::MOVEMENT;
+    use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
 
+    const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
+    /// Blocks a second.
+    const WALK_SPEED: f64 = 4.5;
     const START: DVec2 = DVec2::new(1000.5, 1000.5);
     const GROUND: u32 = 60;
 
-    /// Lets someone stroll on flat ground with walls, and returns the position in every update.
-    fn walk(
+    /// Lets someone stroll and returns the position in every update.
+    fn go(
         stroller: &mut Stroller,
+        mut body: Player,
         seconds: u32,
         player: impl Fn(u32) -> Option<DVec2>,
-        is_wall: impl Fn(u32, u32) -> bool,
+        is_solid: impl Fn(BlockPos) -> bool,
     ) -> Vec<DVec2> {
         let settings = Settings::parse(MOVEMENT).unwrap();
-        let mut body = Player {
-            position: [START.x, f64::from(GROUND), START.y],
-            velocity: [0.0; 3],
-            on_ground: true,
-        };
-        let is_solid =
-            |pos: BlockPos| pos.y() < GROUND || (pos.y() < GROUND + 2 && is_wall(pos.x(), pos.z()));
-        let updates = seconds * RATE as u32;
-        (0..updates)
+        (0..seconds * RATE as u32)
             .map(|update| {
                 let position = DVec2::new(body.position[0], body.position[2]);
                 stroller.update(position, player(update));
@@ -333,11 +363,89 @@ mod tests {
                         yaw: input.yaw,
                         pitch: input.pitch,
                     };
-                    body = movement::step(&settings, body, input, is_solid);
+                    body = movement::step(&settings, body, input, &is_solid);
                 }
                 position
             })
             .collect()
+    }
+
+    /// Lets someone stroll on flat ground with walls, and returns the position in every update.
+    fn walk(
+        stroller: &mut Stroller,
+        seconds: u32,
+        player: impl Fn(u32) -> Option<DVec2>,
+        is_wall: impl Fn(u32, u32) -> bool,
+    ) -> Vec<DVec2> {
+        let body = Player {
+            position: [START.x, f64::from(GROUND), START.y],
+            velocity: [0.0; 3],
+            on_ground: true,
+        };
+        go(stroller, body, seconds, player, |pos| {
+            pos.y() < GROUND || (pos.y() < GROUND + 2 && is_wall(pos.x(), pos.z()))
+        })
+    }
+
+    /// Lets people follow a player who walks straight on for `walk` seconds on generated land
+    /// and then stands still for `wait` seconds. Returns how long each of them then took to be
+    /// back for good.
+    fn come_back(seed: u64, angle: f64, walk: u32, wait: u32) -> Vec<f64> {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog).unwrap();
+        let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();
+        let generator = WorldGenerator::new(seed, &settings, &numbers).unwrap();
+        let solid = SolidBlocks::new(&catalog, &numbers);
+        let chunks = RefCell::new(HashMap::new());
+        let is_solid = |pos: BlockPos| {
+            let mut chunks = chunks.borrow_mut();
+            let chunk = (chunks.entry(pos.chunk())).or_insert_with(|| generator.chunk(pos.chunk()));
+            solid.is_solid(Some(chunk.get(pos.local())))
+        };
+        let spawn = generator.spawn();
+        let start = DVec2::new(f64::from(spawn.x()) + 0.5, f64::from(spawn.z()) + 0.5);
+        let body = Player {
+            position: [start.x, f64::from(spawn.y()), start.y],
+            velocity: [0.0; 3],
+            on_ground: true,
+        };
+        let player = |update: u32| {
+            let seconds = f64::from(update.min(walk * RATE as u32)) / f64::from(RATE);
+            start + direction(angle) * WALK_SPEED * seconds
+        };
+        let end = player(u32::MAX);
+        let come_back = |name| {
+            let known = |update| Some(player(update));
+            let path = go(&mut Stroller::new(name), body, walk + wait, known, is_solid);
+            let away = path
+                .iter()
+                .rposition(|at| at.distance(end) > TOO_FAR + 10.0);
+            away.map_or(0.0, |at| at as f64 / f64::from(RATE) - f64::from(walk))
+        };
+        NAMES.into_iter().map(come_back).collect()
+    }
+
+    #[test]
+    fn everyone_comes_back_after_a_long_walk_out_of_sight() {
+        for angle in [0.25, 0.75, 1.25] {
+            let times = come_back(1, angle * PI, 300, 300);
+            let slowest = times.into_iter().fold(0.0, f64::max);
+            println!("the slowest took {slowest:.0} s");
+            assert!(slowest < 240.0, "{slowest}");
+        }
+    }
+
+    #[test]
+    fn people_find_a_way_around_a_wide_wall() {
+        let start = START.floor().as_ivec2();
+        let is_wall = |x: u32, z: u32| z as i32 == start.y + 10 && (x as i32 - start.x).abs() <= 30;
+        let player = START + DVec2::new(0.0, 60.0);
+        for name in NAMES {
+            let path = walk(&mut Stroller::new(name), 300, |_| Some(player), is_wall);
+            let is_near = |at: &DVec2| at.distance(player) < TOO_FAR;
+            assert!(path.iter().any(is_near), "{name}");
+        }
     }
 
     #[test]
@@ -364,10 +472,8 @@ mod tests {
     #[test]
     fn people_follow_a_player_who_moved_on() {
         let there = START + DVec2::new(100.0, 40.0);
-        // In sight only for a moment, then too far away.
-        let player = |update| (update < 20).then_some(there);
         for name in NAMES {
-            let path = walk(&mut Stroller::new(name), 90, player, |_, _| false);
+            let path = walk(&mut Stroller::new(name), 90, |_| Some(there), |_, _| false);
             let distance = path[path.len() - 1].distance(there);
             assert!(distance < TOO_FAR, "{name}: {distance}");
         }
