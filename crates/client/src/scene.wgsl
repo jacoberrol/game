@@ -169,10 +169,16 @@ fn grown_position(input: Input) -> vec3f {
     }
     // The corner of one side can be in the middle of the edge of another, and rounding
     // would leave tiny gaps there. Growing sides by a small part of a pixel closes them.
-    // Rounded edges always have matching corners.
-    let at = at_edges(input.place) * (1.0 - outer_edges(input.packed));
+    // Rounded edges always have matching corners. A slope can go on past an open side.
+    let sloped = is_sloped(side, input.normal.xyz);
+    let at = at_edges(input.place) * select(1.0 - outer_edges(input.packed), vec4f(1.0), sloped);
     let grow = at * distance(world, view.camera.xyz) * GAP_COVER;
-    return world + SIDE_U[side] * (grow.y - grow.x) + SIDE_V[side] * (grow.w - grow.z);
+    let along = SIDE_U[side] * (grow.y - grow.x) + SIDE_V[side] * (grow.w - grow.z);
+    // Within its plane, up or down along the slope. The sides below it reach
+    // a little higher, because at a flat angle one could see in between.
+    let away = 2.0 * input.place.w * distance(world, view.camera.xyz) * GAP_COVER;
+    let up = select(away, -dot(along, input.normal.xyz) / input.normal.y, sloped);
+    return world + along + vec3f(0.0, up, 0.0);
 }
 
 // 1 for each edge that a corner is at, in the order of `outer_edges`.

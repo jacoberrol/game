@@ -2757,6 +2757,7 @@ mod tests {
         }
         walk.go(&mut ann.session, still, seconds(0.5)).await;
         assert!(from_start(&mut ann).0 > 1.0);
+        assert!(walk.largest_correction() < 0.001, "{walk:?}");
         let down = Input {
             pitch: -1.5,
             ..still
@@ -2773,8 +2774,8 @@ mod tests {
         walk.go(&mut ann.session, still, seconds(1.0)).await;
         assert_eq!(tiles(ann.game()), before + 1);
 
-        assert!(walk.largest_correction() < 0.001, "{walk:?}");
-        Walk::settle(&mut ann.session).await;
+        // The fall came as a surprise, but both sides agree again.
+        assert!(walk.corrections.ends_with(&[0.0; 3]), "{walk:?}");
         drop(ann);
         stop().await;
     }

@@ -131,10 +131,10 @@ impl BlockRules {
         self.is_door(block) || self.item(block).is_some_and(|item| item.ladder)
     }
 
-    /// Finds the first block within reach that is solid, can be dug or is a door. The look goes on
-    /// through what is cut off a slope. Its side is the one where the look came into its place. An open door or
-    /// a ladder that the eyes are in does not count. The angles are those of [`Input`]. Any values
-    /// are safe.
+    /// Finds the first block within reach that is solid, can be dug or is a door. The look goes
+    /// on through what is cut off a slope, and the side is where it came into the place of the
+    /// block. An open door or a ladder that the eyes are in does not count. The angles are those
+    /// of [`Input`]. Any values are safe.
     ///
     /// Finds nothing behind land that is not loaded.
     pub fn find_target(

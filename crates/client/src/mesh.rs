@@ -114,7 +114,8 @@ pub struct Vertex {
     /// 1 each, the [`Paint`] with 4, and with 6 which way a cube faces or a random number.
     packed: u32,
     /// The place on the side along its two directions, a random number, and how high up on
-    /// the whole thing this is, all times 255.
+    /// the whole thing this is, all times 255. On the upright side of a cube, the last is whether
+    /// a slope can end there.
     place: [u8; 4],
 }
 
