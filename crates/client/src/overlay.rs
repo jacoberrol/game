@@ -196,6 +196,7 @@ mod tests {
             autumn: Chance::default(),
             light: 0,
             role: Role::Solid,
+            inside: 0,
         };
         let mut chunks = vec![Chunk::default(); (WORLD_HEIGHT / CHUNK_SIZE) as usize];
         for x in 0..CHUNK_SIZE as i32 {

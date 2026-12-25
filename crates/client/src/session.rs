@@ -2340,8 +2340,8 @@ mod tests {
         }
         assert_eq!(walk.ticks_in_air, 0, "{walk:?}");
 
-        // Digs the step under the feet, falls through the hole and stands still.
-        while from_start(&mut ann).1 > -4.0 {
+        // Digs the step under the feet, goes into the hole and stands still.
+        while from_start(&mut ann).1 > -4.7 {
             walk.go(&mut ann.session, north, seconds(0.05)).await;
         }
         walk.go(&mut ann.session, still, seconds(0.5)).await;
@@ -2360,11 +2360,28 @@ mod tests {
         let is_gone =
             |session: &Session| session.game.as_ref().unwrap().terrain.block(below) == Some(AIR);
         hold(&mut ann.session, down, DIG, is_gone).await;
+        while from_start(&mut ann).0 > 0.5 {
+            walk.go(&mut ann.session, north, seconds(0.05)).await;
+        }
         walk.go(&mut ann.session, still, seconds(1.0)).await;
         assert_eq!(tiles(ann.game()), before + 1);
 
         // The fall came as a surprise, but both sides agree again.
         assert!(walk.corrections.ends_with(&[0.0; 3]), "{walk:?}");
+
+        // Under the roof, against its underside on the other side of the ridge, also with a jump,
+        // and back to the hole.
+        let mut walk = Walk::default();
+        let jumping = Input {
+            jump: true,
+            ..north
+        };
+        for (input, stops) in [(north, -6.7), (jumping, -6.7), (south, -4.8)] {
+            walk.go(&mut ann.session, input, seconds(1.0)).await;
+            let (y, z) = from_start(&mut ann);
+            assert!(y.abs() < 0.1 && (z - stops).abs() < 0.4, "{y} {z}");
+        }
+        assert!(walk.largest_correction() < 0.001, "{walk:?}");
         drop(ann);
         stop().await;
     }

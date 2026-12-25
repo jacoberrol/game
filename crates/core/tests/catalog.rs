@@ -338,24 +338,30 @@ fn doors_are_solid_blocks_and_ladders_are_not() {
 
 #[test]
 fn only_solid_cubes_form_slopes() {
-    let parse = |block: &str| {
-        let block = format!("block = {{ slopes = true, {block} }}");
+    let parse = |block: &str, slopes: &str| {
+        let block = format!("block = {{ slopes = {{ {slopes} }}, {block} }}");
         Catalog::parse(&items(&[("box", &block)]), NO_RECIPES)
     };
-    let catalog = parse("solid = true").unwrap();
-    assert!(catalog.item("box").unwrap().block.as_ref().unwrap().slopes);
-    assert!(parse("solid = true, look = { pattern = \"brick\" }").is_ok());
-    let mut wrong = vec!["solid = false".to_owned()];
+    let good = "thickness = 0.5, inside = { pattern = \"planks\" }";
+    let catalog = parse("solid = true", good).unwrap();
+    let block = catalog.item("box").unwrap().block.as_ref().unwrap();
+    assert_eq!(block.slopes.as_ref().unwrap().thickness, 0.5);
+    assert!(parse("solid = true, look = { pattern = \"brick\" }", good).is_ok());
+    let mut wrong = vec![("solid = false".to_owned(), good.to_owned())];
     for pattern in ["leaves", "plant", "glass", "door", "ladder"] {
-        wrong.push(format!(
-            "solid = true, look = {{ pattern = \"{pattern}\" }}"
-        ));
+        let look = format!("solid = true, look = {{ pattern = \"{pattern}\" }}");
+        wrong.push((look, good.to_owned()));
+        let inside = format!("thickness = 0.5, inside = {{ pattern = \"{pattern}\" }}");
+        wrong.push(("solid = true".to_owned(), inside));
     }
-    for wrong in wrong {
-        let error = parse(&wrong).unwrap_err();
+    for thickness in ["0.0", "1.1", "nan"] {
+        wrong.push(("solid = true".to_owned(), good.replace("0.5", thickness)));
+    }
+    for (block, slopes) in wrong {
+        let error = parse(&block, &slopes).unwrap_err();
         assert!(
             matches!(&error, CatalogError::Slope { item } if item == "box"),
-            "{wrong}: {error}"
+            "{block} {slopes}: {error}"
         );
     }
 }

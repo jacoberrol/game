@@ -133,7 +133,9 @@ impl BlockRules {
 
     /// Finds the first block within reach that is solid, can be dug or is a door. The look goes
     /// on through what is cut off a slope, and the side is where it came into the place of the
-    /// block. An open door or a ladder that the eyes are in does not count. The angles are those
+    /// block. What hangs from a slope into the empty place below belongs to the block above, and
+    /// its side is the lower one, so that a new block goes into that place. An open door or a
+    /// ladder that the eyes are in does not count. The angles are those
     /// of [`Input`]. Any values are safe.
     ///
     /// Finds nothing behind land that is not loaded.
@@ -177,17 +179,26 @@ impl BlockRules {
             let left = distance(axis).min(self.settings.reach);
             if let Some(block) = BlockPos::new(x, y, z)
                 && let there = block_at(block)?
-                && self.is_target(there)
-                && (side.is_some() || !self.is_seen_through_from_inside(there))
-                && match self.spaces.space(block, &block_at) {
-                    Space::Slope(slope) => {
-                        let from = [0, 1, 2].map(|axis| eye[axis] - f64::from(place[axis]));
-                        slope.is_hit(from, direction, [entered, left])
-                    }
-                    _ => true,
-                }
+                && let from = [0, 1, 2].map(|axis| eye[axis] - f64::from(place[axis]))
             {
-                return Some(Target { block, side });
+                match self.spaces.space(block, &block_at) {
+                    Space::Slope(slope) if slope.is_hit(from, direction, [entered, left]) => {
+                        // What hangs into an empty place is a part of the block above it.
+                        let hangs = there == AIR;
+                        let above = neighbor(block, UP).filter(|_| hangs);
+                        return Some(Target {
+                            block: above.unwrap_or(block),
+                            side: if hangs { Some(DOWN) } else { side },
+                        });
+                    }
+                    Space::Slope(_) => {}
+                    _ if self.is_target(there)
+                        && (side.is_some() || !self.is_seen_through_from_inside(there)) =>
+                    {
+                        return Some(Target { block, side });
+                    }
+                    _ => {}
+                }
             }
             if distance(axis) > self.settings.reach {
                 return None;
@@ -202,7 +213,8 @@ impl BlockRules {
     }
 
     /// Whether a player can place a block: in an empty place within reach, next to another block,
-    /// and not inside a player if it is solid. What is not a block cannot be placed.
+    /// and not inside a player if it is solid. No slope that it changes may leave a player without
+    /// room. What is not a block cannot be placed.
     ///
     /// `builder` is the position of the player who places it, and `players` has those of everyone
     /// near. It does not matter whether the builder is among them.
@@ -220,12 +232,26 @@ impl BlockRules {
         };
         let is_block = |pos| block_at(pos).is_some_and(|block| block != AIR);
         let mut neighbors = SIDES.iter().filter_map(|&side| neighbor(place, side));
+        // The block can also change the slopes around it.
+        let has_room = |player, block_at: &dyn Fn(BlockPos) -> Option<u16>| {
+            movement::has_room(movement, player, |pos| self.spaces.space(pos, block_at))
+        };
+        let is_closed_in = |player| {
+            has_room(player, &block_at)
+                && !has_room(player, &|pos| {
+                    if pos == place {
+                        Some(block)
+                    } else {
+                        block_at(pos)
+                    }
+                })
+        };
         self.reaches(movement.eye(builder), place)
             && block_at(place) == Some(AIR)
             && neighbors.any(is_block)
-            && !(kind.solid
-                && (players.iter().chain([&builder]))
-                    .any(|&player| movement.is_in_block(player, place)))
+            && !(players.iter().chain([&builder])).any(|&player| {
+                kind.solid && movement.is_in_block(player, place) || is_closed_in(player)
+            })
     }
 
     /// The value of a block that a player places who looks along `yaw` at this side of another

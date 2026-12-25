@@ -93,12 +93,21 @@ pub struct Block {
     /// Whether players collide with it.
     pub solid: bool,
     /// Whether such blocks become one smooth [slope](crate::slope) where they are laid as stairs.
-    #[serde(default)]
-    pub slopes: bool,
+    pub slopes: Option<Slopes>,
     /// Without it, the block cannot be dug.
     pub dig: Option<Dig>,
     /// Without one, the client makes up a plain look from the item's ID.
     pub look: Option<Look>,
+}
+
+/// How blocks form slopes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slopes {
+    /// From the top straight down to the underside, in blocks, from 0.1 to 1.
+    pub thickness: f64,
+    /// How the underside is drawn.
+    pub inside: Look,
 }
 
 /// How a block is dug.
@@ -429,7 +438,13 @@ impl Catalog {
         let is_wrong = |item: &&Item| {
             item.block.as_ref().is_some_and(|block| {
                 let look = block.look.clone().unwrap_or_default();
-                block.slopes && (!block.solid || !look.pattern.is_cube())
+                block.slopes.as_ref().is_some_and(|slopes| {
+                    !block.solid
+                        || !look.pattern.is_cube()
+                        || !slopes.inside.pattern.is_cube()
+                        || slopes.inside.problem().is_some()
+                        || !(0.1..=1.0).contains(&slopes.thickness)
+                })
             })
         };
         match self.items.iter().find(is_wrong) {
@@ -581,7 +596,8 @@ impl fmt::Display for CatalogError {
             Self::Slope { item } => {
                 write!(
                     f,
-                    "\"{item}\" cannot form slopes: only a solid block that looks like a cube can"
+                    "\"{item}\" cannot form slopes: it must be solid, look like a cube on both sides, and \
+                     have a thickness from 0.1 to 1"
                 )
             }
             Self::UnknownItem { output, item } => {

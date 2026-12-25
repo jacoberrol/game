@@ -183,6 +183,13 @@ layers = [
 O""",
 ]
 
+[[build]]
+at = [1004, 60, 1048]
+layers = [
+"""
+O""",
+]
+
 # A shed with a flat roof that ends in slopes
 [[build]]
 at = [1011, 60, 1054]

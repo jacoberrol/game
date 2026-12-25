@@ -15,7 +15,7 @@ use crate::terrain::Terrain;
 pub const SHADER: &str = include_str!("highlight.wgsl");
 
 /// Most edges of a flat part of a block.
-const EDGES: usize = 5;
+const EDGES: usize = 6;
 /// Farther than any edge, in blocks.
 const FAR: f32 = 9.0;
 
@@ -39,10 +39,10 @@ pub struct Vertex {
 }
 
 impl Vertex {
-    pub const ATTRIBUTES: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr_array![
+    pub const ATTRIBUTES: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
         0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x3,
-        5 => Float32x3, 6 => Float32x3, 7 => Float32x3, 8 => Float32x3, 9 => Float32,
-        10 => Float32
+        5 => Float32x3, 6 => Float32x3, 7 => Float32x3, 8 => Float32x3, 9 => Float32x3,
+        10 => Float32, 11 => Float32
     ];
 }
 
@@ -73,9 +73,11 @@ impl Highlight {
         let vertices = faces(slope).into_iter().flat_map(|(_, points)| {
             let vertex = |at: Vec3| {
                 let mut vertex = on_face(&points, at, high - low);
-                // The top of a slope has to go up more than its edges go apart.
-                if slope != Slope::WHOLE && at.y > 0.0 {
-                    vertex.outwards.y = 2.4;
+                // The top of a slope has to go up more than its edges go apart, and so does its
+                // underside down.
+                if slope != Slope::WHOLE && at.y > 0.0 || slope.thickness().is_some() {
+                    let is_top = at.y >= slope.height(at.x.into(), at.z.into()) as f32 - 0.01;
+                    vertex.outwards.y = if is_top { 2.4 } else { -2.4 };
                 }
                 Vertex {
                     position: corner + vertex.position,
@@ -139,9 +141,13 @@ mod tests {
         let mut shapes = HashSet::new();
         for seed in 0..20_000 {
             let slope = Slope::new(|there| match hash(IVec3::from(there), seed) {
-                ..0.4 => Role::Slope,
-                _ => Role::Open,
+                ..0.4 => Role::Slope(0.7),
+                0.4..0.5 => Role::Solid,
+                _ => Role::Empty,
             });
+            let Some(slope) = slope.filter(|slope| slope.height(0.5, 0.5) > 0.0) else {
+                continue;
+            };
             shapes.insert(format!("{slope:?}"));
             for (_, points) in faces(slope) {
                 assert!((3..=EDGES).contains(&points.len()), "{slope:?}: {points:?}");

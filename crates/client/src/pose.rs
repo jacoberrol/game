@@ -301,7 +301,8 @@ pub fn on_slope(feet: Vec3, space: impl Fn(BlockPos) -> Space) -> Vec3 {
                     let height = match BlockPos::new(x, y, z).map(&space) {
                         Some(Space::Solid) => 1.0,
                         Some(Space::Slope(slope)) => {
-                            slope.top(inside(feet.x, x), inside(feet.z, z))
+                            let reach = slope.reach(inside(feet.x, x), inside(feet.z, z));
+                            reach.map_or(0.0, |[_, top]| top)
                         }
                         _ => continue,
                     };
@@ -671,9 +672,10 @@ mod tests {
     fn people_on_a_slope_stand_on_it() {
         // Flat at 5, then steps up to the east from x = 10, and a cliff at x = 20.
         let slope = Slope::new(|[x, y, _]| match x == y {
-            true => Role::Slope,
-            false => Role::Open,
+            true => Role::Slope(0.7),
+            false => Role::Empty,
         });
+        let slope = slope.unwrap();
         let space = |pos: BlockPos| {
             let step = 5 + pos.x() as i32 - 10;
             match (pos.y() as i32, pos.x()) {

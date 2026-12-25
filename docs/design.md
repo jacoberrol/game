@@ -124,14 +124,23 @@ are worth competing for.
   at once.
 - The exact rule: a roof tile with nothing solid above it goes down to a side if no roof tile is
   beside it there, and the next one is a step lower on that side or a step higher on the opposite
-  side, or at the corner of a roof, diagonally behind it. So the lowest row runs down to its outer edge, also against a wall of another kind.
+  side, or at the corner of a roof, diagonally behind it. So the lowest row runs down to its outer
+  edge, also against a wall of another kind.
 - A single roof tile on a floor of them becomes a small pyramid, and a row of them a small ridge.
   Between two roofs that face each other, a lowest row that both share stays flat.
-- Only the top is cut off. From below, a roof still shows its steps.
+- **From below, the roof is as smooth as from above.** It is 0.7 m thick, measured straight down,
+  and hangs a little into the empty place below each block. Its underside looks like wooden
+  boards. On top of a wall or any other block, a roof tile goes down to that block, without a gap.
+- Heads stop at the underside. Nothing pushes a player further than they can walk: if a roof
+  appears around a head, it lowers them where there is room, and otherwise they can walk out.
 - Players walk up and down slopes without jumping, as fast as on flat ground. A whole block still
   needs a jump. If a block below a player becomes whole again, it lifts the player.
 - A sloped block is still one block: it is dug like any other, gives back one item, and nothing
   can be placed in the part that is cut off. For light it counts as a whole block.
+- What hangs below a roof tile belongs to that tile: looking at it means the tile, for digging
+  too. The place itself is empty. A block placed against the underside goes into it, takes the
+  place of what hangs there, and closes against the tile.
+- A block cannot be placed if a roof that it makes would leave a player no room.
 
 ## Sounds
 

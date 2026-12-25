@@ -3,7 +3,7 @@
 include!(concat!(env!("OUT_DIR"), "/game.rs"));
 
 /// Sent in `Hello`. Increase it when a change to `game.proto` breaks older clients.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Largest encoded `ClientMessage` in bytes. The server disconnects a player who sends more.
 pub const MAX_CLIENT_MESSAGE_SIZE: usize = 64 * 1024;

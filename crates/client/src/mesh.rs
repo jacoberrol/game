@@ -55,6 +55,8 @@ pub struct BlockLook {
     pub light: u8,
     /// What it means for slopes next to it.
     pub role: Role,
+    /// The look of the underside of slopes.
+    pub inside: u16,
 }
 
 /// Something that only some places get, in one of several colors.
@@ -91,7 +93,7 @@ impl Looks {
 
     /// What a block means for the slopes next to it.
     pub fn role(&self, block: u16) -> Role {
-        (self.number(block)).map_or(Role::Open, |look| self.0[usize::from(look)].role)
+        (self.number(block)).map_or(Role::Empty, |look| self.0[usize::from(look)].role)
     }
 
     /// `None` for air.
@@ -114,8 +116,8 @@ pub struct Vertex {
     /// 1 each, the [`Paint`] with 4, and with 6 which way a cube faces or a random number.
     packed: u32,
     /// The place on the side along its two directions, a random number, and how high up on
-    /// the whole thing this is, all times 255. On the upright side of a cube, the last is whether
-    /// a slope can end there.
+    /// the whole thing this is, all times 255. On the upright side of a cube, the last is 255
+    /// at the upper edge of a slope and half of that at its lower edge.
     place: [u8; 4],
 }
 
@@ -375,7 +377,11 @@ impl Builder<'_> {
 
     /// Whether the edge of a block between the sides towards `a` and `b` is rounded.
     pub fn is_rounded(&self, pos: IVec3, a: IVec3, b: IVec3) -> bool {
-        !self.is_full(pos + a) && !self.is_full(pos + b) && !self.is_full(pos + a + b)
+        let is_touched = |side: IVec3| {
+            // What hangs from a slope is only next to the upright sides.
+            self.is_full(pos + side) || side.y == 0 && self.is_below_slope(pos + side)
+        };
+        !is_touched(a) && !is_touched(b) && !self.is_full(pos + a + b)
     }
 
     pub fn rounding(&self, pos: IVec3) -> f32 {
@@ -432,8 +438,8 @@ impl Builder<'_> {
         if slope != Slope::WHOLE {
             return self.add_slope(pos, look, slope);
         }
-        for side in 0..CUBE.len() {
-            self.add_side(pos, look, side);
+        for (side, (u, v)) in CUBE.into_iter().enumerate() {
+            self.add_side(pos, self.look_of_side(pos, look, u.cross(v)), side);
         }
         if self.detail > 0 && self.style == Style::Full && self.cell(pos + IVec3::Y) == Cell::Air {
             self.add_flora(pos, look);
@@ -717,6 +723,8 @@ mod tests {
     use super::*;
     use crate::decorations::OVERHANG;
 
+    /// Of slopes.
+    const THICKNESS: f32 = 0.7;
     // Three blocks with rounder and rounder edges.
     const BRICK: u16 = 1;
     const STONE: u16 = 2;
@@ -743,6 +751,7 @@ mod tests {
             autumn: Chance::default(),
             light: 0,
             role: Role::Solid,
+            inside: 0,
         };
         let half = Chance {
             part: 0.5,
@@ -771,7 +780,7 @@ mod tests {
             look(Shape::Door, 0.0),
             look(Shape::Ladder, 0.0),
             BlockLook {
-                role: Role::Slope,
+                role: Role::Slope(THICKNESS.into()),
                 ..look(Shape::Cube, 0.08)
             },
         ])
@@ -1071,7 +1080,7 @@ mod tests {
         }
     }
 
-    /// Steps up to the south that go through three chunks.
+    /// Steps up to the south that go through three chunks, seen from above and from below.
     #[test]
     fn stairs_become_one_plane_also_between_chunks() {
         let looks = looks();
@@ -1080,41 +1089,136 @@ mod tests {
             if is_step { TILE } else { AIR }
         };
         for detail in 0..=MAX_DETAIL {
-            let (mut tops, mut area) = (0, 0.0);
+            let (mut areas, mut upright) = ([0.0; 2], 0.0);
             for chunk in 0..8 {
                 let origin = (IVec3::new(chunk, chunk >> 1, chunk >> 2) & 1) * SIZE;
                 let meshes = build(&looks, origin, detail, |pos| Some(block(origin + pos)));
                 for [a, b, c] in triangles(&meshes, origin) {
                     let across = (b - a).cross(c - a);
-                    if across.y <= 0.0 {
+                    if across.y == 0.0 {
+                        upright += across.length() / 2.0;
                         continue;
                     }
-                    tops += 1;
-                    area += across.length() / 2.0;
+                    let is_underside = across.y < 0.0;
+                    areas[usize::from(is_underside)] += across.length() / 2.0;
+                    let below = if is_underside { THICKNESS } else { 0.0 };
                     for corner in [a, b, c] {
-                        assert!((corner.y - corner.z).abs() < 0.01, "{corner}");
+                        assert!((corner.y - corner.z + below).abs() < 0.01, "{corner}");
                     }
                 }
             }
-            assert!(tops > 0);
             let expected = 8.0 * 24.0 * 2.0_f32.sqrt();
-            assert!((area - expected).abs() < 0.5, "{area} is not {expected}");
+            for area in areas {
+                assert!((area - expected).abs() < 0.5, "{area} is not {expected}");
+            }
+            // Only the outer edge, and nothing between the steps.
+            let expected = 2.0 * (8.0 + 24.0) * THICKNESS;
+            assert!(
+                (upright - expected).abs() < 0.5,
+                "{upright} is not {expected}"
+            );
         }
+    }
+
+    /// Its outline would show on the roof.
+    #[test]
+    fn the_side_of_a_step_on_a_wall_ends_below_the_steps_beside_it() {
+        let block = |pos: IVec3| match pos.x {
+            _ if (8..20).contains(&pos.y) && pos.y == pos.z => TILE,
+            10 if (8..20).contains(&pos.z) && pos.y < pos.z => STONE,
+            _ => AIR,
+        };
+        let meshes = build(&looks(), IVec3::ZERO, 0, |pos| Some(block(pos)));
+        let mut corners = 0;
+        for vertex in meshes.iter().flat_map(|mesh| &mesh.vertices) {
+            let (at, bottom) = (position(vertex), self::block(vertex).y as f32);
+            let is_beside = at.x == 10.0 || at.x == 11.0;
+            if vertex.look == STONE || vertex.normal[0].abs() < 127 || at.y == bottom {
+                continue;
+            }
+            assert!(is_beside, "{at}");
+            assert!(at.y < at.z - THICKNESS + 0.01, "{at}");
+            corners += 1;
+        }
+        assert!(corners > 10, "{corners}");
     }
 
     #[test]
     fn there_are_no_holes_between_blocks_and_chunks() {
+        assert_no_holes(24, |seed, pos| {
+            let random = |salt| hash(pos, 100 * seed + salt);
+            if random(1) < 0.2 + 0.05 * (seed % 12) as f32 {
+                [BRICK, STONE, LOG, TILE, TILE, TILE][(random(2) * 6.0) as usize]
+            } else {
+                AIR
+            }
+        });
+    }
+
+    /// Posts and the ends of walls have rounded edges, but not where a roof touches them.
+    #[test]
+    fn there_are_no_holes_between_a_roof_and_what_is_below_it() {
+        assert_no_holes(48, |seed, pos| {
+            let random = |pos, salt| hash(pos, 100 * seed + salt);
+            let has_post = random(pos.with_y(0), 1) < 0.3;
+            match pos.y - pos.x.min(4 - pos.x) {
+                2 if random(pos, 2) < 0.8 => TILE,
+                ..2 if has_post => LOG,
+                _ => AIR,
+            }
+        });
+    }
+
+    /// Also those that are cut to a shape with an inner corner.
+    #[test]
+    fn all_parts_of_a_roof_are_lit_from_their_front() {
+        // The light in the notches next to rounded edges is another matter.
+        let mut looks = looks();
+        looks.0.iter_mut().for_each(|look| look.rounding = 0.0);
+        let mut parts = 0;
+        for seed in 0..60_u32 {
+            let random = |pos, salt| hash(pos, 100 * seed + salt);
+            let block = |pos: IVec3| {
+                let at = pos - 8;
+                if at.min_element() < 0 || at.max_element() > 4 {
+                    return AIR;
+                }
+                match at.y - at.x.min(4 - at.x) {
+                    2 if random(at, 2) < 0.8 => TILE,
+                    ..2 if random(at.with_y(0), 1) < 0.3 => BRICK,
+                    _ => AIR,
+                }
+            };
+            for mesh in build(&looks, IVec3::ZERO, MAX_DETAIL, |pos| Some(block(pos))) {
+                for triangle in mesh.indices.as_chunks::<3>().0 {
+                    let vertices = triangle.map(|index| &mesh.vertices[usize::from(index)]);
+                    let [a, b, c] = vertices.map(position);
+                    let front = (b - a).cross(c - a);
+                    if front.length() < 0.001 {
+                        continue;
+                    }
+                    let [x, y, z, _] = vertices[0].normal.map(f32::from);
+                    let facing = front.normalize().dot(Vec3::new(x, y, z) / 127.0);
+                    assert!(facing > 0.99, "seed {seed}: {a} {b} {c} faces {facing}");
+                    parts += 1;
+                }
+            }
+        }
+        assert!(parts > 5000, "{parts}");
+    }
+
+    /// Looks from many places at 5 x 5 x 5 blocks, for each seed. `block` gets places from 0 to 4.
+    #[track_caller]
+    fn assert_no_holes(seeds: u32, block: impl Fn(u32, IVec3) -> u16) {
         const WIDTH: i32 = 5;
-        for seed in 0..24_u32 {
+        for seed in 0..seeds {
             // Around the corner where 8 chunks meet.
             let start = IVec3::splat(SIZE - 2);
             let random = |pos: IVec3, salt: u32| hash(pos, 100 * seed + salt);
             let block = |pos: IVec3| {
-                let inside =
-                    (pos - start).min_element() >= 0 && (pos - start).max_element() < WIDTH;
-                let filled = inside && random(pos, 1) < 0.2 + 0.05 * (seed % 12) as f32;
-                if filled {
-                    [BRICK, STONE, LOG, TILE, TILE, TILE][(random(pos, 2) * 6.0) as usize]
+                let at = pos - start;
+                if at.min_element() >= 0 && at.max_element() < WIDTH {
+                    block(seed, at)
                 } else {
                     AIR
                 }
