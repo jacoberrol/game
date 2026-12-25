@@ -26,10 +26,10 @@ use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::inventory::InventoryPage;
 use crate::light::Daylight;
-use crate::menu::{self, Menu};
+use crate::menu::Menu;
 use crate::notices::{Notices, Refusal};
 use crate::overlay::{self, Contents, Name};
-use crate::page::Page;
+use crate::page::{self, Page};
 use crate::people::PEOPLE;
 use crate::pose::Walk;
 use crate::render::{Gpu, Scene};
@@ -521,7 +521,7 @@ impl Studio {
     /// Brings the menu into the state to show.
     fn use_menu(&mut self, search: &str, options: &Options) -> Result<(), Box<dyn Error>> {
         if !search.is_empty() {
-            let field = menu::search_field();
+            let field = page::search_field();
             (self.context).memory_mut(|memory| memory.request_focus(field));
         }
         // How far there is to scroll is only known after drawing once.

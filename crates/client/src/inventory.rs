@@ -11,11 +11,11 @@ use game_core::inventory::Inventory;
 use crate::bar::{self, Bar};
 use crate::hud::{self, Slot, WORN, bar_size, paper, place_rect};
 use crate::icons::Icons;
-use crate::menu::{
-    PALE_INK, amount, draw_category, draw_header, draw_no_matches, draw_page, plain, scroll,
-    show_picture, strong, total_text, width, write,
-};
 use crate::overlay::INK;
+use crate::page::{
+    Groups, PALE_INK, amount, draw_groups, draw_header, draw_line, draw_page, group, plain, scroll,
+    strong, total_text, width, write,
+};
 
 /// Sizes in points.
 const PICTURE: f32 = 50.0;
@@ -32,12 +32,10 @@ const MOST_HEIGHT: f32 = 0.2;
 const NOT_A_BLOCK: &str = "not a block";
 
 pub struct InventoryPage {
-    texture: egui::TextureId,
     /// What everything else here was made from.
     inventory: Inventory,
     bar: Bar,
-    /// By category.
-    groups: Vec<(String, Vec<Entry>)>,
+    groups: Groups<Entry>,
     places: Vec<Option<Slot>>,
     pub search: String,
     /// The item under the pointer.
@@ -74,31 +72,20 @@ enum Change {
 
 impl InventoryPage {
     pub fn new(icons: &Icons, catalog: &Catalog, inventory: &Inventory, bar: &Bar) -> Self {
-        let mut groups: Vec<(String, Vec<Entry>)> = Vec::new();
-        for item in catalog.items() {
-            let count = inventory.count(&item.id);
-            let Some(picture) = icons.part(&item.id).filter(|_| count > 0) else {
-                continue;
-            };
-            let entry = Entry {
-                id: item.id.clone(),
-                slot: Slot {
-                    name: item.name.clone(),
-                    count,
-                    picture,
-                },
-                is_block: bar::belongs(item),
-                place: bar.place_of(&item.id),
-            };
-            match groups.iter_mut().find(|(name, _)| *name == item.category) {
-                Some((_, entries)) => entries.push(entry),
-                None => groups.push((item.category.clone(), vec![entry])),
-            }
-        }
+        let mut groups = group(
+            hud::contents(icons, catalog, inventory).map(|(item, slot)| {
+                let entry = Entry {
+                    id: item.id.clone(),
+                    slot,
+                    is_block: bar::belongs(item),
+                    place: bar.place_of(&item.id),
+                };
+                (item, entry)
+            }),
+        );
         // What can go in the bar comes first.
         groups.sort_by_key(|(_, entries)| !entries.iter().any(|entry| entry.is_block));
         Self {
-            texture: icons.texture,
             groups,
             places: hud::slots(bar, icons, catalog, inventory),
             inventory: inventory.clone(),
@@ -189,21 +176,15 @@ pub fn draw(ui: &mut Ui, screen: Rect, page: &mut InventoryPage) {
 }
 
 fn draw_items(ui: &mut Ui, page: &mut InventoryPage) {
-    let wanted = page.search.trim().to_lowercase();
-    let matches = |name: &str| name.to_lowercase().contains(&wanted);
+    if page.inventory.total() == 0 {
+        return draw_line(ui, "Empty", plain(16.0).colored(PALE_INK));
+    }
     let wide = ui.available_width();
     let columns = ((wide + GAP) / (LEAST_TILE + GAP)).floor().max(1.0);
     let tile = vec2((wide + GAP) / columns - GAP, TILE_HEIGHT);
     let (mut pointed, mut dragged) = (None, None);
-    let mut is_empty = true;
-    for (category, entries) in &page.groups {
-        let is_found = |entry: &&Entry| matches(category) || matches(&entry.slot.name);
-        let found: Vec<_> = entries.iter().filter(is_found).collect();
-        if found.is_empty() {
-            continue;
-        }
-        is_empty = false;
-        draw_category(ui, category);
+    let has = |entry: &Entry, matches: &dyn Fn(&str) -> bool| matches(&entry.slot.name);
+    draw_groups(ui, &page.groups, &page.search, has, |ui, found| {
         for row in found.chunks(columns as usize) {
             let (_, place) = ui.allocate_space(vec2(wide, TILE_HEIGHT + GAP));
             if !ui.is_rect_visible(place) {
@@ -231,31 +212,16 @@ fn draw_items(ui: &mut Ui, page: &mut InventoryPage) {
                     }
                     response.on_hover_cursor(CursorIcon::Grab);
                 }
-                draw_item(ui.painter(), rect, page.texture, entry, is_pointed);
+                draw_item(ui.painter(), rect, entry, is_pointed);
             }
         }
-    }
-    if is_empty {
-        if page.inventory.total() == 0 {
-            let (_, row) = ui.allocate_space(vec2(wide, 60.0));
-            let style = plain(16.0).colored(PALE_INK);
-            write(ui.painter(), row.left_center(), "Empty", style, wide);
-        } else {
-            draw_no_matches(ui);
-        }
-    }
+    });
     page.pointed = pointed;
     page.dragged = dragged.or(page.dragged.take());
 }
 
 /// Draws an item: a block on paper of its own, and anything else faintly without it.
-fn draw_item(
-    painter: &Painter,
-    rect: Rect,
-    texture: egui::TextureId,
-    entry: &Entry,
-    is_pointed: bool,
-) {
+fn draw_item(painter: &Painter, rect: Rect, entry: &Entry, is_pointed: bool) {
     let slot = &entry.slot;
     let (strength, color) = if entry.is_block {
         let seed = (rect.left() + rect.top()) as u32;
@@ -271,7 +237,7 @@ fn draw_item(
     };
     let top = rect.center_top() + vec2(0.0, 8.0);
     let picture = Align2::CENTER_TOP.anchor_size(top, Vec2::splat(PICTURE));
-    show_picture(painter, texture, slot, picture, strength);
+    slot.draw_picture(painter, picture, strength);
 
     let room = rect.width() - 10.0;
     let count = amount(slot.count);
@@ -348,7 +314,7 @@ fn draw_bar(ui: &mut Ui, bar: Rect, scale: f32, page: &mut InventoryPage) {
         }
     }
     let (places, chosen) = (&page.places, page.bar.chosen());
-    hud::draw_places(ui.painter(), page.texture, places, chosen, bar, scale);
+    hud::draw_places(ui.painter(), places, chosen, bar, scale);
 }
 
 /// Shows what is dragged at the pointer, and puts it where it is let go.
@@ -381,7 +347,7 @@ fn drop_dragged(ui: &mut Ui, bar: Rect, scale: f32, page: &mut InventoryPage) {
             let layer = LayerId::new(Order::Tooltip, Id::unique("dragged item"));
             let painter = ui.ctx().layer_painter(layer);
             let rect = Rect::from_center_size(at, Vec2::splat(PICTURE * 1.1));
-            show_picture(&painter, page.texture, slot, rect, 1.0);
+            slot.draw_picture(&painter, rect, 1.0);
         }
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         return;
