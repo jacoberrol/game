@@ -19,17 +19,22 @@ pub struct Solo {
 }
 
 impl Solo {
-    /// Starts the world in the file `world`, or without one, a new world that is not saved.
+    /// Starts the world in the file `world`, or without one, a new world that is not saved. With
+    /// `everything`, players have every item without limit, and a [`Session`] has to know it.
+    ///
+    /// [`Session`]: crate::session::Session
     pub fn start(
         world: Option<&Path>,
         seed: Option<u64>,
         clock: ClockOptions,
+        everything: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let world = world.map(|path| WorldFile::open(path, seed)).transpose();
         let mut config = Config {
             world: world.map_err(|error| error.to_string())?,
             clock,
             solo: true,
+            everything,
             ..Config::default()
         };
         config.seed = seed.unwrap_or(config.seed);
@@ -104,7 +109,7 @@ mod tests {
     fn a_solo_world_with_a_file_is_saved_and_closed_by_a_stop() {
         let folder = tempfile::TempDir::new().unwrap();
         let path = folder.path().join("world.db");
-        let start = |seed| Solo::start(Some(&path), seed, ClockOptions::default());
+        let start = |seed| Solo::start(Some(&path), seed, ClockOptions::default(), false);
 
         let solo = start(Some(3)).unwrap();
         assert!(WorldFile::open(&path, None).is_err(), "it is in use");

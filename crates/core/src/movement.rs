@@ -300,6 +300,33 @@ pub fn step(
     }
 }
 
+/// Moves a flying player up to this far, in blocks. Something solid stops them only in its own
+/// direction, so they slide along it. Inside something solid, they can only move out of it.
+pub fn fly(
+    settings: &Settings,
+    position: [f64; 3],
+    way: [f64; 3],
+    is_solid: impl Fn(BlockPos) -> bool,
+) -> [f64; 3] {
+    let mut body = Body {
+        settings,
+        position,
+        is_solid,
+    };
+    // In short steps, because each goes along one axis after the other, which would cut corners.
+    let longest = way
+        .iter()
+        .fold(0.0, |longest: f64, part| longest.max(part.abs()));
+    let steps = (longest / (settings.width / 2.0)).ceil();
+    for _ in 0..steps as u32 {
+        for axis in [Y, X, Z] {
+            body.slide(axis, way[axis] / steps);
+        }
+    }
+    body.position[Y] = body.position[Y].min(MAX_MOVE_HEIGHT);
+    body.position
+}
+
 /// Moves a player who is inside something solid straight up to the first height with enough room.
 /// All chunks at that place must be loaded.
 pub fn raise(settings: &Settings, player: Player, is_solid: impl Fn(BlockPos) -> bool) -> Player {

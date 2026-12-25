@@ -9,7 +9,7 @@ use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::{Inventory, InventoryError};
-use game_core::movement::{Input, Player, Settings, Space, Spaces};
+use game_core::movement::{self, Input, Player, Settings, Space, Spaces};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
 use game_proto::{
@@ -44,6 +44,8 @@ pub struct Session {
     clock: Clock,
     /// The current game, or the last one after losing the connection.
     game: Option<Game>,
+    /// The server is that of a solo game where players have every item without limit.
+    everything: bool,
     /// Where to look at the start of the first game, until it is taken.
     first_look: Option<network::Look>,
     /// The player's newest position along x and z.
@@ -147,14 +149,16 @@ pub struct Message {
 }
 
 impl Session {
-    /// Starts to connect.
-    pub fn new(url: String, name: String) -> std::io::Result<Self> {
+    /// Starts to connect. `everything` says that the server gives every item without limit, as
+    /// only one in this program can.
+    pub fn new(url: String, name: String, everything: bool) -> std::io::Result<Self> {
         Ok(Self {
             events: network::start(url.clone(), name)?,
             url,
             status: Status::Connecting,
             clock: Clock::new(Instant::now()),
             game: None,
+            everything,
             first_look: None,
             position: watch::Sender::new(None),
         })
@@ -217,7 +221,10 @@ impl Session {
 
     fn handle(&mut self, event: Event) -> Option<Vec<Material>> {
         match event {
-            Event::Joined(joined) => {
+            Event::Joined(mut joined) => {
+                if self.everything {
+                    joined.inventory = Inventory::endless(&joined.world.catalog);
+                }
                 if self.game.is_none() {
                     self.first_look = Some(joined.look);
                 }
@@ -267,6 +274,11 @@ impl Session {
         if let Some(game) = &mut self.game {
             game.move_to(playing, eyes, now);
         }
+    }
+
+    /// Whether the server has not answered the last [`move_to`](Self::move_to).
+    pub fn is_moving(&self) -> bool {
+        (self.game.as_ref()).is_some_and(|game| game.moving.is_some())
     }
 
     /// How the last [`move_to`](Self::move_to) ended, once.
@@ -443,6 +455,23 @@ impl Game {
         let _ = (self.outbound).send(client_message::Message::MoveTo(MoveTo { id, position }));
     }
 
+    /// Where the eyes of someone get who flies from `eyes` along a way. Solid blocks stop them as
+    /// they do on foot, and so does land that is not here yet, which would look like nothing.
+    pub fn fly(&self, eyes: Vec3, way: Vec3) -> Vec3 {
+        let is_solid = |pos| self.spaces.is_solid(self.terrain.block(pos));
+        let height = DVec3::Y * self.movement.eye_height();
+        let feet = (eyes.as_dvec3() - height).to_array();
+        // The camera is not exact, and could touch a wall that it slides along.
+        let feet = movement::fit(&self.movement, feet, is_solid).unwrap_or(feet);
+        let feet = movement::fly(&self.movement, feet, way.as_dvec3().to_array(), is_solid);
+        let there = (DVec3::from(feet) + height).as_vec3();
+        if self.terrain.has_land_around(there) {
+            there
+        } else {
+            eyes
+        }
+    }
+
     fn update_positions(&mut self, update: &Update, now: Instant) {
         let space = |pos: BlockPos| self.spaces.at(self.terrain.block(pos));
         let _correction =
@@ -608,6 +637,10 @@ impl Game {
             noise::material(&self.catalog, &self.numbers, ground)
         };
         (self.noises).moved(&before, self.prediction.body(), material);
+        if matches!(action, Some(Action::Craft(_))) && self.inventory.is_endless() {
+            // The server has no news about it.
+            self.noises.picked_up();
+        }
         let expected = match action {
             Some(Action::Craft(Craft { recipe, .. })) => {
                 let recipe = self.catalog.recipes().get(recipe as usize);
@@ -809,7 +842,7 @@ mod tests {
     }
 
     fn join(address: SocketAddr, name: &str) -> Session {
-        Session::new(format!("ws://{address}/play"), name.to_owned()).unwrap()
+        Session::new(format!("ws://{address}/play"), name.to_owned(), false).unwrap()
     }
 
     /// Runs the session as the window does, until `done`.
@@ -1027,10 +1060,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn people_walk_around_in_a_solo_world() {
-        let solo = Solo::start(None, None, ClockOptions::default()).unwrap();
+        let solo = Solo::start(None, None, ClockOptions::default(), false).unwrap();
         let url = solo.url.clone();
         // One of the names that they would use.
-        let mut session = Session::new(url.clone(), " Fern ".to_owned()).unwrap();
+        let mut session = Session::new(url.clone(), " Fern ".to_owned(), false).unwrap();
         crate::strollers::start(url, session.position(), " Fern ", 3).unwrap();
 
         let positions = |session: &Session| -> HashMap<String, Vec3> {
@@ -1111,8 +1144,8 @@ mod tests {
         };
         tokio::spawn(game_server::serve(listener, config));
         let mut online = join(address, "online");
-        let world = Solo::start(None, Some(SEED), ClockOptions::default()).unwrap();
-        let mut solo = Session::new(world.url.clone(), "solo".to_owned()).unwrap();
+        let world = Solo::start(None, Some(SEED), ClockOptions::default(), false).unwrap();
+        let mut solo = Session::new(world.url.clone(), "solo".to_owned(), false).unwrap();
 
         play_until(&mut online, "land", can_walk).await;
         play_until(&mut solo, "land in the solo world", can_walk).await;
@@ -1227,9 +1260,9 @@ mod tests {
             year_length: None,
             start_date: Some(start_date),
         };
-        let solo = Solo::start(None, None, options).unwrap();
+        let solo = Solo::start(None, None, options, false).unwrap();
         let url = solo.url.clone();
-        let mut session = Session::new(url, "solo".to_owned()).unwrap();
+        let mut session = Session::new(url, "solo".to_owned(), false).unwrap();
         play_until(&mut session, "the welcome", |session| {
             session.game.is_some()
         })
@@ -1514,14 +1547,14 @@ mod tests {
             ..hit
         };
         let picked_up = Noise::own(Sound::PickUp);
-        let heard = take(&mut session);
-        assert_eq!(heard[..4], [hit, hit, broken, picked_up]);
+        // By then, the player can have hit the next block or landed.
+        let (heard, mut later): (Vec<_>, Vec<_>) = (take(&mut session).into_iter())
+            .partition(|noise| noise.at == hit.at || *noise == picked_up);
+        assert_eq!(heard, [hit, hit, broken, picked_up]);
         let game = session.game.as_ref().unwrap();
         let (item, _) = game.inventory.counts().next().unwrap();
         let gained = Notice::Gained { item, count: 1 };
         assert_eq!(notices(&session, Instant::now()), [gained]);
-        // The next block may have been hit before the button was let go.
-        assert!(heard[4..].iter().all(|noise| noise.at != hit.at));
 
         // The player falls into the hole without a jump of the view.
         let landed = |session: &Session| {
@@ -1531,7 +1564,9 @@ mod tests {
         let (_, fastest) = hold(&mut session, down, Hands::default(), landed).await;
         assert!(fastest < 0.2, "{fastest}");
         Walk::settle(&mut session).await;
-        let [landing] = take(&mut session)[..] else {
+        later.retain(|noise| noise.at.is_none());
+        later.extend(take(&mut session));
+        let [landing] = later[..] else {
             panic!("not one sound");
         };
         assert!(matches!(landing.sound, Sound::Step(_)), "{landing:?}");
@@ -1669,9 +1704,59 @@ mod tests {
         stop().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_solo_player_builds_with_everything() {
+        let solo = Solo::start(None, None, ClockOptions::default(), true).unwrap();
+        let mut session = Session::new(solo.url.clone(), "Ann".to_owned(), true).unwrap();
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+        let down = Input {
+            pitch: -1.5,
+            ..Input::default()
+        };
+        let game = session.game.as_mut().unwrap();
+        assert!(game.inventory.is_endless());
+        // It can be heard, although nothing changes.
+        game.take_noises();
+        let craft = Some(Craft {
+            recipe: 0,
+            times: 1,
+        });
+        let hands = Hands {
+            craft,
+            ..Hands::default()
+        };
+        game.tick(true, down, hands);
+        let heard = game.take_noises();
+        assert!(heard.contains(&Noise::own(Sound::PickUp)));
+
+        let eye = session.eyes(Instant::now()).unwrap().as_dvec3();
+        let game = session.game.as_ref().unwrap();
+        let ahead = Input {
+            pitch: -0.5,
+            ..down
+        };
+        let target = game.target(eye, ahead.yaw, ahead.pitch).unwrap();
+        let there = target.in_front().unwrap();
+        let is = |id: Option<&str>| {
+            let block = id.map_or(AIR, |id| game.numbers.number(id).unwrap());
+            move |session: &Session| {
+                session.game.as_ref().unwrap().terrain.block(there) == Some(block)
+            }
+        };
+        let (is_gone, is_placed) = (is(None), is(Some("glass")));
+        let place = Hands {
+            place: game.numbers.number("glass"),
+            ..Hands::default()
+        };
+        hold(&mut session, ahead, place, is_placed).await;
+        hold(&mut session, ahead, DIG, is_gone).await;
+        assert!(session.game.as_ref().unwrap().inventory.is_endless());
+    }
+
     /// Joins a solo world, with the usual delay in between.
     async fn join_solo() -> (Solo, Session) {
-        let solo = Solo::start(None, None, ClockOptions::default()).unwrap();
+        let solo = Solo::start(None, None, ClockOptions::default(), false).unwrap();
         let server = solo.url.strip_prefix("ws://").unwrap();
         let server = server.strip_suffix("/play").unwrap().parse().unwrap();
         let (listener, address) = listen().await;
@@ -1718,6 +1803,43 @@ mod tests {
         storage: None,
         door: None,
     };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flight_is_stopped_by_blocks_and_land_that_is_not_here_until_it_is() {
+        let (_solo, mut session) = join_solo().await;
+        let start = session.eyes(Instant::now()).unwrap();
+        let game = session.game.as_ref().unwrap();
+        let down = game.fly(start, Vec3::NEG_Y * 3.0);
+        assert!(down.distance(start) < 0.001, "{down} is not {start}");
+
+        let mut place = start.with_y(150.0);
+        let (camera, controls) = (Camera::new(place, 0.0, 0.0), &mut Controls::default());
+        controls.captured = true;
+        let mut flight = crate::flight::Flight::new(true, Instant::now());
+        flight.toggle(&camera, controls);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Much farther than land is loaded around the player at first.
+        while place.x < start.x + 400.0 {
+            session.receive();
+            session.take_moved(Instant::now());
+            let eyes = session.eyes(Instant::now()).unwrap();
+            let game = session.game.as_ref().unwrap();
+            assert_eq!(game.fly(place, Vec3::X * 500.0), place, "no land there");
+            place = game.fly(place, Vec3::X * 0.8);
+            assert!(game.terrain.has_land_around(place));
+            let camera = Camera::new(place, 0.0, 0.0);
+            if flight.is_ahead(&camera, eyes) && !session.is_moving() {
+                session.move_to(place, Instant::now());
+            }
+            session.tick(Instant::now(), Input::default(), Hands::default());
+            assert!(Instant::now() < deadline, "stopped at {place}");
+            sleep(Duration::from_millis(10)).await;
+        }
+        session.move_to(place, Instant::now());
+        let ended = wait_for_move(&mut session, Input::default(), Hands::default()).await;
+        assert_eq!(ended, Ok(()));
+        assert!(session.eyes(Instant::now()).unwrap().distance(place) < 0.5);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_is_moved_without_a_jump_back_and_can_dig_at_once() {

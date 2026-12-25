@@ -87,6 +87,10 @@ are worth competing for.
 - Deposits cannot be dug, because machines need them and they never run out.
 - Better tools dig 3 times as fast. Carrying them is enough, and only the fastest tool counts.
 - Players can carry 1,000 items, all kinds together. What does not fit completely is not added.
+- In a solo game, players have every item without limit **(chosen by Jake)**. Placing and crafting
+  use nothing up, there is always room, and the best tool counts as carried. The blocks and what
+  is put into a storage are real and stay in a saved world. Items taken out of a storage are gone.
+  What the player carried before is kept, and there again with the normal rules (`--normal`).
 - Players dig and place up to 5 m from their eyes. They point at the first block that is solid
   or can be dug, such as a fiber plant. An open door and a ladder count with their whole block,
   except for someone inside.

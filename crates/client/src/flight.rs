@@ -1,6 +1,6 @@
-//! A camera that leaves the player, for looking at graphics in a solo game and for getting to
-//! another place quickly. The server only learns of it at the end, when it is asked to put the
-//! player where the camera is.
+//! Flying in a solo game, for looking at graphics and for getting to another place quickly. The
+//! camera leaves the player, but needs as much room. The server is asked to bring the player along
+//! now and then, so that land loads around the camera, and at the end to where the camera is.
 
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,9 @@ const SPEED: f32 = 10.0;
 const FAST_SPEED: f32 = 40.0;
 /// Longest time to move in one frame, so that the camera does not jump after a pause.
 const MAX_STEP: Duration = Duration::from_millis(100);
+/// How far the camera gets ahead of the player before the player comes along, in blocks. Land
+/// loads much farther around them.
+const LEAD: f32 = 16.0;
 /// How long to show why the player stays behind.
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 
@@ -28,6 +31,8 @@ pub struct Flight {
     allowed: bool,
     /// The view of the player while the camera is away, or `None` when not flying.
     player: Option<Camera>,
+    /// The player was brought along, and is no longer where the flight started.
+    away: bool,
     /// The server was asked to put the player here, and the camera waits for the answer.
     leaving: bool,
     /// Why the player stayed behind, and since when that is known.
@@ -42,6 +47,7 @@ impl Flight {
         Self {
             allowed,
             player: None,
+            away: false,
             leaving: false,
             notice: None,
             walk: Walk::default(),
@@ -64,14 +70,26 @@ impl Flight {
         self.leaving = self.is_on();
         if !self.leaving {
             self.player = Some(*camera);
+            self.away = false;
             self.walk = Walk::default();
             self.notice = None;
         }
         self.leaving
     }
 
-    /// Ends the flight. If the player was not moved, the view goes back to them.
+    /// Whether to bring the player along, whose eyes are here.
+    pub fn is_ahead(&self, camera: &Camera, eyes: Vec3) -> bool {
+        let ahead = (camera.position - eyes).with_y(0.0).length();
+        self.is_on() && !self.leaving && ahead > LEAD
+    }
+
+    /// The server has answered. This ends the flight if it was for that, and if the player was
+    /// not moved, the view goes back to them.
     pub fn finish(&mut self, moved: MoveResult, camera: &mut Camera, now: Instant) {
+        if !self.leaving {
+            self.away |= moved.is_ok();
+            return;
+        }
         if let Err(reason) = moved {
             self.go_back(camera);
             self.notice = Some((reason, now));
@@ -103,20 +121,23 @@ impl Flight {
         }
     }
 
-    /// The player's own body, which only the flying camera sees.
+    /// The player's own body, which only the flying camera sees, and only until the player comes
+    /// along. Then they would keep falling into the view.
     pub fn body(&mut self, look: Look, feet: Vec3, in_air: bool, now: Instant) -> Option<Figure> {
-        let yaw = self.player?.yaw;
+        let yaw = self.player.filter(|_| !self.away)?.yaw;
         self.walk.advance(now, feet, yaw, in_air);
         Some(Figure::new(look, feet, yaw, &self.walk))
     }
 
-    /// Moves the camera for a new frame: to the player's eyes, or through the air.
+    /// Moves the camera for a new frame: to the player's eyes, or through the air. `fly` says
+    /// where someone gets who wants to go from a place along a way.
     pub fn move_camera(
         &mut self,
         camera: &mut Camera,
         controls: &Controls,
         eyes: Vec3,
         now: Instant,
+        fly: impl FnOnce(Vec3, Vec3) -> Vec3,
     ) {
         let elapsed = now.saturating_duration_since(self.moved_at).min(MAX_STEP);
         self.moved_at = now;
@@ -139,7 +160,10 @@ impl Flight {
         let direction = camera.right() * input.right as f32
             + camera.direction() * input.forward as f32
             + Vec3::Y * up;
-        camera.position += direction.normalize_or_zero() * speed * elapsed.as_secs_f32();
+        let way = direction.normalize_or_zero() * speed * elapsed.as_secs_f32();
+        if way != Vec3::ZERO {
+            camera.position = fly(camera.position, way);
+        }
     }
 }
 
@@ -193,7 +217,8 @@ mod tests {
             let start = self.camera.position;
             for _ in 0..10 {
                 self.now += Duration::from_millis(10);
-                (self.flight).move_camera(&mut self.camera, &self.controls, EYES, self.now);
+                let fly = |place, way| place + way;
+                (self.flight).move_camera(&mut self.camera, &self.controls, EYES, self.now, fly);
             }
             self.camera.position - start
         }
@@ -328,6 +353,33 @@ mod tests {
         assert!(!game.flight.is_on());
         assert_eq!(game.input(), walking);
         assert_eq!(game.fly(&[KeyCode::KeyW]), Vec3::ZERO);
+    }
+
+    #[test]
+    fn the_player_comes_along_while_the_camera_flies_on() {
+        let mut game = Game::new(true);
+        let far = EYES + Vec3::new(12.0, 0.0, 12.0);
+        game.camera.position = far;
+        assert!(!game.flight.is_ahead(&game.camera, EYES), "not flying");
+        game.toggle();
+        assert!(game.flight.is_ahead(&game.camera, EYES));
+        // Land loads the same at all heights.
+        assert!(!(game.flight).is_ahead(&game.camera, far + Vec3::Y * 90.0));
+
+        // Whether that worked or not, the flight goes on from where it is.
+        for moved in [Err("no answer"), Ok(())] {
+            game.finish(moved);
+            assert!(game.flight.is_on());
+            assert_eq!(game.camera.position, far);
+            assert_eq!(game.flight.notice(game.now), None);
+        }
+        let look = PEOPLE.look_of("Fern");
+        assert!(game.flight.body(look, far, true, game.now).is_none());
+
+        assert!(game.toggle());
+        assert!(!game.flight.is_ahead(&game.camera, EYES));
+        game.finish(Ok(()));
+        assert!(!game.flight.is_on());
     }
 
     #[test]

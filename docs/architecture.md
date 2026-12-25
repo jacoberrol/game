@@ -117,6 +117,11 @@ Catalog changes take effect when the server restarts.
 - `crates/core/src/inventory.rs` counts what a player carries, by item ID, and crafts. A change
   happens completely or not at all. An inventory that is loaded above the carry limit keeps
   everything and takes nothing new until there is room.
+- **An endless inventory** (`Inventory::endless`) has every item that is not retired, and nothing
+  changes it. In a solo game with every item, the server lets each player dig, build and craft
+  with one and sets the real inventory aside, which is all that it saves. The server decides this:
+  it needs `Config::solo` and `Config::everything`, so a shared server never does it. Nothing in
+  the protocol says so, because the client starts such a server itself and knows it.
 - `Inventory` also counts what is in a storage block, with the limit of that item. Moving items
   from one to the other happens completely or not at all.
 - A storage block that holds something cannot be dug. If its item loses the `storage` behavior or
@@ -446,7 +451,7 @@ only as a hash.
   a screen with small pixels, or in a window of half the size.
 - With `--building`, `--menu` shows the crafting menu, and `--menu coal` searches in it.
   `--recipes 200` adds made-up recipes, `--scroll 900` scrolls down and `--pointer 1005,220` puts
-  the pointer there. `--full` fills the inventory. Without the menu, `--pickups 3` and `--full`
+  the pointer there. `--full` fills the inventory, and `--everything` gives every item without limit. Without the menu, `--pickups 3` and `--full`
   show the messages over the bar.
 - With `--building`, `--storage storage` shows the page of the item with that ID, and
   `--stored 4988` says how much is in it.
@@ -470,9 +475,13 @@ back once the player stops. They see no land: someone who gets nowhere jumps, an
 another way. Someone who loses the connection joins again in the same place. Someone who is
 trapped for a minute joins again at spawn with a new name, such as "Fern 2".
 
-F switches a flying camera on and off, only in a solo game. While it flies, it exists only in the
-client: the player stands still and the server does not know about it. Detail and drawing order
-follow the camera, but land still loads around the player, so the view ends about 140 m from them.
+F switches a flying camera on and off, only in a solo game. It takes as much room as a player and
+slides along solid blocks: `movement::fly` in `crates/core` uses the same box as walking. The
+client alone moves the camera. Land that is not loaded stops it too, also above the world.
+
+Land loads around the player, not the camera. So whenever the camera is more than 16 blocks ahead,
+the client asks the server to move the player to it, and the flight goes on meanwhile. The player
+falls from there until the next move. That is not heard, and their body is no longer drawn.
 
 The second F asks the server to [move the player](#server) so that their eyes are at the camera.
 Until the answer, the camera stays there and the player does nothing. Then the player goes on from

@@ -87,6 +87,9 @@ pub struct Config {
     pub clock: ClockOptions,
     /// Whether this is a solo game, where the player may move to any free place at once.
     pub solo: bool,
+    /// Whether the players of a solo game have every item without limit. What they carry in the
+    /// world is kept for later. A shared server ignores this.
+    pub everything: bool,
     /// How long a new connection has to complete the WebSocket handshake and send a valid
     /// hello.
     pub join_limit: Duration,
@@ -104,6 +107,7 @@ impl Default for Config {
             catalog: CatalogText::default(),
             clock: ClockOptions::default(),
             solo: false,
+            everything: false,
             join_limit: Duration::from_secs(10),
             send_limit: Duration::from_secs(10),
             step_times: None,

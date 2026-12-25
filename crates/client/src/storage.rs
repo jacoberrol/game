@@ -10,8 +10,8 @@ use game_proto::MoveItems;
 use crate::hud::Slot;
 use crate::icons::Icons;
 use crate::menu::{
-    MISSING, PALE_INK, draw_fold, draw_page, plain, press, scroll, show_picture, strong, thousands,
-    total_text, width, write,
+    MISSING, PALE_INK, amount, draw_fold, draw_page, plain, press, scroll, show_picture, strong,
+    thousands, total_text, width, write,
 };
 use crate::overlay::INK;
 use crate::session::position;
@@ -264,7 +264,7 @@ fn draw_row(
     }
     let wide = item.right() - at.x;
     write(&painter, at - vec2(0.0, 9.0), &slot.name, plain(16.0), wide);
-    let count = thousands(slot.count);
+    let count = amount(slot.count);
     write(&painter, at + vec2(0.0, 10.0), &count, strong(16.0), wide);
 
     let most = slot.count.min(room);

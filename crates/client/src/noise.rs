@@ -114,8 +114,12 @@ impl Noises {
     /// The player carries something else now.
     pub fn carries(&mut self, before: &Inventory, after: &Inventory) {
         if (after.counts()).any(|(item, count)| count > before.count(item)) {
-            self.waiting.push(Noise::own(Sound::PickUp));
+            self.picked_up();
         }
+    }
+
+    pub fn picked_up(&mut self) {
+        self.waiting.push(Noise::own(Sound::PickUp));
     }
 
     /// The player digs a block, after `done` inputs in a row that did so too.

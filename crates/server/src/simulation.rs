@@ -141,6 +141,8 @@ struct Simulation {
     clock: WorldClock,
     /// Whether players may move to any free place at once.
     solo: bool,
+    /// What everyone uses instead of what they carry, in a solo game with every item.
+    everything: Option<Inventory>,
     /// What every new player gets, except for their ID and the time.
     welcome: Welcome,
     /// Where new players start.
@@ -235,6 +237,7 @@ impl Simulation {
             pitch: 0.0,
         };
         let building = building();
+        let everything = (config.solo && config.everything).then(|| Inventory::endless(&catalog));
         Self {
             joins,
             no_items: Inventory::new(building.carry_limit()),
@@ -246,6 +249,7 @@ impl Simulation {
             world: World::new(generator, readers),
             clock: WorldClock::new(config.clock),
             solo: config.solo,
+            everything,
             welcome,
             spawn,
             view: columns_in_view(),
@@ -426,7 +430,7 @@ impl Simulation {
             player.digging = Some(Digging { block: pos, steps });
         } else if !self.storages.contains_key(&pos) && player.inventory.add(&dig.gives).is_ok() {
             // What is in a block would be lost, also if it is no storage any more.
-            player.needs_inventory = true;
+            player.inventory_changed();
             self.change_block(pos, AIR);
         }
     }
@@ -459,7 +463,7 @@ impl Simulation {
         let one = ItemCounts::from([(id.to_owned(), NonZeroU32::MIN)]);
         let player = &mut self.players[index];
         if player.inventory.take(&one).is_ok() {
-            player.needs_inventory = true;
+            player.inventory_changed();
             self.change_block(place, block);
         }
     }
@@ -493,7 +497,7 @@ impl Simulation {
         };
         let player = &mut self.players[index];
         if (player.inventory.craft(&self.catalog, recipe, times)).is_ok() {
-            player.needs_inventory = true;
+            player.inventory_changed();
         }
     }
 
@@ -550,7 +554,7 @@ impl Simulation {
         if moved.is_err() {
             return;
         }
-        player.needs_inventory = true;
+        player.inventory_changed();
         if contents.total() == 0 {
             self.storages.remove(&pos);
         } else {
@@ -746,6 +750,7 @@ impl Simulation {
                 requests,
                 join.outbound,
                 replace,
+                self.everything.clone(),
             ));
             any = true;
         }
@@ -800,7 +805,10 @@ struct Player {
     arriving: bool,
     /// An input that only looks where the player looks.
     look: movement::Input,
+    /// What the player digs, builds and crafts with.
     inventory: Inventory,
+    /// What the player really carries, while `inventory` is endless.
+    set_aside: Option<Inventory>,
     /// What the last input dug, unless it is done.
     digging: Option<Digging>,
     /// From the player's network task.
@@ -851,7 +859,12 @@ impl Player {
         requests: mpsc::Receiver<PlayerRequest>,
         outbound: mpsc::Sender<Bytes>,
         replace: oneshot::Sender<()>,
+        everything: Option<Inventory>,
     ) -> Self {
+        let (inventory, set_aside) = match everything {
+            Some(everything) => (everything, Some(state.inventory)),
+            None => (state.inventory, None),
+        };
         Self {
             id,
             name,
@@ -862,7 +875,8 @@ impl Player {
             },
             arriving: true,
             look: look(state.yaw, state.pitch),
-            inventory: state.inventory,
+            inventory,
+            set_aside,
             digging: None,
             requests,
             waiting: VecDeque::new(),
@@ -884,6 +898,11 @@ impl Player {
         }
     }
 
+    /// Tells the player soon. An endless inventory never changes.
+    fn inventory_changed(&mut self) {
+        self.needs_inventory = !self.inventory.is_endless();
+    }
+
     fn column(&self) -> ColumnPos {
         ColumnPos::at(self.body.position)
     }
@@ -893,7 +912,7 @@ impl Player {
             position: self.body.position,
             yaw: self.look.yaw,
             pitch: self.look.pitch,
-            inventory: self.inventory.clone(),
+            inventory: self.set_aside.as_ref().unwrap_or(&self.inventory).clone(),
         }
     }
 
@@ -3651,6 +3670,109 @@ mod tests {
         let mut game = Game::open(&path);
         assert_eq!(game.stored(chest), owned([("wood", 5)]));
         assert_eq!(game.stock(), stock);
+    }
+
+    /// Lets a player fall to where `hole` was. Returns a block beside it, and how to look at it.
+    fn fall_into_hole(game: &mut Game, client: &mut Client, hole: BlockPos) -> (BlockPos, Input) {
+        (0..20).for_each(|_| game.run(client, None));
+        let look = Input {
+            yaw: std::f64::consts::FRAC_PI_2,
+            pitch: -0.5,
+            ..DOWN
+        };
+        (beside(hole, 1, 0, 0), look)
+    }
+
+    #[test]
+    fn building_with_everything_uses_up_nothing_and_keeps_what_is_really_carried() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let real = owned([("planks", 3), ("wood", 1000 - 3)]);
+        let mut game = Game::open(&path);
+        let client = game.join("Ann");
+        game.give(&client, &[("planks", 3), ("wood", 1000 - 3)]);
+        game.simulation.stop().unwrap();
+
+        let everything = || Config {
+            world: Some(WorldFile::open(&path, None).unwrap()),
+            solo: true,
+            everything: true,
+            ..Config::default()
+        };
+        let mut game = Game::with(everything());
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let endless = game.player(&client).inventory.clone();
+        assert!(endless.is_endless());
+        let pos = ground(&game);
+        // With the best tool, and although there is really no room.
+        let grass = game.dig_down(&mut client, pos);
+        assert_eq!(grass, 4);
+        let (side, look) = fall_into_hole(&mut game, &mut client, pos);
+        let input = |action| Input { action, ..look };
+        for block in ["lantern", "ladder", "rock", "storage"] {
+            while !game.act(&mut client, input(dig(side)), side) {}
+            let number = game.number(block);
+            assert!(
+                game.act(&mut client, input(place(number, side)), side),
+                "{block}"
+            );
+        }
+        let pos = side;
+        let craft = game.craft("metal_block", 1);
+        game.run(&mut client, craft);
+        // What is put in is really there, up to the limit of the storage.
+        let coal = game.number("coal");
+        let mut run = |game: &mut Game, action| {
+            game.act(&mut client, input(action), pos);
+        };
+        run(&mut game, open(pos));
+        run(&mut game, put(pos, coal, 5001));
+        assert_eq!(game.stored(pos), []);
+        run(&mut game, put(pos, coal, 5000));
+        assert_eq!(game.stored(pos), owned([("coal", 5000)]));
+        run(&mut game, take(pos, coal, 4000));
+
+        assert_eq!(game.player(&client).inventory, endless);
+        // Joining again, leaving, and a killed server do not change it either.
+        let client = game.join("Ann");
+        assert_eq!(game.named(&client.inventory), real);
+        drop(client);
+        game.wait_until("Ann leaving", |simulation| simulation.players.is_empty());
+        game.wait_until_saved();
+        game.kill();
+
+        let mut game = Game::open(&path);
+        let client = game.join("Ann");
+        assert_eq!(game.carried(&client), real);
+        assert_eq!(game.stored(pos), owned([("coal", 1000)]));
+    }
+
+    #[test]
+    fn only_a_solo_game_has_everything() {
+        for (solo, everything) in [(false, true), (true, false), (false, false)] {
+            let mut game = Game::with(Config {
+                solo,
+                everything,
+                ..Config::default()
+            });
+            let mut client = game.join("Ann");
+            game.load(&mut client);
+            let pos = ground(&game);
+            game.dig_down(&mut client, pos);
+            let (side, look) = fall_into_hole(&mut game, &mut client, pos);
+            let input = |action| Input { action, ..look };
+            while !game.act(&mut client, input(dig(side)), side) {}
+            let [lantern, dirt] = ["lantern", "dirt"].map(|id| game.number(id));
+            let craft = game.craft("planks", 1);
+            game.run(&mut client, craft);
+            assert!(!game.act(&mut client, input(place(lantern, side)), side));
+            assert_eq!(game.carried(&client), owned([("dirt", 2)]));
+            // The same with something that is there.
+            assert!(game.act(&mut client, input(place(dirt, side)), side));
+            assert_eq!(game.carried(&client), owned([("dirt", 1)]));
+            game.assert_knows_everything(&mut client);
+        }
     }
 
     /// The same stock with a quarter of each item turned back into what it is made of. Crafting
