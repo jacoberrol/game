@@ -179,6 +179,12 @@ tools/secret.sh run retro-diffusion cargo run -p game-assets -- --max-cost 0.50
 cargo run -p game-assets -- --reuse-raw       # redo every texture that has a raw image, free
 ```
 
+Providers may return a solid image even when asked for a see-through background. For a texture
+marked `transparent`, `clear` in the manifest lists colors of the raw image that become fully
+see-through before the palette step. A color the raw image does not contain is an error. A
+`transparent` texture that ends up with no see-through pixels is not written; add `clear` and
+finish the same image with `--reuse-raw`, which is free.
+
 Each paid request is saved in `assets/raw/` before it is sent, so an interrupted run does not
 pay twice. The next run collects an image that was already ordered, for free, or sends a
 request that got no answer again with the same ID, which the provider charges only once. It

@@ -63,6 +63,29 @@ impl Picture {
         })
     }
 
+    /// Makes every pixel of these colors see-through. Each color must be in the picture.
+    pub fn clear(&mut self, colors: &[[u8; 3]]) -> Result<(), String> {
+        let has_color = |[r, g, b, a]: [u8; 4], color| a > 0 && [r, g, b] == color;
+        for &color in colors {
+            if !self.pixels.iter().any(|&pixel| has_color(pixel, color)) {
+                let [r, g, b] = color;
+                return Err(format!(
+                    "its `clear` color {r:02x}{g:02x}{b:02x} is not in the raw image"
+                ));
+            }
+        }
+        for pixel in &mut self.pixels {
+            if colors.iter().any(|&color| has_color(*pixel, color)) {
+                *pixel = CLEAR;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_see_through(&self) -> bool {
+        self.pixels.contains(&CLEAR)
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         encode_png(self.size, self.size, &self.pixels)
     }
@@ -111,19 +134,22 @@ pub fn shrink(picture: &Picture) -> Result<Picture, String> {
     }))
 }
 
+/// Reads a color written as `rrggbb`.
+pub fn parse_color(text: &str) -> Result<[u8; 3], String> {
+    let bad = || format!("{text:?} is not a color like 6b4731");
+    if text.len() != 6 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let value = u32::from_str_radix(text, 16).map_err(|_| bad())?;
+    let [_, r, g, b] = value.to_be_bytes();
+    Ok([r, g, b])
+}
+
 /// Reads one `rrggbb` color per line.
 pub fn parse_palette(text: &str) -> Result<Vec<[u8; 3]>, String> {
     let colors = text
         .lines()
-        .map(|line| {
-            let bad = || format!("{line:?} is not a color like 6b4731");
-            if line.len() != 6 || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(bad());
-            }
-            let value = u32::from_str_radix(line, 16).map_err(|_| bad())?;
-            let [_, r, g, b] = value.to_be_bytes();
-            Ok([r, g, b])
-        })
+        .map(parse_color)
         .collect::<Result<Vec<_>, _>>()?;
     if colors.is_empty() {
         return Err("the palette is empty".into());
@@ -290,6 +316,34 @@ mod tests {
             matched,
             Picture::from_fn(16, |x, _| if x < 8 { RED } else { BLUE })
         );
+    }
+
+    #[test]
+    fn only_the_listed_colors_become_see_through() {
+        let mut picture = Picture::from_fn(16, |x, _| match x {
+            0 => RED,
+            1 => [200, 30, 31, 255],
+            _ => BLUE,
+        });
+        assert!(!picture.has_see_through());
+        picture.clear(&[[200, 30, 30]]).unwrap();
+        assert!(picture.has_see_through());
+        assert_eq!(
+            picture,
+            Picture::from_fn(16, |x, _| match x {
+                0 => CLEAR,
+                1 => [200, 30, 31, 255],
+                _ => BLUE,
+            })
+        );
+    }
+
+    #[test]
+    fn a_clear_color_must_be_in_the_picture() {
+        // The color of a see-through pixel does not count.
+        let mut picture = Picture::from_fn(16, |x, _| if x == 0 { [1, 2, 3, 0] } else { RED });
+        let error = picture.clear(&[[200, 30, 30], [1, 2, 3]]).unwrap_err();
+        assert!(error.contains("010203"), "{error}");
     }
 
     #[test]
