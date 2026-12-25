@@ -5,7 +5,7 @@ use game_core::catalog::{Catalog, Item, Look, Pattern};
 use glam::{I16Vec3, IVec3, Mat3, Vec2, Vec3};
 
 use crate::camera::Camera;
-use crate::looks::{colors_from_id, look_of};
+use crate::looks::{colored_look, look_of};
 use crate::mesh::{self, Looks, MAX_DETAIL, Mesh, Shape, Vertex};
 use crate::render::{Gpu, Picture, PictureView, Scene};
 
@@ -141,15 +141,8 @@ pub fn item_corners(items: &[Item], number: u32) -> [Vec2; 2] {
 
 /// What to draw for an item: blocks, and which pieces to make of each.
 fn layers(catalog: &Catalog, item: &Item) -> Vec<(Look, &'static [Placed])> {
-    let own = |look: Option<&Look>, id: &str| {
-        let mut look = look.cloned().unwrap_or_default();
-        if look.colors.is_empty() {
-            look.colors = colors_from_id(id).to_vec();
-        }
-        look
-    };
     if let Some(block) = &item.block {
-        let look = own(block.look.as_ref(), &item.id);
+        let look = colored_look(block.look.as_ref(), &item.id);
         if look.pattern == Pattern::Door {
             return vec![(look, &DOOR)];
         }
@@ -175,13 +168,13 @@ fn layers(catalog: &Catalog, item: &Item) -> Vec<(Look, &'static [Placed])> {
     let source = catalog.items().iter().find_map(|other| {
         let block = other.block.as_ref()?;
         let gives = &block.dig.as_ref()?.gives;
-        let look = || own(block.look.as_ref(), &other.id);
+        let look = || colored_look(block.look.as_ref(), &other.id);
         gives.contains_key(&item.id).then(look)
     });
     let Some(look) = source else {
         let look = Look {
             rounding: 0.2,
-            ..own(None, &item.id)
+            ..colored_look(None, &item.id)
         };
         return vec![(look, &PARCEL)];
     };

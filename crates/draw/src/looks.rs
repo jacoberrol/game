@@ -33,12 +33,7 @@ pub fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Look
     let mut insides = Vec::new();
     let looks = entries.map(|(number, id)| {
         let block = catalog.item(id).and_then(|item| item.block.as_ref());
-        let mut look = block
-            .and_then(|block| block.look.clone())
-            .unwrap_or_default();
-        if look.colors.is_empty() {
-            look.colors = colors_from_id(id).to_vec();
-        }
+        let look = colored_look(block.and_then(|block| block.look.as_ref()), id);
         let (mut shape, material) = look_of(&look);
         shape.light = catalog.item(id).and_then(|item| item.light).unwrap_or(0);
         shape.role = spaces.role(number);
@@ -51,6 +46,15 @@ pub fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Look
     let looks: Vec<_> = looks.collect();
     let (looks, materials) = looks.into_iter().chain(insides).unzip();
     (Looks(looks), materials)
+}
+
+/// The look for the item with this ID. Without any colors, it gets some that depend on the ID.
+pub fn colored_look(look: Option<&Look>, id: &str) -> Look {
+    let mut look = look.cloned().unwrap_or_default();
+    if look.colors.is_empty() {
+        look.colors = colors_from_id(id).to_vec();
+    }
+    look
 }
 
 /// What the mesh and what the shader need for a look.
@@ -109,7 +113,7 @@ fn material(look: &Look) -> Material {
 }
 
 /// Three colors that are always the same for an ID, and most likely unlike those of others.
-pub fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
+fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
     let mut random = Random::from_text(id);
     let mut random = || random.fraction();
     let color = |hue: f32, saturation: f32, brightness: f32| {
