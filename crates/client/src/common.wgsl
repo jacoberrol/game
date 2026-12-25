@@ -1,4 +1,5 @@
-// Light, sky and noise. Comes before each of the other shaders. `OUTLINE_END` is from `render.rs`.
+// Light, sky and noise. Comes before each of the other shaders. `OUTLINE_END` and
+// the numbers of `glow.rs` are from `render.rs`.
 
 // The same as `View` in `render.rs`.
 struct View {
@@ -31,6 +32,19 @@ struct View {
 }
 
 @group(0) @binding(0) var<uniform> view: View;
+// `GlowMap` in `render.rs`: for each cube of blocks, 1 more than its slot in the pages, or 0 where
+// no block shines.
+@group(0) @binding(2) var<storage, read> glow_index: array<u32>;
+@group(0) @binding(3) var glow_sampler: sampler;
+// How much light is left of `MAX_LIGHT`, and how much of a place is not solid.
+@group(0) @binding(4) var glow_page_0: texture_3d<f32>;
+@group(0) @binding(5) var glow_page_1: texture_3d<f32>;
+@group(0) @binding(6) var glow_page_2: texture_3d<f32>;
+@group(0) @binding(7) var glow_page_3: texture_3d<f32>;
+@group(0) @binding(8) var glow_page_4: texture_3d<f32>;
+@group(0) @binding(9) var glow_page_5: texture_3d<f32>;
+@group(0) @binding(10) var glow_page_6: texture_3d<f32>;
+@group(0) @binding(11) var glow_page_7: texture_3d<f32>;
 @group(1) @binding(0) var shadow_maps: texture_depth_2d_array;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
 // The part of `view.shadow` for the map that is being drawn.
@@ -73,7 +87,8 @@ fn lit_color(
     let from_above = light_steps(smoothstep(0.0, 0.8, dot(normal, ABOVE) + soft + border * 0.5));
     let uneven = open + 0.12 * (noise_at(p * 3.0, pixel * 3.0) - 0.5);
     let corner = soft_step(0.34, uneven, max(0.06, 0.7 * fwidth(uneven)));
-    let light = (mix(view.shade.rgb, view.sunlit.rgb, steps.x) + view.above.rgb * from_above.x)
+    let daylight = mix(view.shade.rgb, view.sunlit.rgb, steps.x) + view.above.rgb * from_above.x;
+    let light = with_glow(daylight, color, world, normal, soft)
         * mix(vec3f(0.80, 0.78, 0.86), vec3f(1.0), corner);
 
     let slant = fract((p.x + p.y * 0.9 + 0.05 * noise(p * 4.0)) * 6.0) - 0.5;
@@ -82,6 +97,80 @@ fn lit_color(
         * smoothstep(0.35, 0.55, noise(p * 1.4 + 70.0))
         * (1.0 - smoothstep(0.008, 0.028, pixel));
     return mix(color * light, INK, stroke * strokes * 0.20 * view.shade.w);
+}
+
+// The light of a flame, and what is left of it on grass, leaves and blue cloth. With only the
+// first, green would look like mustard.
+const FLAME = vec3f(1.0, 0.62, 0.27);
+const PALE_FLAME = vec3f(0.80, 0.80, 0.58);
+const BRIGHTNESS = vec3f(0.30, 0.59, 0.11);
+
+// Adds the light of blocks to `light`, as far as it is stronger. `color` is that of the paint.
+fn with_glow(light: vec3f, color: vec3f, world: vec3f, normal: vec3f, soft: f32) -> vec3f {
+    let there = glow_at(world + normal * 0.5);
+    if there.x <= 0.0 {
+        return light;
+    }
+    let pixel = distance(world, view.camera.xyz) * view.camera.w;
+    // Uneven borders, in blocks. Not at the very end, so that no light reaches further than it
+    // should.
+    let uneven = 0.9 * (noise3(world * 0.6 + 5.0) - 0.5) + 0.25 * (noise3(world * 2.3) - 0.5);
+    let left = there.x + uneven * min(0.5 * there.x, 1.0);
+    // Two painted rings around what shines, and beyond them a light that fades into the dark.
+    let blur = max(0.07, 1.5 * pixel);
+    var strength = 0.42 * smoothstep(0.0, 5.6, left) + 0.24 * soft_step(6.8, left, blur)
+        + 0.32 * soft_step(9.3, left, blur);
+    // Light gets weaker by 1 for each block of the way, so the difference between two places
+    // says how much a surface faces it. Not on the sides of cubes, with no light inside.
+    let behind = glow_at(world - normal * 0.4);
+    let facing = clamp((there.x - behind.x) / 0.9, -1.0, 1.0) + soft;
+    let shaded = 1.0 - soft_step(0.12, facing, 0.10);
+    strength *= 1.0 - 0.62 * shaded * smoothstep(0.7, 0.95, behind.y);
+    // Strong greens and blues keep their color, and gray becomes only a little warm.
+    let cool = max(color.g, color.b);
+    let most = max(max(color.r, cool), 0.001);
+    let strong = smoothstep(0.2, 0.6, 1.0 - min(min(color.r, color.g), color.b) / most);
+    let pale = smoothstep(-0.45, 0.20, (cool - color.r) / most) * mix(0.3, 1.0, strong);
+    let glow = strength * mix(FLAME, PALE_FLAME, pale);
+    // The light of the night counts less than that of the day, so that even weak light is warm.
+    let bright = dot(glow, BRIGHTNESS);
+    let already = dot(light, BRIGHTNESS);
+    let part = max(bright - already * already / (already + 0.15), 0.0) / max(bright, 0.001);
+    // Less of the blue of the night, or both together would be gray.
+    return light * (1.0 - 0.6 * part) + glow * part;
+}
+
+// How much light of blocks is left at a place, in blocks, and how much there is not solid.
+fn glow_at(world: vec3f) -> vec2f {
+    let cube = vec3i(floor(world / GLOW_CUBE));
+    if cube.y < 0 || cube.y >= GLOW_INDEX_HEIGHT {
+        return vec2f();
+    }
+    let around = cube.xz & vec2i(GLOW_INDEX_WIDTH - 1);
+    let number = glow_index[(around.y * GLOW_INDEX_HEIGHT + cube.y) * GLOW_INDEX_WIDTH + around.x];
+    if number == 0 {
+        return vec2f();
+    }
+    let slot = (number - 1) % (GLOW_PAGE.x * GLOW_PAGE.y * GLOW_PAGE.z);
+    let corner = vec3u(slot, slot / GLOW_PAGE.x, slot / (GLOW_PAGE.x * GLOW_PAGE.y)) % GLOW_PAGE;
+    let width = GLOW_CUBE + 2.0;
+    let at = (vec3f(corner) * width + 1.0 + world - vec3f(cube) * GLOW_CUBE) / (vec3f(GLOW_PAGE) * width);
+    let found = glow_texel((number - 1) / (GLOW_PAGE.x * GLOW_PAGE.y * GLOW_PAGE.z), at);
+    // Solid blocks have no light and must not count.
+    return vec2f(MAX_LIGHT * found.x / max(found.y, 0.02), found.y);
+}
+
+fn glow_texel(page: u32, at: vec3f) -> vec2f {
+    switch page {
+        case 0: { return textureSampleLevel(glow_page_0, glow_sampler, at, 0.0).xy; }
+        case 1: { return textureSampleLevel(glow_page_1, glow_sampler, at, 0.0).xy; }
+        case 2: { return textureSampleLevel(glow_page_2, glow_sampler, at, 0.0).xy; }
+        case 3: { return textureSampleLevel(glow_page_3, glow_sampler, at, 0.0).xy; }
+        case 4: { return textureSampleLevel(glow_page_4, glow_sampler, at, 0.0).xy; }
+        case 5: { return textureSampleLevel(glow_page_5, glow_sampler, at, 0.0).xy; }
+        case 6: { return textureSampleLevel(glow_page_6, glow_sampler, at, 0.0).xy; }
+        default: { return textureSampleLevel(glow_page_7, glow_sampler, at, 0.0).xy; }
+    }
 }
 
 // The brightness in three steps, and how much of the darkest shade there is.

@@ -23,7 +23,7 @@ pub struct Item {
     #[serde(default)]
     pub retired: bool,
     pub block: Option<Block>,
-    /// Light level the item gives off.
+    /// How many blocks far it shines when it is placed, from 1 to [`MAX_LIGHT`].
     pub light: Option<u8>,
     pub tool: Option<Tool>,
     /// What it sounds like. Without one, it sounds like the default.
@@ -201,6 +201,9 @@ impl TryFrom<String> for Color {
     }
 }
 
+/// The farthest that a block can shine.
+pub const MAX_LIGHT: u8 = 15;
+
 /// Most colors in one list.
 pub const MAX_COLORS: usize = 3;
 
@@ -281,6 +284,7 @@ impl Catalog {
         catalog.check_looks()?;
         catalog.check_digging()?;
         catalog.check_tools()?;
+        catalog.check_lights()?;
         catalog.check_references()?;
         catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
@@ -325,6 +329,16 @@ impl Catalog {
         let is_wrong = |tool: &Tool| !(1.0..=100.0).contains(&tool.speed);
         match (self.items.iter()).find(|item| item.tool.as_ref().is_some_and(is_wrong)) {
             Some(item) => Err(CatalogError::Tool {
+                item: item.id.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn check_lights(&self) -> Result<(), CatalogError> {
+        let is_wrong = |light: u8| !(1..=MAX_LIGHT).contains(&light);
+        match (self.items.iter()).find(|item| item.light.is_some_and(is_wrong)) {
+            Some(item) => Err(CatalogError::Light {
                 item: item.id.clone(),
             }),
             None => Ok(()),
@@ -417,6 +431,10 @@ pub enum CatalogError {
     Tool {
         item: String,
     },
+    /// It shines too far, or not at all.
+    Light {
+        item: String,
+    },
     UnknownItem {
         output: String,
         item: String,
@@ -442,6 +460,12 @@ impl fmt::Display for CatalogError {
             }
             Self::Tool { item } => {
                 write!(f, "invalid tool \"{item}\": speed must be from 1 to 100")
+            }
+            Self::Light { item } => {
+                write!(
+                    f,
+                    "invalid light of \"{item}\": it must be from 1 to {MAX_LIGHT}"
+                )
             }
             Self::UnknownItem { output, item } => {
                 write!(

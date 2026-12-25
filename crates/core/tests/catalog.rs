@@ -348,6 +348,20 @@ fn rejects_inputs_that_are_not_raw() {
 }
 
 #[test]
+fn light_reaches_1_to_15_blocks() {
+    let parse =
+        |light: i32| Catalog::parse(&items(&[("lamp", &format!("light = {light}"))]), NO_RECIPES);
+    for light in [1, 12, 15] {
+        let lamp = parse(light).unwrap().item("lamp").unwrap().light;
+        assert_eq!(lamp.map(i32::from), Some(light));
+    }
+    for light in [0, 16, 255] {
+        let error = parse(light).unwrap_err();
+        assert!(matches!(error, CatalogError::Light { item } if item == "lamp"));
+    }
+}
+
+#[test]
 fn rejects_unknown_fields() {
     for extra in ["lihgt = 3", "block = { solid = true, light = 3 }"] {
         let error = Catalog::parse(&items(&[("mud", extra)]), NO_RECIPES).unwrap_err();

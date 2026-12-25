@@ -8,6 +8,7 @@ mod decorations;
 mod figure;
 mod flight;
 mod foliage;
+mod glow;
 mod hair;
 mod hud;
 mod icons;
