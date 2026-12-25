@@ -174,6 +174,11 @@ mod tests {
     use crate::world::tests::MOVEMENT;
 
     impl Prediction {
+        /// How many inputs the server has not handled yet, as far as is known here.
+        pub fn waiting(&self) -> usize {
+            self.pending.len()
+        }
+
         /// Makes the prediction wrong.
         pub fn misplace(&mut self, change: DVec3) {
             self.body.position = (DVec3::from(self.body.position) + change).into();

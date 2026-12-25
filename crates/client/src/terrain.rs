@@ -364,6 +364,12 @@ impl Terrain {
         self.sources.remove(&column);
     }
 
+    /// How many columns there are.
+    #[cfg(test)]
+    pub fn columns(&self) -> usize {
+        self.columns.len()
+    }
+
     /// The block at a position, or `None` if its column is not here.
     pub fn block(&self, pos: BlockPos) -> Option<u16> {
         let chunk = pos.chunk();

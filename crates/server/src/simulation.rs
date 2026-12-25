@@ -24,8 +24,10 @@ use game_proto::{
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message as Frame;
 
 use crate::clock::WorldClock;
+use crate::pace::Pace;
 use crate::saving::{self, Changes, PlayerState, Saver, Unsaved};
 use crate::world::{ColumnPos, World};
 use crate::{CatalogText, Config, encode, log};
@@ -63,7 +65,7 @@ const REQUEST_QUEUE: usize = 64;
 pub struct Join {
     pub name: String,
     /// Encoded messages to the player. The player is gone when it closes.
-    pub outbound: mpsc::Sender<Bytes>,
+    pub outbound: mpsc::Sender<Frame>,
     /// Gets its value once the welcome is sent.
     pub accepted: oneshot::Sender<Accepted>,
 }
@@ -81,6 +83,8 @@ pub struct Accepted {
 pub enum PlayerRequest {
     Input(Input),
     MoveTo(MoveTo),
+    /// The content of a pong of the WebSocket.
+    Pong(Bytes),
 }
 
 /// The built-in rules for building.
@@ -143,6 +147,8 @@ struct Simulation {
     solo: bool,
     /// What everyone uses instead of what they carry, in a solo game with every item.
     everything: Option<Inventory>,
+    /// How long land may take to arrive before the player is disconnected.
+    send_limit: Duration,
     /// What every new player gets, except for their ID and the time.
     welcome: Welcome,
     /// Where new players start.
@@ -167,7 +173,7 @@ struct Simulation {
     /// The first step that may write again.
     next_save: u64,
     /// The encoded list of all players.
-    player_list: Bytes,
+    player_list: Frame,
     last_id: u32,
     steps: u64,
 }
@@ -249,6 +255,7 @@ impl Simulation {
             world: World::new(generator, readers),
             clock: WorldClock::new(config.clock),
             solo: config.solo,
+            send_limit: config.send_limit,
             everything,
             welcome,
             spawn,
@@ -260,7 +267,7 @@ impl Simulation {
             unsaved_storages: Unsaved::default(),
             saver,
             next_save: 0,
-            player_list: Bytes::new(),
+            player_list: Frame::Binary(Bytes::new()),
             last_id: 0,
             steps: 0,
         }
@@ -272,7 +279,9 @@ impl Simulation {
         self.world.receive();
 
         let left: Vec<_> = (self.players)
-            .extract_if(.., |player| !player.receive(self.solo))
+            .extract_if(.., |player| {
+                !player.receive(self.solo, self.steps) || player.pace.is_stuck(self.send_limit)
+            })
             .collect();
         for player in &left {
             self.remember(player.name.clone(), player.state());
@@ -315,6 +324,7 @@ impl Simulation {
             player.send_player_list(&self.player_list);
             player.drop_columns();
             player.send_columns(&self.view, &mut self.world);
+            player.send_ping(self.steps);
         }
 
         if self.steps.is_multiple_of(STEPS_PER_UNLOAD) {
@@ -594,8 +604,21 @@ impl Simulation {
         }
     }
 
-    /// Tells a player what changed, as far as the queue has room. The rest waits.
+    /// Tells a player what changed, if the queue has room for that and the positions after it.
+    /// Otherwise everything waits: with constant changes, a slow connection would never have room
+    /// for the positions.
     fn send_changes(&mut self, index: usize) {
+        let outbound = &self.players[index].outbound;
+        let half = outbound.max_capacity() / 2;
+        // Many changed blocks can need more than the whole queue.
+        let mut room = (self.players[index].messages_waiting() + 1).min(half);
+        if !self.steps.is_multiple_of(STEPS_PER_POSITIONS) {
+            // Leaves the positions of the next step their room.
+            room += half;
+        }
+        if outbound.capacity() < room {
+            return;
+        }
         self.players[index].send_changed_blocks();
         self.players[index].send_move_answer();
         if self.players[index].needs_inventory {
@@ -770,7 +793,7 @@ impl Simulation {
         }
     }
 
-    fn positions_for(&self, player: &Player) -> Bytes {
+    fn positions_for(&self, player: &Player) -> Frame {
         let center = player.column();
         let others = (self.players.iter())
             .filter(|other| other.id != player.id && other.column().is_within(VIEW_REACH, center))
@@ -822,7 +845,9 @@ struct Player {
     allowance: u32,
     /// Number of the last input that ran or was skipped.
     last_input: u64,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: mpsc::Sender<Frame>,
+    /// How much land the connection can take.
+    pace: Pace,
     /// Tells the network task that someone else has joined with this name.
     replace: oneshot::Sender<()>,
     needs_player_list: bool,
@@ -857,7 +882,7 @@ impl Player {
         name: String,
         state: PlayerState,
         requests: mpsc::Receiver<PlayerRequest>,
-        outbound: mpsc::Sender<Bytes>,
+        outbound: mpsc::Sender<Frame>,
         replace: oneshot::Sender<()>,
         everything: Option<Inventory>,
     ) -> Self {
@@ -884,6 +909,7 @@ impl Player {
             allowance: 0,
             last_input: 0,
             outbound,
+            pace: Pace::new(),
             replace,
             needs_player_list: true,
             // The welcome has it.
@@ -934,7 +960,7 @@ impl Player {
     }
 
     /// Takes in new requests, up to the next move. Returns false if the player left.
-    fn receive(&mut self, may_move: bool) -> bool {
+    fn receive(&mut self, may_move: bool, step: u64) -> bool {
         // Limited, because a player could send faster than this loop reads.
         for _ in 0..REQUEST_QUEUE {
             match self.requests.try_recv() {
@@ -946,6 +972,7 @@ impl Player {
                 }
                 // On a shared server, nobody can.
                 Ok(PlayerRequest::MoveTo(_)) => {}
+                Ok(PlayerRequest::Pong(content)) => self.pace.pong(&content, step),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return false,
             }
@@ -985,11 +1012,16 @@ impl Player {
 
     /// Whether something changed that the player was not told yet.
     fn lacks_changes(&self) -> bool {
-        self.needs_inventory
-            || !self.changed.is_empty()
-            || (self.needs_storage && self.open_storage.is_some())
-            || self.lost_storage.is_some()
-            || self.move_answer.is_some()
+        self.messages_waiting() > 0
+    }
+
+    /// How many messages it takes to tell the player everything that changed.
+    fn messages_waiting(&self) -> usize {
+        self.changed.len().div_ceil(MAX_CHANGED_BLOCKS)
+            + usize::from(self.needs_inventory)
+            + usize::from(self.needs_storage && self.open_storage.is_some())
+            + usize::from(self.lost_storage.is_some())
+            + usize::from(self.move_answer.is_some())
     }
 
     /// Sends the blocks that changed, as far as the queue has room.
@@ -1037,7 +1069,7 @@ impl Player {
         }
     }
 
-    fn send_player_list(&mut self, list: &Bytes) {
+    fn send_player_list(&mut self, list: &Frame) {
         if self.needs_player_list && self.outbound.try_send(list.clone()).is_ok() {
             self.needs_player_list = false;
         }
@@ -1080,12 +1112,24 @@ impl Player {
             let message = world.message(column);
             // The other half of the queue is for everything that should not wait.
             sending &= sent < COLUMNS_PER_STEP
+                && self.pace.has_room()
                 && self.outbound.capacity() > self.outbound.max_capacity() / 2;
+            let size = message.as_ref().map_or(0, Frame::len);
             sending =
                 sending && message.is_some_and(|message| self.outbound.try_send(message).is_ok());
             if sending {
                 self.columns.insert(column);
+                self.pace.land_sent(size);
             }
+        }
+    }
+
+    /// Asks when the land sent so far has arrived. If the queue is full, the next step does.
+    fn send_ping(&mut self, step: u64) {
+        if let Some(content) = self.pace.next_ping()
+            && self.outbound.try_send(Frame::Ping(content)).is_ok()
+        {
+            self.pace.ping_sent(step);
         }
     }
 }
@@ -1174,7 +1218,7 @@ mod tests {
     struct Client {
         id: u32,
         spawn: [f64; 3],
-        messages: mpsc::Receiver<Bytes>,
+        messages: mpsc::Receiver<Frame>,
         requests: mpsc::Sender<PlayerRequest>,
         replaced: oneshot::Receiver<()>,
         last_number: u64,
@@ -1266,7 +1310,7 @@ mod tests {
             };
             self.joins.send(join).unwrap();
             self.simulation.step();
-            let welcome = ServerMessage::decode(messages.try_recv().unwrap()).unwrap();
+            let welcome = ServerMessage::decode(messages.try_recv().unwrap().into_data()).unwrap();
             let Some(Message::Welcome(welcome)) = welcome.message else {
                 panic!("expected the welcome first, got {welcome:?}");
             };
@@ -1329,8 +1373,22 @@ mod tests {
         }
 
         fn read(&mut self) {
-            while let Ok(bytes) = self.messages.try_recv() {
-                match ServerMessage::decode(bytes).unwrap().message.unwrap() {
+            while self.read_one() {}
+        }
+
+        /// Reads the next message, if there is one.
+        fn read_one(&mut self) -> bool {
+            if let Ok(frame) = self.messages.try_recv() {
+                if let Frame::Ping(content) = frame {
+                    // Fails if the player was replaced.
+                    let _ = self.requests.try_send(PlayerRequest::Pong(content));
+                    return true;
+                }
+                match ServerMessage::decode(frame.into_data())
+                    .unwrap()
+                    .message
+                    .unwrap()
+                {
                     Message::PlayerList(list) => {
                         self.names = list.players.into_iter().map(|player| player.name).collect();
                     }
@@ -1371,7 +1429,9 @@ mod tests {
                     }
                     other => panic!("unexpected {other:?}"),
                 }
+                return true;
             }
+            false
         }
 
         fn sees(&self, other: &Self) -> bool {
@@ -1567,7 +1627,7 @@ mod tests {
             let mut clocks = 0;
             while let Ok(bytes) = client.messages.try_recv() {
                 if let Some(Message::Positions(positions)) =
-                    ServerMessage::decode(bytes).unwrap().message
+                    ServerMessage::decode(bytes.into_data()).unwrap().message
                 {
                     clocks += u32::from(positions.clock.is_some());
                 }
@@ -1603,7 +1663,7 @@ mod tests {
             pos.y().into(),
             pos.z().into(),
         ]));
-        let message = ServerMessage::decode(message.unwrap()).unwrap();
+        let message = ServerMessage::decode(message.unwrap().into_data()).unwrap();
         let Some(Message::ChunkColumn(column)) = message.message else {
             panic!("expected a column, got {message:?}");
         };
@@ -2046,7 +2106,8 @@ mod tests {
                     }
                 }
                 let now = self.simulation.world.message(ColumnPos { x, z }).unwrap();
-                let Some(Message::ChunkColumn(now)) = ServerMessage::decode(now).unwrap().message
+                let Some(Message::ChunkColumn(now)) =
+                    ServerMessage::decode(now.into_data()).unwrap().message
                 else {
                     panic!("expected a column");
                 };
@@ -2067,7 +2128,9 @@ mod tests {
                     message = simulation.world.message(ColumnPos { x, z });
                     message.is_some()
                 });
-                let message = ServerMessage::decode(message.unwrap()).unwrap().message;
+                let message = ServerMessage::decode(message.unwrap().into_data())
+                    .unwrap()
+                    .message;
                 let Some(Message::ChunkColumn(column)) = message else {
                     panic!("expected a column");
                 };
@@ -2920,7 +2983,11 @@ mod tests {
         for _ in 0..200 {
             game.simulation.step();
             let bytes = client.messages.try_recv().unwrap();
-            match ServerMessage::decode(bytes).unwrap().message.unwrap() {
+            match ServerMessage::decode(bytes.into_data())
+                .unwrap()
+                .message
+                .unwrap()
+            {
                 Message::MoveAnswer(answer) => {
                     assert_eq!(answer, moved_to(1, there));
                     answered = true;
@@ -2973,7 +3040,7 @@ mod tests {
         // The first positions after the pause come after all changes.
         while let Ok(bytes) = slow.messages.try_recv() {
             assert!(matches!(
-                ServerMessage::decode(bytes).unwrap().message,
+                ServerMessage::decode(bytes.into_data()).unwrap().message,
                 Some(Message::Positions(_))
             ));
         }
@@ -3004,6 +3071,83 @@ mod tests {
         game.load(&mut away);
         game.assert_knows_everything(&mut away);
         game.assert_knows_everything(&mut fast);
+    }
+
+    #[test]
+    fn a_player_who_never_answers_pings_gets_no_more_land_but_everything_else() {
+        let mut game = Game::start();
+        let (mut silent, mut other) = (game.join("silent"), game.join("other"));
+        // Nobody receives the pongs.
+        let (requests, _pongs) = mpsc::channel(1);
+        let inputs = std::mem::replace(&mut silent.requests, requests);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while silent.columns.is_empty() {
+            assert!(Instant::now() < deadline, "no land");
+            game.simulation.step();
+            silent.read();
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        game.load(&mut other);
+        silent.read();
+        silent.requests = inputs;
+        silent.send(DOWN);
+        (0..2 * STEPS_PER_POSITIONS).for_each(|_| game.simulation.step());
+        silent.read();
+
+        assert_eq!(silent.columns.len(), 1);
+        assert_eq!(silent.positions.last_input, 1);
+        assert_eq!(silent.names, ["silent", "other"]);
+
+        // In the end, the connection counts as dead.
+        game.simulation.send_limit = Duration::ZERO;
+        game.simulation.step();
+        assert!(silent.messages.try_recv().is_err() && silent.messages.is_closed());
+        game.simulation.step();
+        other.read();
+        assert_eq!(other.names, ["other"]);
+    }
+
+    #[test]
+    fn constant_building_does_not_keep_positions_back() {
+        let mut game = Game::start();
+        // How many messages the connection takes in how many steps, and when it starts.
+        for (messages, steps, start) in [(1, 1, 0), (2, 1, 0), (3, 2, 0), (3, 2, 1)] {
+            let mut client = game.join("Ann");
+            game.load(&mut client);
+            let chest = game.add_storage();
+            let ground = beside(chest, 1, 0, 0);
+            let stone = game.number("rock");
+            game.player(&client).open_storage = Some(chest);
+            while client.messages.len() < OUTBOUND_QUEUE {
+                game.simulation.step();
+            }
+
+            let (mut waited, mut longest) = (0, 0);
+            for step in 0..400 {
+                // Digging, placing and storing in every step.
+                let block = if step % 2 == 0 { AIR } else { stone };
+                game.simulation.change_block(ground, block);
+                let player = game.player(&client);
+                player.needs_inventory = true;
+                player.needs_storage = true;
+                client.send(DOWN);
+                game.simulation.step();
+                waited += 1;
+                if step % steps == start {
+                    for _ in 0..messages {
+                        client.positions = Positions::default();
+                        client.read_one();
+                        if client.positions.position.is_some() {
+                            waited = 0;
+                        }
+                    }
+                }
+                longest = longest.max(waited);
+            }
+            // Half a second.
+            assert!(longest <= 10, "{messages} in {steps}: {longest} steps");
+        }
     }
 
     #[test]
@@ -3493,6 +3637,8 @@ mod tests {
         for _ in 0..19 {
             assert!(!game.act(&mut ann, digs, chest));
         }
+        // Makes room, so that he is told at once.
+        ben.read();
         ann.send(digs);
         ben.send(Input {
             action: put(chest, wood, 1),

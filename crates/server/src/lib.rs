@@ -1,6 +1,7 @@
 //! The game server. This file is the network side; one thread in [`simulation`] owns the game.
 
 mod clock;
+mod pace;
 #[doc(hidden)]
 pub mod saving;
 mod simulation;
@@ -93,7 +94,8 @@ pub struct Config {
     /// How long a new connection has to complete the WebSocket handshake and send a valid
     /// hello.
     pub join_limit: Duration,
-    /// How long sending one message may take before the player is disconnected.
+    /// How long sending one message may take, or land to arrive, before the player is
+    /// disconnected.
     pub send_limit: Duration,
     /// Gets the time each simulation step took. Closes if the simulation stops.
     pub step_times: Option<Sender<Duration>>,
@@ -234,11 +236,11 @@ fn check_path(request: &Request, response: Response) -> Result<Response, ErrorRe
 /// longer than `send_limit`.
 async fn write_messages(
     mut sink: SplitSink<Socket, Message>,
-    mut queue: mpsc::Receiver<Bytes>,
+    mut queue: mpsc::Receiver<Message>,
     send_limit: Duration,
 ) -> SplitSink<Socket, Message> {
     while let Some(message) = queue.recv().await {
-        let sending = sink.send(Message::Binary(message));
+        let sending = sink.send(message);
         if !matches!(timeout(send_limit, sending).await, Ok(Ok(()))) {
             break;
         }
@@ -266,7 +268,7 @@ async fn refuse(
 /// Handles one player's messages until the player leaves, or returns why to refuse them.
 async fn run_player(
     inbound: &mut SplitStream<Socket>,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: mpsc::Sender<Message>,
     joins: Sender<Join>,
     join_deadline: Instant,
 ) -> Result<(), CloseFrame> {
@@ -278,7 +280,10 @@ async fn run_player(
     let Some(first) = first? else {
         return Ok(());
     };
-    let Some(Message::Hello(hello)) = first.message else {
+    let Received::Message(ClientMessage {
+        message: Some(Message::Hello(hello)),
+    }) = first
+    else {
         return Err(broken_rule("the first message must be hello"));
     };
     let name = check_hello(&hello)?;
@@ -311,13 +316,21 @@ async fn run_player(
 /// Handles a joined player's messages until the player leaves, or returns why to refuse them.
 async fn pass_on_messages(
     inbound: &mut SplitStream<Socket>,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: mpsc::Sender<Message>,
     requests: mpsc::Sender<PlayerRequest>,
 ) -> Result<(), CloseFrame> {
     use client_message::Message;
 
     while let Some(next) = next_message(inbound).await? {
-        let delivered = match next.message {
+        let next = match next {
+            Received::Message(next) => next.message,
+            Received::Pong(content) => {
+                // If this fails, so does the next message.
+                let _ = requests.send(PlayerRequest::Pong(content)).await;
+                continue;
+            }
+        };
+        let delivered = match next {
             Some(Message::Input(input)) => requests.send(PlayerRequest::Input(input)).await.is_ok(),
             Some(Message::MoveTo(to)) => requests.send(PlayerRequest::MoveTo(to)).await.is_ok(),
             Some(Message::Ping(ping)) => {
@@ -356,22 +369,27 @@ fn check_hello(hello: &Hello) -> Result<String, CloseFrame> {
     Ok(name.to_owned())
 }
 
-fn encode(message: server_message::Message) -> Bytes {
+fn encode(message: server_message::Message) -> Message {
     let message = ServerMessage {
         message: Some(message),
     };
-    message.encode_to_vec().into()
+    Message::Binary(message.encode_to_vec().into())
+}
+
+/// What a player sends.
+enum Received {
+    Message(ClientMessage),
+    /// The answer to a ping of the WebSocket, with the same content.
+    Pong(Bytes),
 }
 
 /// The player's next message, or `None` once the connection has ended.
-async fn next_message(
-    inbound: &mut SplitStream<Socket>,
-) -> Result<Option<ClientMessage>, CloseFrame> {
+async fn next_message(inbound: &mut SplitStream<Socket>) -> Result<Option<Received>, CloseFrame> {
     while let Some(frame) = inbound.next().await {
         match frame {
             Ok(Message::Binary(bytes)) => {
                 return match ClientMessage::decode(bytes) {
-                    Ok(message) => Ok(Some(message)),
+                    Ok(message) => Ok(Some(Received::Message(message))),
                     Err(_) => Err(refusal(CloseCode::Invalid, "undecodable message")),
                 };
             }
@@ -388,8 +406,9 @@ async fn next_message(
                     format!("message larger than {MAX_CLIENT_MESSAGE_SIZE} bytes"),
                 ));
             }
+            Ok(Message::Pong(content)) => return Ok(Some(Received::Pong(content))),
             // The library answers these while reading on.
-            Ok(Message::Ping(_) | Message::Pong(_) | Message::Close(_) | Message::Frame(_)) => {}
+            Ok(Message::Ping(_) | Message::Close(_) | Message::Frame(_)) => {}
             Err(_) => return Ok(None),
         }
     }

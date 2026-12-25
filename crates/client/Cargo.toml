@@ -32,6 +32,9 @@ wgpu = "30.0.2"
 winit = "0.30.13"
 
 [dev-dependencies]
+# Add no TLS feature here, not even through another crate. Cargo would enable it in the client
+# under test too, and hide a feature missing above.
+rcgen.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
