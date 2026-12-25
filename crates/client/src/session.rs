@@ -1392,7 +1392,8 @@ mod tests {
             session.digging(Instant::now()).is_none()
         })
         .await;
-        let gone = |session: &Session| block(session) == Some(AIR);
+        // What the block gives arrives in a message of its own.
+        let gone = |session: &Session| block(session) == Some(AIR) && total(session) > 0;
         let (time, fastest) = hold(&mut session, down, dig, gone).await;
         let time = time.as_secs_f64();
         assert!(

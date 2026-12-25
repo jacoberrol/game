@@ -700,6 +700,8 @@ pub mod tests {
             let screen = Rect::from_min_size(Pos2::ZERO, self.size);
             let input = RawInput {
                 screen_rect: Some(screen),
+                // Long enough that scrolling soon ends.
+                predicted_dt: 0.1,
                 events,
                 ..RawInput::default()
             };
@@ -767,7 +769,7 @@ pub mod tests {
                 },
             ]);
             // It takes a while.
-            for _ in 0..30 {
+            for _ in 0..8 {
                 self.draw(Vec::new());
             }
         }
@@ -891,11 +893,11 @@ pub mod tests {
             let mut page = Page::new(&catalog, &bag(1000, &[("mud", 1)]), "");
             page.size = size;
             let mut seen = std::collections::BTreeSet::new();
-            for _ in 0..300 {
+            for _ in 0..120 {
                 let texts = page.texts();
                 let names = texts.into_iter().map(|(text, _)| text);
                 seen.extend(names.filter(|text| text.starts_with("Thing ")));
-                page.scroll(150.0);
+                page.scroll(300.0);
             }
             // Not the retired one.
             assert_eq!(seen.len(), 200);
