@@ -1,13 +1,6 @@
 // Draws blocks. Each has a pattern that is worked out here from its place in the world, so
 // there are no textures.
 
-struct View {
-    view_projection: mat4x4f,
-    camera: vec4f,
-    // The color, and the distance at which everything has faded to it.
-    sky: vec4f,
-}
-
 // The same as `Material` in `world.rs`.
 struct Material {
     // The three main colors, the color of lumps, three of flowers and three of autumn.
@@ -15,7 +8,6 @@ struct Material {
     pattern: vec4u,
 }
 
-@group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> materials: array<Material>;
 
 // The numbers of `Pattern` in the catalog. Other numbers are plain.
@@ -41,15 +33,10 @@ const LUMPS = 3u;
 const PETALS = 4u;
 const AUTUMN = 7u;
 const FLOWER_CENTER = 10u;
+const NOTCH = 11u;
 
-const INK = vec3f(0.055, 0.030, 0.040);
 const FLOWER_CENTER_COLOR = vec3f(0.93, 0.62, 0.16);
 
-// Brightness of surfaces that face along each axis, the same as for players.
-const LIGHT_POSITIVE = vec3f(0.7, 1.0, 0.85);
-const LIGHT_NEGATIVE = vec3f(0.6, 0.4, 0.5);
-// Brightness of the darkest corners.
-const CORNER_LIGHT = 0.45;
 // How much to grow sides, in blocks for each block of distance.
 const GAP_COVER = 0.0003;
 
@@ -57,8 +44,18 @@ const GAP_COVER = 0.0003;
 const SIDE_U = array(vec3f(0, 1, 0), vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 1, 0));
 const SIDE_V = array(vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 1, 0), vec3f(0, 1, 0), vec3f(0, 0, 1), vec3f(1, 0, 0));
 
+// Unpacks `Vertex` in `mesh.rs`.
+struct Input {
+    @location(0) chunk: vec3f,
+    @location(1) position: vec4i,
+    @location(2) normal: vec4f,
+    @location(3) packed: u32,
+    @location(4) place: vec4f,
+}
+
 struct VertexOutput {
-    @builtin(position) position: vec4f,
+    // Glass is drawn twice and must be at exactly the same place.
+    @builtin(position) @invariant position: vec4f,
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
     @location(2) place: vec4f,
@@ -69,112 +66,192 @@ struct VertexOutput {
 }
 
 @vertex
-fn vertex(
-    @location(0) chunk: vec3f,
-    // Unpacks `Vertex` in `mesh.rs`.
-    @location(1) position: vec4i,
-    @location(2) normal: vec4f,
-    @location(3) packed: u32,
-    @location(4) place: vec4f,
-) -> VertexOutput {
-    var world = chunk + vec3f(position.xyz) / 512.0;
-    let side = side_of(packed);
-    if side < BALL {
-        // The corner of one side can be in the middle of the edge of another, and rounding
-        // would leave tiny gaps there. Growing sides by a small part of a pixel closes them.
-        // Rounded edges always have matching corners.
-        let at = select(vec4f(), vec4f(1.0), place.xxyy == vec4f(0.0, 1.0, 0.0, 1.0));
-        let grow = at * (1.0 - rounded_edges(packed)) * distance(world, view.camera.xyz) * GAP_COVER;
-        world += SIDE_U[side] * (grow.y - grow.x) + SIDE_V[side] * (grow.w - grow.z);
-    }
+fn vertex(input: Input) -> VertexOutput {
+    let world = grown_position(input);
     return VertexOutput(
-        view.view_projection * vec4f(world, 1.0),
+        on_screen(world),
         world,
-        normal.xyz,
-        place,
-        normal.w,
-        packed,
-        chunk + vec3f((vec3u(packed) >> vec3u(0, 5, 10)) & vec3u(31)),
-        u32(position.w) & 0xffff,
+        input.normal.xyz,
+        input.place,
+        input.normal.w,
+        input.packed,
+        block_of(input),
+        look_of(input),
     );
+}
+
+@vertex
+fn shadow_vertex(input: Input) -> @builtin(position) vec4f {
+    // Not grown, or shadows would change with the place of the camera.
+    return shadow_projection * vec4f(input.chunk + vec3f(input.position.xyz) / 512.0, 1.0);
+}
+
+struct OutlineOutput {
+    @builtin(position) position: vec4f,
+    @location(0) world: vec3f,
+    @location(1) @interpolate(flat) look: u32,
+}
+
+@vertex
+fn outline_vertex(input: Input) -> OutlineOutput {
+    let on_surface = grown_position(input);
+    let side = side_of(input.packed);
+    var outwards = input.normal.xyz;
+    if paint_of(input.packed) == NOTCH {
+        // Along with the edge next to it, and not out of the block.
+        let towards = sign(input.place.xy - 0.5);
+        outwards = SIDE_U[side] * towards.x + SIDE_V[side] * towards.y;
+    } else if side < BALL && max(max(abs(outwards.x), abs(outwards.y)), abs(outwards.z)) > 0.99 {
+        // At the outer edges of a sharp block, the sides must move apart together.
+        let at = at_edges(input.place) * outer_edges(input.packed);
+        outwards += SIDE_U[side] * (at.y - at.x) + SIDE_V[side] * (at.w - at.z);
+    }
+    let part = select(1.0, 0.42, side == SPROUT);
+    let world = on_surface + normalize(outwards) * outline_width(on_surface) * part;
+    // From inside a ball of leaves, its outline would cover everything.
+    let from_block = view.camera.xyz - block_of(input) - 0.5;
+    let is_leaf = side == BALL && materials[look_of(input)].pattern.x == LEAVES;
+    let is_inside = is_leaf && all(abs(from_block) < vec3f(1.0));
+    return OutlineOutput(outline_position(world, !is_inside), world, look_of(input));
+}
+
+@fragment
+fn outline_fragment(input: OutlineOutput) -> @location(0) vec4f {
+    let color = mix(INK, materials[input.look].colors[2].rgb * 0.18, 0.5);
+    return outline_in_air(color, input.world);
+}
+
+fn block_of(input: Input) -> vec3f {
+    return input.chunk + vec3f((vec3u(input.packed) >> vec3u(0, 5, 10)) & vec3u(31));
+}
+
+fn look_of(input: Input) -> u32 {
+    return u32(input.position.w) & 0xffff;
+}
+
+fn grown_position(input: Input) -> vec3f {
+    let world = input.chunk + vec3f(input.position.xyz) / 512.0;
+    let side = side_of(input.packed);
+    if side >= BALL {
+        return world;
+    }
+    // The corner of one side can be in the middle of the edge of another, and rounding
+    // would leave tiny gaps there. Growing sides by a small part of a pixel closes them.
+    // Rounded edges always have matching corners.
+    let at = at_edges(input.place) * (1.0 - outer_edges(input.packed));
+    let grow = at * distance(world, view.camera.xyz) * GAP_COVER;
+    return world + SIDE_U[side] * (grow.y - grow.x) + SIDE_V[side] * (grow.w - grow.z);
+}
+
+// 1 for each edge that a corner is at, in the order of `outer_edges`.
+fn at_edges(place: vec4f) -> vec4f {
+    return select(vec4f(), vec4f(1.0), place.xxyy == vec4f(0.0, 1.0, 0.0, 1.0));
 }
 
 fn side_of(packed: u32) -> u32 {
     return (packed >> 15) & 7;
 }
 
-// 1 for each edge that is rounded: at the start and end of the two directions.
-fn rounded_edges(packed: u32) -> vec4f {
+fn paint_of(packed: u32) -> u32 {
+    return (packed >> 22) & 15;
+}
+
+// 1 for each edge where nothing goes on, which is rounded unless the block is sharp: at the
+// start and end of the two directions.
+fn outer_edges(packed: u32) -> vec4f {
     return vec4f((vec4u(packed) >> vec4u(18, 19, 20, 21)) & vec4u(1));
 }
 
 @fragment
 fn fragment(input: VertexOutput) -> @location(0) vec4f {
-    // The size of a pixel in blocks. Lines are at least about this wide.
-    let pixel = length(fwidth(input.world)) * 0.7;
-    let normal = normalize(input.normal);
-    let side = side_of(input.packed);
-    let paint = (input.packed >> 22) & 15;
+    return seen_color(input);
+}
 
-    var color: vec4f;
-    if side < BALL {
-        color = cube_color(input, side, pixel);
-        if color.a < 0.5 {
-            discard;
-        }
-    } else if materials[input.look].pattern.x == LEAVES && (paint == 0 || paint >= AUTUMN) {
-        color = vec4f(leaf_color(input, paint, normal, pixel), 1.0);
-    } else {
-        color = vec4f(small_color(input, paint, normal), 1.0);
+// Only what cannot be seen through.
+@fragment
+fn frame_fragment(input: VertexOutput) -> @location(0) vec4f {
+    let color = seen_color(input);
+    if color.a < 0.99 {
+        discard;
     }
-
-    let squared = normal * normal;
-    let sun = dot(squared, select(LIGHT_NEGATIVE, LIGHT_POSITIVE, normal > vec3f()));
-    let light = sun * mix(CORNER_LIGHT, 1.0, input.light);
-    let distance = distance(input.world.xz, view.camera.xz);
-    let fade = smoothstep(0.7 * view.sky.w, view.sky.w, distance);
-    return vec4f(mix(color.rgb * light, view.sky.rgb, fade), 1.0);
+    return color;
 }
 
-fn color_of(input: VertexOutput, number: u32) -> vec3f {
-    return materials[input.look].colors[number].rgb;
-}
-
-// The color on a side of a cube, or alpha 0 where it can be seen through.
-fn cube_color(input: VertexOutput, side: u32, pixel: f32) -> vec4f {
-    let a = color_of(input, 0);
-    let b = color_of(input, 1);
-    let c = color_of(input, 2);
-    // The place along the side for the whole world, and on this block from 0 to 1. On upright
-    // sides, y is up.
+fn seen_color(input: VertexOutput) -> vec4f {
+    // The size of a pixel in blocks. Lines are at least about this wide, and what is finer
+    // fades away, or it would flicker.
+    let pixel = length(fwidth(input.world)) * 0.7;
+    let side = side_of(input.packed);
+    let paint = paint_of(input.packed);
+    var normal = normalize(input.normal);
+    // The place along the side for the whole world. On upright sides, y is up.
     var p: vec2f;
     switch side {
         case 0, 3: { p = input.world.zy; }
         case 2, 5: { p = input.world.xy; }
         default: { p = input.world.xz; }
     }
+
+    var color: vec4f;
+    // How much light comes through, and pen strokes in the shade.
+    var soft = 0.0;
+    var strokes = 0.0;
+    if side < BALL {
+        color = cube_color(input, side, p, pixel);
+        strokes = 1.0;
+    } else if materials[input.look].pattern.x == LEAVES && (paint == 0 || paint >= AUTUMN) {
+        color = vec4f(leaf_color(input, paint, normal, pixel), 1.0);
+        soft = 0.25;
+    } else {
+        color = vec4f(small_color(input, paint, normal), 1.0);
+        if side == SPROUT {
+            soft = 0.4;
+            // Thin parts get light from above, whichever way they face.
+            normal = normalize(normal + vec3f(0.0, select(0.7, 9.0, paint >= PETALS), 0.0));
+        }
+    }
+    let lit = lit_color(color.rgb, input.world, normal, soft, input.light, p, pixel, strokes);
+    return vec4f(in_air(lit, input.world), color.a);
+}
+
+fn color_of(input: VertexOutput, number: u32) -> vec3f {
+    return materials[input.look].colors[number].rgb;
+}
+
+// The color on a side of a cube, where `p` is the place in the world.
+fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> vec4f {
+    let a = color_of(input, 0);
+    let b = color_of(input, 1);
+    let c = color_of(input, 2);
+    // The place on this block from 0 to 1.
+    let place = clamp(input.place, vec4f(), vec4f(1.0));
     let swapped = side == 0 || side == 1 || side == 5;
-    let face = select(input.place.xy, input.place.yx, swapped);
+    let face = select(place.xy, place.yx, swapped);
     // Lines are not quite straight.
     let q = p + 0.025 * (vec2f(noise(p * 2.3), noise(p * 2.3 + 30.0)) - 0.5);
 
-    let to_edges = vec4f(input.place.x, 1.0 - input.place.x, input.place.y, 1.0 - input.place.y);
-    let to_seams = to_edges + 9.0 * rounded_edges(input.packed);
+    let to_edges = vec4f(place.x, 1.0 - place.x, place.y, 1.0 - place.y);
+    let to_seams = to_edges + 9.0 * outer_edges(input.packed);
     // The distance to the nearest edge where the next block goes on.
     let seam = min(min(to_seams.x, to_seams.y), min(to_seams.z, to_seams.w));
     // How strong the line there is.
     var seam_ink = 0.4;
 
     var color = a;
+    var alpha = 1.0;
     var ink = 0.0;
+    // Far away, lines would only make everything dark.
+    let near = 1.0 - smoothstep(0.02, 0.07, pixel);
     switch materials[input.look].pattern.x {
         case GRASS: {
-            seam_ink = 0.13;
+            // Only just enough to tell blocks apart up close.
+            let away = distance(input.world, view.camera.xyz);
+            seam_ink = 0.07 * (1.0 - smoothstep(5.0, 15.0, away));
             let xz = input.world.xz;
             let broad = noise(xz * 0.22) * 0.65 + noise(xz * 0.6 + 4.0) * 0.35;
-            var green = mix(a, b, soft_step(0.5, broad, 0.05));
-            let dark = soft_step(0.66, noise(xz * 0.3 + 60.0), 0.04) * 0.6;
-            green = mix(green, a * vec3f(0.80, 0.90, 0.82), dark) * (1.0 + 0.5 * wash(xz * 0.5));
+            var green = mix(a, b, soft_step(0.5, broad, 0.05 + 0.3 * pixel));
+            let dark = patches(0.66, xz * 0.3 + 60.0, pixel * 0.3) * 0.6;
+            green = mix(green, a * vec3f(0.80, 0.90, 0.82), dark) * (1.0 + 0.5 * wash(xz * 0.5, pixel * 0.5));
             if side == UP {
                 color = green;
                 // Short strokes in groups of three.
@@ -197,25 +274,28 @@ fn cube_color(input: VertexOutput, side: u32, pixel: f32) -> vec4f {
                 let x = q.x * 5.0 + 0.8 * noise(vec2f(p.x * 1.3, input.block.y));
                 let blade = abs(fract(x) * 2.0 - 1.0);
                 let long = 0.12 + 0.22 * hash2(vec2f(floor(x), input.block.y));
-                let hang = 0.20 + long * (1.0 - blade * blade);
+                let blades = 1.0 - smoothstep(0.04, 0.16, pixel);
+                let hang = mix(0.35, 0.20 + long * (1.0 - blade * blade), blades);
                 let down = 1.0 - face.y;
-                let patches = soft_step(0.58, noise(p * vec2f(1.2, 3.0)), 0.03);
-                let soil = mix(c, c * 0.82, patches) * (1.0 + wash(p));
-                color = mix(green, soil, soft_step(hang, down, max(0.006, pixel * 0.7)));
-                ink = pen(down - hang, p, 0.013, pixel) * 0.8;
+                let dark = patches(0.58, p * vec2f(1.2, 3.0), pixel * 3.0);
+                let soil = mix(c, c * 0.82, dark) * (1.0 + wash(p, pixel));
+                let under = down - hang;
+                let soft = clamp(0.7 * fwidth(under), 0.006, 0.2);
+                color = mix(green, soil, soft_step(0.0, under, soft));
+                ink = pen(under, p, 0.013, max(pixel, soft)) * 0.8;
             }
         }
         case DIRT: {
             seam_ink = 0.3;
-            color = mix(a, b, soft_step(0.5, noise(p * 1.3), 0.03)) * (1.0 + wash(p));
+            color = mix(a, b, patches(0.5, p * 1.3, pixel * 1.3)) * (1.0 + wash(p, pixel));
             let stone = spot(p * 1.7, 0.35, vec2f(0.10, 0.18));
-            color = mix(color, c, smoothstep(0.0, 0.02, stone) * 0.6);
+            color = mix(color, c, smoothstep(0.0, 0.02 + pixel, stone) * 0.6 * near);
             ink = pen(stone, p, 0.014, pixel * 1.7) * 0.7;
         }
         case ROCK: {
-            color = mix(a, b, soft_step(0.5, noise(p * vec2f(0.8, 1.5)), 0.03));
-            color = mix(color, c, soft_step(0.68, noise(p * vec2f(1.2, 2.2) + 40.0), 0.03) * 0.5);
-            color *= 1.0 + wash(p * 0.8);
+            color = mix(a, b, patches(0.5, p * vec2f(0.8, 1.5), pixel * 1.5));
+            color = mix(color, c, patches(0.68, p * vec2f(1.2, 2.2) + 40.0, pixel * 2.2) * 0.5);
+            color *= 1.0 + wash(p * 0.8, pixel * 0.8);
             // Cracks.
             let crack = noise(p * vec2f(1.1, 1.9) + 14.0) - 0.5;
             ink = pen(crack * 0.45, p + 9.0, 0.011, pixel)
@@ -225,14 +305,14 @@ fn cube_color(input: VertexOutput, side: u32, pixel: f32) -> vec4f {
             seam_ink = 0.25;
             if side == UP || side == DOWN {
                 let radius = length(face - 0.5) + 0.03 * (noise(p * 5.0) - 0.5);
-                color = mix(c, a, soft_step(0.41, radius, 0.01));
+                color = mix(c, a, soft_step(0.41, radius, 0.01 + 0.7 * pixel));
                 for (var i = 1.0; i < 4.0; i += 1.0) {
                     ink = max(ink, pen(radius - i * 0.11, p * 2.0, 0.009, pixel) * 0.7);
                 }
             } else {
                 let bark = vec2f(p.x * 4.0 + 0.9 * noise(p * vec2f(1.6, 0.8)), p.y * 0.5);
-                color = mix(a, b, soft_step(0.52, noise(bark), 0.03));
-                color *= 1.0 + wash(p * vec2f(2.0, 0.6));
+                color = mix(a, b, patches(0.52, bark, pixel * 4.0));
+                color *= 1.0 + wash(p * vec2f(2.0, 0.6), pixel * 2.0);
                 let line = floor(bark.x * 0.9);
                 let across = (fract(bark.x * 0.9) - 0.5) * 0.28;
                 ink = pen(across, vec2f(line * 7.3, p.y * 0.8), 0.010, pixel) * 0.75
@@ -241,9 +321,9 @@ fn cube_color(input: VertexOutput, side: u32, pixel: f32) -> vec4f {
         }
         case PLANKS: {
             seam_ink = 0.75;
-            let board = piece(q, vec2f(2.0, 1.0 / 3.0));
+            let board = piece(q, vec2f(2.0, 1.0 / 3.0), pixel);
             let tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
-            color = mix(a, b, board.y) * tint * (1.0 + wash(p * vec2f(0.7, 2.0)));
+            color = mix(a, b, board.y) * tint * (1.0 + wash(p * vec2f(0.7, 2.0), pixel * 2.0));
             let gap = min(fract(q.y * 3.0), 1.0 - fract(q.y * 3.0)) / 3.0;
             ink = max(pen(gap, p, 0.011, pixel), smoothstep(0.014 + pixel, 0.008, board.x) * 0.8);
             let grain = noise(vec2f(p.x * 1.2 + board.y * 30.0, p.y * 14.0)) - 0.62;
@@ -251,48 +331,50 @@ fn cube_color(input: VertexOutput, side: u32, pixel: f32) -> vec4f {
         }
         case BRICK: {
             seam_ink = 0.75;
-            let brick = piece(q, vec2f(1.0, 0.5));
+            let brick = piece(q, vec2f(1.0, 0.5), pixel);
             let tint = 1.0 + 0.12 * (hash3(input.block) - 0.5);
-            color = mix(a, b, brick.y) * tint * (1.0 + 1.2 * wash(p * 1.2 + brick.y * 9.0));
+            color = mix(a, b, brick.y) * tint * (1.0 + 1.2 * wash(p * 1.2 + brick.y * 9.0, pixel * 1.2));
             color = mix(color, c * 1.15, step(0.86, brick.y) * 0.45);
             ink = smoothstep(0.028 + pixel, 0.018, brick.x)
                 * mix(0.35, 0.9, smoothstep(0.25, 0.4, noise(p * 1.9)));
         }
         case GLASS: {
             let edge = min(min(to_edges.x, to_edges.y), min(to_edges.z, to_edges.w));
+            let frame = 1.0 - smoothstep(0.085, 0.09 + pixel, edge);
             let streak = fract((q.x + q.y) * 0.8);
-            let is_glare = (streak > 0.30 && streak < 0.40) || (streak > 0.46 && streak < 0.49);
-            if edge > 0.1 {
-                return vec4f(mix(a, b, 0.5), select(0.0, 1.0, is_glare));
-            }
-            color = b;
-            ink = smoothstep(0.013 + pixel, 0.008, abs(edge - 0.09)) * 0.9;
+            let soft = 0.01 + pixel;
+            let glare = soft_step(0.30, streak, soft) - soft_step(0.42, streak, soft)
+                + soft_step(0.48, streak, soft) - soft_step(0.51, streak, soft);
+            color = mix(a, b, max(frame, glare));
+            ink = smoothstep(0.013 + pixel, 0.008, abs(edge - 0.088)) * 0.9;
+            alpha = max(max(0.30 + 0.35 * glare, frame), ink * near);
         }
         default: {
-            color = mix(a, b, soft_step(0.5, noise(p * 1.1), 0.03)) * (1.0 + wash(p));
+            color = mix(a, b, patches(0.5, p * 1.1, pixel * 1.1)) * (1.0 + wash(p, pixel));
             // One dot in the middle of each block, so that it shows at any place.
             let dot = 0.11 - length(face - 0.5);
             color = mix(color, c, smoothstep(-pixel, pixel, dot));
         }
     }
     ink = max(ink, pen_line(seam, p + 3.0, 0.009, pixel) * seam_ink);
-    // Far away, lines would only make everything dark.
-    let near = 1.0 - smoothstep(0.02, 0.07, pixel);
-    return vec4f(mix(color, INK, ink * near * 0.85), 1.0);
+    return vec4f(mix(color, INK, ink * near * 0.85), alpha);
 }
 
 fn leaf_color(input: VertexOutput, paint: u32, normal: vec3f, pixel: f32) -> vec3f {
     let random = input.place.z;
     let up = input.place.w + 0.22 * normal.y + 0.1 * (random - 0.5);
+    let blur = fwidth(up);
+    let at_wash = normal.xz * 1.6 + random * 20.0;
+    let uneven = wash(at_wash, length(fwidth(at_wash)));
     var color: vec3f;
     if paint >= AUTUMN {
         let light = color_of(input, paint);
-        color = mix(light * vec3f(0.72, 0.54, 0.59), light, soft_step(0.6, up, 0.04));
+        color = mix(light * vec3f(0.72, 0.54, 0.59), light, soft_step(0.6, up, max(0.04, blur)));
     } else {
-        color = mix(color_of(input, 2), color_of(input, 0), soft_step(0.30, up, 0.03));
-        color = mix(color, color_of(input, 1), soft_step(0.80, up, 0.03));
+        color = mix(color_of(input, 2), color_of(input, 0), soft_step(0.30, up, max(0.03, blur)));
+        color = mix(color, color_of(input, 1), soft_step(0.80, up, max(0.03, blur)));
     }
-    color *= 1.0 + 0.9 * wash(normal.xz * 1.6 + random * 20.0);
+    color *= 1.0 + 0.9 * uneven;
     // The round ends of leaves.
     let p = normal.xz * 3.2 + random * 23.0;
     let row = floor(p.y);
@@ -311,8 +393,8 @@ fn small_color(input: VertexOutput, paint: u32, normal: vec3f) -> vec3f {
     let b = color_of(input, 1);
     if paint == LUMPS {
         let color = color_of(input, LUMPS);
-        // A glint on top.
-        let is_glint = dot(normal, normalize(vec3f(-0.3, 0.8, 0.5))) > 0.8;
+        // A glint towards the sun.
+        let is_glint = dot(normal, view.sun.xyz) > 0.8;
         return select(color, min(color * 1.6 + 0.06, vec3f(1.0)), is_glint);
     }
     if paint == FLOWER_CENTER {
@@ -327,11 +409,9 @@ fn small_color(input: VertexOutput, paint: u32, normal: vec3f) -> vec3f {
     return mix(a, b, 0.6) * 0.92;
 }
 
-// Uneven paint, as a part of the brightness: broad washes, and darker where a wash ends.
-fn wash(p: vec2f) -> f32 {
-    let v = noise(p) * 0.6 + noise(p * 2.7 + 9.0) * 0.4;
-    let edge = smoothstep(0.05, 0.0, abs(v - 0.5));
-    return (v - 0.5) * 0.30 - edge * 0.055;
+// 1 where noise is more than a limit. `pixel` is the size of a pixel in units of `p`.
+fn patches(limit: f32, p: vec2f, pixel: f32) -> f32 {
+    return soft_step(limit, noise(p), 0.03 + pixel);
 }
 
 // A line where `d` is 0, thicker in some places.
@@ -347,7 +427,7 @@ fn pen(d: f32, p: vec2f, width: f32, pixel: f32) -> f32 {
 
 // Bricks or boards of a size, with every other row moved by half of one. Returns the distance
 // to the nearest gap, and a random number for the piece.
-fn piece(p: vec2f, size: vec2f) -> vec2f {
+fn piece(p: vec2f, size: vec2f, pixel: f32) -> vec2f {
     let row = floor(p.y / size.y);
     let x = p.x / size.x + row * 0.5;
     let at = vec2f(fract(x), fract(p.y / size.y)) * size;
@@ -355,7 +435,8 @@ fn piece(p: vec2f, size: vec2f) -> vec2f {
     let radius = 0.09;
     let nearest = min(d.x, d.y);
     let rounded = radius - length(max(radius - d, vec2f()));
-    return vec2f(select(nearest, rounded, nearest < radius), hash2(vec2f(floor(x), row) + 3.1));
+    let random = mix(hash2(vec2f(floor(x), row) + 3.1), 0.5, smoothstep(0.1, 0.4, pixel));
+    return vec2f(select(nearest, rounded, nearest < radius), random);
 }
 
 // Round spots, at most one in each square with a width of 1. Returns the distance inside the
@@ -369,35 +450,4 @@ fn spot(p: vec2f, chance: f32, size: vec2f) -> f32 {
     let radius = mix(size.x, size.y, random.x);
     let center = radius + (1.0 - 2.0 * radius) * random;
     return radius - length((fract(p) - center) * vec2f(1.0, 1.25));
-}
-
-fn soft_step(at: f32, x: f32, soft: f32) -> f32 {
-    return smoothstep(at - soft, at + soft, x);
-}
-
-// Numbers that look random, from 0 to 1.
-fn hash2(p: vec2f) -> f32 {
-    var q = fract(vec3f(p.xyx) * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn hash3(p: vec3f) -> f32 {
-    var q = fract(p * 0.1031);
-    q += dot(q, q.zyx + 31.32);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn hash22(p: vec2f) -> vec2f {
-    return vec2f(hash2(p), hash2(p + 71.7));
-}
-
-// Random numbers at whole positions, blended in between.
-fn noise(p: vec2f) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    let low = mix(hash2(i), hash2(i + vec2f(1.0, 0.0)), u.x);
-    let high = mix(hash2(i + vec2f(0.0, 1.0)), hash2(i + vec2f(1.0, 1.0)), u.x);
-    return mix(low, high, u.y);
 }

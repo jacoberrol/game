@@ -99,7 +99,7 @@ impl Builder<'_> {
             let place = [0.0, 0.0, random, height.clamp(0.0, 1.0)];
             self.add_vertex(kind, center + axes * point, normal, brightness, place);
         }
-        (self.mesh.indices).extend(triangles.iter().map(|index| first + index));
+        self.add_triangles(kind, triangles.iter().map(|index| first + index));
     }
 
     /// Adds the lumps that stick out of a side of a cube.
@@ -216,8 +216,7 @@ impl Builder<'_> {
             random,
             |point, facing| {
                 let height = 0.5 + 0.5 * point.y;
-                let normal = (facing + Vec3::Y * 0.7).normalize_or(facing);
-                (normal, 0.4 + 0.6 * height, height)
+                (facing, 0.4 + 0.6 * height, height)
             },
         );
     }
@@ -306,16 +305,16 @@ impl Builder<'_> {
             }
         } else if let Some(color) = flowers.pick(random(5), random(6)) {
             self.add_stalk(paint(Paint::Own), foot, 0.03, 0.18);
-            let up = |_, _| (Vec3::Y, 1.0, 1.0);
+            let bright = |_, facing| (facing, 1.0, 1.0);
             for petal in 0..5 {
                 let (sin, cos) = (petal as f32 / 5.0 * TAU).sin_cos();
                 let at = foot + Vec3::new(cos * 0.055, 0.19, sin * 0.055);
                 let size = Mat3::from_diagonal(Vec3::new(0.042, 0.02, 0.042));
-                self.add_ball(paint(Paint::Petals(color)), at, size, 0, 0.0, up);
+                self.add_ball(paint(Paint::Petals(color)), at, size, 0, 0.0, bright);
             }
             let size = Mat3::from_diagonal(Vec3::new(0.032, 0.026, 0.032));
             let at = foot + Vec3::Y * 0.205;
-            self.add_ball(paint(Paint::Center), at, size, 0, 0.0, up);
+            self.add_ball(paint(Paint::Center), at, size, 0, 0.0, bright);
         }
     }
 }

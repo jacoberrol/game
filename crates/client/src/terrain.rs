@@ -14,7 +14,7 @@ use game_core::position::{BlockPos, ChunkPos};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 
-use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh};
+use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh, Shape};
 
 const CHUNK: f32 = CHUNK_SIZE as f32;
 /// How far to see sideways, in blocks.
@@ -95,6 +95,7 @@ struct Meshed {
 
 /// Keeps the blocks and builds the meshes around the camera, nearest first.
 pub struct Terrain {
+    looks: Arc<Looks>,
     view_distance: f32,
     /// Everything that was inserted and not removed.
     columns: HashMap<Column, Chunks>,
@@ -127,6 +128,7 @@ impl Terrain {
             })
             .collect();
         Self {
+            looks,
             view_distance,
             columns: HashMap::new(),
             meshed: HashMap::new(),
@@ -154,6 +156,16 @@ impl Terrain {
         let chunk = pos.chunk();
         let chunks = (self.columns).get(&IVec2::new(chunk.x() as i32, chunk.z() as i32))?;
         Some(chunks.get(chunk.y() as usize)?.get(pos.local()))
+    }
+
+    /// Whether no block hides `to` from `from`. Glass and plants hide nothing, and neither does
+    /// land that is not here.
+    pub fn can_see(&self, from: Vec3, to: Vec3) -> bool {
+        !blocks_between(from, to).any(|pos| {
+            let block = BlockPos::new(pos.x, pos.y, pos.z).and_then(|pos| self.block(pos));
+            let shape = block.and_then(|block| self.looks.shape(block));
+            matches!(shape, Some(Shape::Cube | Shape::Clump))
+        })
     }
 
     /// Whether the column at `position` and all around it are here.
@@ -323,6 +335,30 @@ fn block(column: Column, around: &[Option<Chunks>; 9], pos: IVec3) -> Option<u16
     Some(chunks[chunk.y() as usize].get(inside.local()))
 }
 
+/// The places of all blocks that a straight line passes through, in order.
+fn blocks_between(from: Vec3, to: Vec3) -> impl Iterator<Item = IVec3> {
+    let along = to - from;
+    let step = along.signum().as_ivec3();
+    // The part of the way until the line enters the next block along each axis.
+    let ahead = from.floor() + Vec3::select(along.cmpgt(Vec3::ZERO), Vec3::ONE, Vec3::ZERO);
+    let next = |axis: usize, way: f32| {
+        if along[axis] == 0.0 {
+            f32::INFINITY
+        } else {
+            way
+        }
+    };
+    let mut enters = [0, 1, 2].map(|axis| next(axis, (ahead[axis] - from[axis]) / along[axis]));
+    let mut pos = Some(from.floor().as_ivec3());
+    std::iter::from_fn(move || {
+        let now = pos?;
+        let axis = (0..3).min_by(|&a, &b| enters[a].total_cmp(&enters[b]))?;
+        pos = (enters[axis] < 1.0).then(|| now + IVec3::AXES[axis] * step[axis]);
+        enters[axis] += 1.0 / along[axis].abs();
+        Some(now)
+    })
+}
+
 /// The 3 x 3 columns around and including `column`, in rows along x.
 fn around(column: Column) -> [Column; 9] {
     std::array::from_fn(|index| {
@@ -408,6 +444,25 @@ mod tests {
 
     fn in_view(position: Vec3) -> HashSet<Column> {
         columns_in_view(position, VIEW).into_iter().collect()
+    }
+
+    #[test]
+    fn a_line_passes_every_block_on_its_way() {
+        let start = Vec3::new(10.3, 40.6, 20.8);
+        for step in 0..200 {
+            let turn = glam::Quat::from_euler(glam::EulerRot::XYZ, step as f32, step as f32, 0.0);
+            let end = start + turn * Vec3::X * (0.2 * step as f32);
+
+            let blocks: Vec<_> = blocks_between(start, end).collect();
+
+            assert_eq!(blocks[0], start.floor().as_ivec3());
+            assert_eq!(*blocks.last().unwrap(), end.floor().as_ivec3());
+            for pair in blocks.windows(2) {
+                assert_eq!((pair[1] - pair[0]).abs().element_sum(), 1, "{pair:?}");
+            }
+            let middle = start.midpoint(end).floor().as_ivec3();
+            assert!(blocks.contains(&middle));
+        }
     }
 
     #[test]

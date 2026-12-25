@@ -78,6 +78,7 @@ pub enum Event {
 }
 
 pub struct Joined {
+    pub player_id: u32,
     pub world: World,
     pub spawn: movement::Player,
     /// Where to send the inputs of this connection.
@@ -321,6 +322,7 @@ fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Join
     let world = World::parse(&welcome.items, &welcome.recipes, &welcome.movement, numbers)
         .map_err(|error| error.to_string())?;
     Ok(Joined {
+        player_id: welcome.player_id,
         world,
         spawn: movement::Player {
             position: vector(welcome.spawn, MAX_POSITION)?,

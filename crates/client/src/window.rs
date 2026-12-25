@@ -16,9 +16,11 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::Camera;
+use crate::figure::Figure;
 use crate::flight::Flight;
+use crate::light::Daylight;
 use crate::overlay::{self, Contents, Name};
-use crate::render::{Gpu, PlayerBox, Scene};
+use crate::render::{Gpu, Scene};
 use crate::session::Session;
 use crate::world::Material;
 
@@ -296,7 +298,8 @@ impl GameWindow {
         self.frame_rate.add_frame(now);
 
         let mut status = vec![format!("{:.0} frames/s", self.frame_rate.per_second)];
-        if let Some(eyes) = self.session.eyes(now) {
+        let eyes = self.session.eyes(now);
+        if let Some(eyes) = eyes {
             (self.flight).move_camera(&mut self.camera, &self.controls, eyes, now);
             let [x, y, z] = self.camera.position.to_array();
             status.push(format!("x {x:.1}  y {y:.1}  z {z:.1}"));
@@ -310,10 +313,15 @@ impl GameWindow {
             (self.scene).update(&self.gpu, &mut game.terrain, &self.camera, UPLOAD_LIMIT);
             let size = Vec2::new(game.movement.width() as f32, game.movement.height() as f32);
             for (other, name) in game.others(now) {
-                let player = PlayerBox::new(other.id, other.position, other.yaw, size);
-                names.extend(name.map(|name| Name::above(&player, name)));
+                let player = Figure::new(other.id, other.position, other.yaw, size);
+                names.extend(
+                    name.and_then(|name| Name::above(&player, name, &self.camera, &game.terrain)),
+                );
                 players.push(player);
             }
+            players.extend(
+                eyes.and_then(|eyes| self.flight.body(game.player_id, eyes, &game.movement)),
+            );
         }
 
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
@@ -322,6 +330,7 @@ impl GameWindow {
             &mut encoder,
             &frame.texture,
             &self.camera,
+            &Daylight::default(),
             &players,
         );
         let platform_output = overlay::draw(

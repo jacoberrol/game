@@ -75,6 +75,11 @@ impl Looks {
         let known = usize::from(block) < self.0.len();
         (block != AIR).then_some(if known { block } else { 0 })
     }
+
+    /// `None` for air.
+    pub fn shape(&self, block: u16) -> Option<Shape> {
+        (self.number(block)).map(|look| self.0[usize::from(look)].shape)
+    }
 }
 
 /// A corner of a triangle, packed for the graphics device.
@@ -112,6 +117,8 @@ pub enum Paint {
     /// The middle of a flower.
     Center,
     Autumn(u32),
+    /// Like `Own`, for what fills the notch next to a rounded edge.
+    Notch,
 }
 
 impl Paint {
@@ -123,6 +130,7 @@ impl Paint {
             Self::Petals(color) => 4 + color,
             Self::Autumn(color) => 7 + color,
             Self::Center => 10,
+            Self::Notch => 11,
         }
     }
 }
@@ -143,13 +151,18 @@ pub enum Side {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
+    /// Of what hides everything behind it.
     pub indices: Vec<u16>,
+    /// Of glass.
+    pub glass: Vec<u16>,
 }
 
 impl Mesh {
     /// In bytes.
     pub fn size(&self) -> usize {
-        size_of_val(&self.vertices[..]) + size_of_val(&self.indices[..])
+        size_of_val(&self.vertices[..])
+            + size_of_val(&self.indices[..])
+            + size_of_val(&self.glass[..])
     }
 }
 
@@ -273,7 +286,7 @@ impl Builder<'_> {
                 }
             }
         }
-        if !self.mesh.indices.is_empty() {
+        if !self.mesh.vertices.is_empty() {
             size += self.mesh.size();
             meshes.push(std::mem::take(&mut self.mesh));
         }
@@ -334,6 +347,15 @@ impl Builder<'_> {
             place: place.map(|v| (v * 255.0).round() as u8),
         });
         number
+    }
+
+    /// Adds triangles between vertices of one kind of block.
+    pub fn add_triangles(&mut self, kind: Kind, indices: impl IntoIterator<Item = u16>) {
+        if self.looks.0[usize::from(kind.look)].shape == Shape::Pane {
+            self.mesh.glass.extend(indices);
+        } else {
+            self.mesh.indices.extend(indices);
+        }
     }
 
     fn add_cube(&mut self, pos: IVec3, look: u16) {
@@ -402,7 +424,7 @@ impl Builder<'_> {
                 } else {
                     [0, 1, 2, 0, 2, 3]
                 };
-                (self.mesh.indices).extend(corners.map(|corner: usize| quad[corner]));
+                self.add_triangles(kind, corners.map(|corner: usize| quad[corner]));
             }
         }
         if self.style == Style::Full {
@@ -459,7 +481,7 @@ impl Builder<'_> {
             (facing, shade([false, false, filled(pos + a + b)]))
         };
         // Rounded on all sides, so that the shader neither grows it nor draws a line there.
-        let kind = Kind::new(pos, look, Side::Cube(side), [true; 4], Paint::Own);
+        let kind = Kind::new(pos, look, Side::Cube(side), [true; 4], Paint::Notch);
         let random = hash(self.origin + pos, 0);
         let other = other.into_iter().map(|point| point + normal.as_vec3());
         let points: Vec<_> = other.chain(own.iter().copied()).collect();
@@ -483,7 +505,7 @@ impl Builder<'_> {
             let [x, y, z] = [i, j, next].map(|index| points[index]);
             let is_front = (y - x).cross(z - x).dot(normal.as_vec3()) > 0.0;
             let corners = if is_front { [i, j, next] } else { [j, i, next] };
-            (self.mesh.indices).extend(corners.map(|corner| first + corner as u16));
+            self.add_triangles(kind, corners.map(|corner| first + corner as u16));
             if take_other { i = next } else { j = next }
         }
     }
@@ -731,6 +753,10 @@ mod tests {
     fn glass_hides_only_glass_of_the_same_kind() {
         let glass = build_blocks(&[([4, 5, 6], GLASS), ([5, 5, 6], GLASS)]);
         assert_eq!(sides(&glass).len(), 10);
+        // It is drawn apart from what cannot be seen through.
+        assert!(glass.indices.is_empty() && !glass.glass.is_empty());
+        let stone = build_blocks(&[([4, 5, 6], STONE)]);
+        assert!(!stone.indices.is_empty() && stone.glass.is_empty());
     }
 
     #[test]

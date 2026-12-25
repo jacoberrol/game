@@ -186,20 +186,36 @@ only as a hash.
   meshes are only started while those being built or waiting stay below 512 MB.
 - Meshes come in pieces of limited size, and each frame uploads only about 512 KB of them, so
   new land does not make a frame late.
-- Players are boxes built in code.
+- A frame starts with shadow maps, which show the scene as the sun sees it. Then one pass with
+  antialiasing draws all that is solid, the sky, the outlines, and glass from far to near.
+- Light has flat steps, with pen strokes in the shade. The direction of the sun and the colors
+  of light, shade and sky are one value, `Daylight`, given to every frame. The sun can be
+  anywhere above the horizon.
+- Outlines are the back of the same triangles, moved outwards a little. They get thinner and
+  more see-through further away. The shader fades every pattern before it is finer than a
+  pixel, or it would flicker.
+- There is a sharp shadow map up to 26 m away and a wide one up to 130 m. They only move by
+  whole pixels, and only turn in small steps that fade into each other, so that shadows do not
+  crawl. So while the sun moves there are four. They stay near the land when the camera is high
+  above it.
+- Players are built in code: a head and a body in a color that depends on the ID, and feet that
+  show where they look. Your own body is only drawn while the camera flies.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
 - Your own movement is immediate, using the same movement code as the server. Each position
   update starts again from the server's state and repeats the inputs it has not handled yet.
   If the result differs, the view moves there within 100 ms, or at once beyond 4 blocks.
 - Other players are shown 150 ms in the past, moving between the last positions received.
-  Each is a box in a color that depends on the ID, with the name above it within 32 blocks.
+  The name is above them within 32 blocks, unless solid blocks or leaves hide the head.
 - Without a position update for 5 seconds, the connection counts as lost. The client then
   shows why and joins again after 1, 2, and then every 5 seconds. A player who comes back
   starts at spawn. If the server refuses the client (close code 1008), it does not try again.
 - `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
   look at graphics changes. With `--close`, it shows a small house from close up, which is
-  placed by `crates/client/src/close_scene.toml`.
+  placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player
+  sees. `--sun 5` puts the sun 5 degrees above the horizon.
+- To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
+  pictures, such as `name-00.png`. Step through them, or compare each with the next.
 
 ### Playing alone
 
