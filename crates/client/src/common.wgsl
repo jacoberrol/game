@@ -12,13 +12,20 @@ struct View {
     camera: vec4f,
     // The direction to the sun, and the distance at which everything has faded to the sky.
     sun: vec4f,
-    // Colors of light and of the sky, the same as `Daylight` in `light.rs`. The last number of
-    // the first is how much of the light comes from the newer direction.
+    // Colors of light and of the sky, the same as `Colors` in `light.rs`. The last numbers are:
+    // how much of the light comes from the newer direction.
     sunlit: vec4f,
+    // How strong the sun is. At 0 there are no shadow maps.
     shade: vec4f,
+    above: vec4f,
+    // How bright ink is.
     haze: vec4f,
+    // How well stars can be seen.
     horizon: vec4f,
     zenith: vec4f,
+    // How much of the glow there is.
+    glow: vec4f,
+    sun_color: vec4f,
     cloud: vec4f,
     cloud_foot: vec4f,
 }
@@ -33,6 +40,8 @@ const INK = vec3f(0.055, 0.030, 0.040);
 // The width of outlines for each block of distance: 2.6 pixels of 1080.
 const OUTLINE = 0.00278;
 const TURN = 6.2831853;
+// Where light comes from when there is little or no sun.
+const ABOVE = vec3f(0.34, 0.86, 0.38);
 
 // Paint in the light of the sun, in three flat steps. `soft` is more for what lets some light
 // through, and `open` less in corners, from 0 to 1. `p` is a place on the surface for uneven
@@ -48,19 +57,23 @@ fn lit_color(
     pixel: f32,
     strokes: f32,
 ) -> vec3f {
-    // What faces the sun by this much has all of its light. Less when the sun is low, so that
-    // level ground is still lit.
-    let full = min(0.5, 1.1 * view.sun.y);
-    let border = 0.2 * full * (noise_at(p * 2.6, pixel * 2.6) - 0.5);
-    let facing = smoothstep(0.0, full, dot(normal, view.sun.xyz) + soft + border);
-    var steps = light_steps(min(facing, sunlight(world, normal, 0)));
-    if view.sunlit.w < 1.0 {
-        let before = light_steps(min(facing, sunlight(world, normal, 2)));
-        steps = mix(before, steps, view.sunlit.w);
+    let border = 0.2 * (noise_at(p * 2.6, pixel * 2.6) - 0.5);
+    var steps = vec2f(0.0, 1.0);
+    if view.shade.w > 0.0 {
+        // What faces the sun by this much has all of its light. Less when the sun is low, so
+        // that level ground is still lit.
+        let full = clamp(1.1 * view.sun.y, 0.01, 0.5);
+        let facing = smoothstep(0.0, full, dot(normal, view.sun.xyz) + soft + border * full);
+        steps = light_steps(min(facing, sunlight(world, normal, 0)));
+        if view.sunlit.w < 1.0 {
+            let before = light_steps(min(facing, sunlight(world, normal, 2)));
+            steps = mix(before, steps, view.sunlit.w);
+        }
     }
+    let from_above = light_steps(smoothstep(0.0, 0.8, dot(normal, ABOVE) + soft + border * 0.5));
     let uneven = open + 0.12 * (noise_at(p * 3.0, pixel * 3.0) - 0.5);
     let corner = soft_step(0.34, uneven, max(0.06, 0.7 * fwidth(uneven)));
-    let light = mix(view.shade.rgb, view.sunlit.rgb, steps.x)
+    let light = (mix(view.shade.rgb, view.sunlit.rgb, steps.x) + view.above.rgb * from_above.x)
         * mix(vec3f(0.80, 0.78, 0.86), vec3f(1.0), corner);
 
     let slant = fract((p.x + p.y * 0.9 + 0.05 * noise(p * 4.0)) * 6.0) - 0.5;
@@ -68,7 +81,7 @@ fn lit_color(
         * steps.y
         * smoothstep(0.35, 0.55, noise(p * 1.4 + 70.0))
         * (1.0 - smoothstep(0.008, 0.028, pixel));
-    return mix(color * light, INK, stroke * strokes * 0.20);
+    return mix(color * light, INK, stroke * strokes * 0.20 * view.shade.w);
 }
 
 // The brightness in three steps, and how much of the darkest shade there is.
@@ -133,11 +146,12 @@ fn in_air(color: vec3f, world: vec3f) -> vec3f {
     return fade_to_sky(hazy, to, smoothstep(0.6 * view.sun.w, view.sun.w, length(to.xz)));
 }
 
-// Ink gets more see-through further away, so that it fades into whatever is behind it.
+// Ink gets more see-through further away, so that it fades into whatever is behind it. It is
+// darker at night, because it must stay darker than all that it surrounds.
 fn outline_in_air(color: vec3f, world: vec3f) -> vec4f {
     let away = distance(world, view.camera.xyz);
     let fade = smoothstep(0.1 * view.sun.w, 0.95 * view.sun.w, away);
-    return vec4f(in_air(color, world), 1.0 - fade);
+    return vec4f(in_air(color * view.haze.w, world), 1.0 - fade);
 }
 
 fn fade_to_sky(color: vec3f, to: vec3f, fade: f32) -> vec3f {
@@ -175,18 +189,76 @@ fn sky(direction: vec3f) -> vec3f {
     let high = smoothstep(0.02, 0.55, up + 0.12 * (noise3(q) - 0.5));
     var color = mix(view.horizon.rgb, view.zenith.rgb, high);
     let v = noise3(q * 0.7) * 0.6 + noise3(q * 1.89 + 9.0) * 0.4;
+    // Around where the sun is or went down, mostly along the horizon.
+    let along = dot(direction.xz, view.sun.xz) / max(length(view.sun.xz), 0.01);
+    let from_sun = distance(direction, view.sun.xyz);
+    let glow = max(
+        smoothstep(-0.35, 1.0, along) * exp(-4.5 * up),
+        0.8 * exp(-3.5 * from_sun),
+    ) * view.glow.w;
+    color = mix(color, view.glow.rgb, glow);
     color *= 1.0 + 0.35 * wash_of(v, 1.0);
+    if view.horizon.w > 0.0 {
+        color = mix(color, vec3f(0.80, 0.76, 0.62), stars(direction) * view.horizon.w);
+    }
+    color = draw_sun(color, direction, from_sun);
 
     let cloud = clouds(direction);
     let pixel = view.camera.w * CLOUDS / TURN;
     let inside = cloud.x + 0.006 * (noise3(q * 9.0) - 0.5);
     let soft = max(0.002, pixel * 0.7);
     let foot = smoothstep(0.17, 0.15, cloud.y + 0.05 * noise3(q * 3.0));
-    let paint = mix(view.cloud.rgb, view.cloud_foot.rgb, foot);
+    let paint = mix(mix(view.cloud.rgb, view.cloud_foot.rgb, foot), view.glow.rgb, 0.45 * glow);
     color = mix(color, paint, smoothstep(-soft, soft, inside));
     let line = smoothstep(0.0050 + max(0.0025, pixel), 0.0050, abs(inside - 0.003))
         * smoothstep(0.10, 0.25, noise3(q * 2.0 + 5.0));
-    return mix(color, vec3f(0.20, 0.17, 0.18), line * 0.75);
+    return mix(color, vec3f(0.20, 0.17, 0.18) * view.haze.w, line * 0.75);
+}
+
+// The radius of the sun, as a part of the distance to it.
+const SUN_SIZE = 0.050;
+
+// A disc with a pen line around it, like the clouds. It sinks into the haze at the horizon.
+fn draw_sun(color: vec3f, direction: vec3f, from_sun: f32) -> vec3f {
+    if from_sun > 1.3 * SUN_SIZE {
+        return color;
+    }
+    let pixel = view.camera.w;
+    let inside = SUN_SIZE - from_sun + 0.004 * (noise3(direction * 45.0) - 0.5);
+    let soft = max(0.0008, pixel * 0.7);
+    let line = smoothstep(0.0022 + max(0.0010, pixel), 0.0022, abs(inside - 0.002))
+        * smoothstep(0.15, 0.30, noise3(direction * 30.0 + 5.0));
+    // A little darker towards the lower edge.
+    let low = smoothstep(0.004, -0.004, dot(direction - view.sun.xyz, vec3f(0.0, 1.0, 0.0))
+        + 0.5 * SUN_SIZE + 0.01 * (noise3(direction * 25.0) - 0.5));
+    let paint = view.sun_color.rgb * mix(vec3f(1.0), vec3f(0.97, 0.86, 0.80), low);
+    let drawn = mix(mix(color, paint, smoothstep(-soft, soft, inside)),
+        vec3f(0.20, 0.17, 0.18) * view.haze.w, line * 0.75);
+    return mix(color, drawn, smoothstep(-0.005, 0.03, direction.y));
+}
+
+// A few small stars with four points, from 0 to 1. Rows of squares go around the sky, with
+// fewer squares higher up.
+fn stars(direction: vec3f) -> f32 {
+    const ROW = 0.13;
+    if direction.y < 0.05 {
+        return 0.0;
+    }
+    let height = asin(min(direction.y, 1.0)) / ROW;
+    let row = floor(height);
+    let around = cos((row + 0.5) * ROW);
+    let count = max(floor(TURN * around / ROW), 1.0);
+    let turn = fract(atan2(direction.z, direction.x) / TURN + 1.0) * count;
+    let id = vec2f(floor(turn) + 3.7, row);
+    let random = hash22(id);
+    let size = mix(0.0035, 0.0085, pow(random.y, 3.0));
+    let place = 0.15 + 0.7 * hash22(id + 31.3);
+    let at = abs(vec2f((fract(turn) - place.x) * TURN / count * around, (fract(height) - place.y) * ROW));
+    let points = sqrt(at / size);
+    let edge = 1.0 - points.x - points.y;
+    let round = 1.0 - length(at) / (0.35 * size);
+    let shape = smoothstep(0.0, 0.25, max(edge, 0.6 * round));
+    return shape * step(random.x, 0.38) * smoothstep(0.08, 0.35, direction.y);
 }
 
 // At most this many clouds stand around the horizon.

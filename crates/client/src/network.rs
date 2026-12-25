@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use game_core::chunk::Chunk;
+use game_core::clock::Clock;
 use game_core::movement;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{
@@ -81,6 +82,8 @@ pub struct Joined {
     pub player_id: u32,
     pub world: World,
     pub spawn: movement::Player,
+    /// The time in the world, and when it was that.
+    pub clock: (Clock, Instant),
     /// Where to send the inputs of this connection.
     pub inputs: UnboundedSender<Input>,
 }
@@ -321,6 +324,14 @@ fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Join
         .collect::<Result<BTreeMap<_, _>, &str>>()?;
     let world = World::parse(&welcome.items, &welcome.recipes, &welcome.movement, numbers)
         .map_err(|error| error.to_string())?;
+    let clock = welcome.clock.ok_or("a missing clock")?;
+    let clock = Clock {
+        season: clock.season,
+        time: clock.time,
+        year_length: clock.year_length,
+        day_length: clock.day_length,
+        latitude: clock.latitude,
+    };
     Ok(Joined {
         player_id: welcome.player_id,
         world,
@@ -329,6 +340,7 @@ fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Join
             velocity: [0.0; 3],
             on_ground: true,
         },
+        clock: (clock.check()?, Instant::now()),
         inputs,
     })
 }
@@ -448,6 +460,17 @@ mod tests {
             recipes: RECIPES.to_owned(),
             movement: MOVEMENT.to_owned(),
             item_numbers: [(1, "something new".to_owned())].into(),
+            clock: Some(clock()),
+        }
+    }
+
+    fn clock() -> game_proto::Clock {
+        game_proto::Clock {
+            season: 0.2,
+            time: 0.4,
+            year_length: 600.0,
+            day_length: 10.0,
+            latitude: 54.0,
         }
     }
 
@@ -483,6 +506,12 @@ mod tests {
         invalid(|welcome| welcome.spawn.as_mut().unwrap().y = f64::NAN);
         invalid(|welcome| welcome.items = "[[item]]".to_owned());
         invalid(|welcome| welcome.movement = String::new());
+        invalid(|welcome| welcome.clock = None);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().time = f64::NAN);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().season = 1.5);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().day_length = 0.0);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().year_length = f64::INFINITY);
+        invalid(|welcome| welcome.clock.as_mut().unwrap().latitude = 1e300);
         invalid(|welcome| drop(welcome.item_numbers.insert(70_000, "large".to_owned())));
         invalid(|welcome| drop(welcome.item_numbers.insert(3, "after a gap".to_owned())));
     }

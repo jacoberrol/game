@@ -2,21 +2,23 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Player, frame, hello};
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
+use game_core::clock;
 use game_core::movement;
 use game_core::position::ChunkPos;
 use game_core::worldgen::{Settings, WorldGenerator};
 use game_proto::server_message::Message;
 use game_proto::{Input, PROTOCOL_VERSION, Vector, client_message};
-use game_server::Config;
+use game_server::{ClockOptions, Config};
 use tokio::net::TcpSocket;
 use tokio::time::timeout;
 
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
+const CLOCK: &str = include_str!("../../../data/clock.toml");
 
 /// Starts a server whose connections hold little unsent data.
 fn start(config: Config) -> String {
@@ -36,6 +38,58 @@ async fn names(player: &mut Player) -> Vec<String> {
             return list.players.into_iter().map(|player| player.name).collect();
         }
     }
+}
+
+/// The clock that a player gets when joining.
+async fn clock_at(address: &str) -> game_proto::Clock {
+    let mut player = Player::connect(address).await;
+    player.send(hello(PROTOCOL_VERSION, "Ann")).await;
+    let Ok(Message::Welcome(welcome)) = player.receive().await else {
+        panic!("not welcomed");
+    };
+    welcome.clock.unwrap()
+}
+
+#[tokio::test]
+async fn every_server_shows_the_same_real_time() {
+    let settings = clock::Settings::parse(CLOCK).unwrap();
+    // The second is like the first after a restart.
+    for _ in 0..2 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let expected = settings.real_clock(now.as_secs_f64());
+        let clock = clock_at(&start(Config::default())).await;
+
+        // The time can pass midnight, but takes no more than a few seconds.
+        let late = (clock.time - expected.time).rem_euclid(1.0) * expected.day_length;
+        assert!(late < 5.0, "{late}");
+        assert!((clock.season - expected.season).rem_euclid(1.0) < 1e-6);
+        assert_eq!(clock.day_length, expected.day_length);
+        assert_eq!(clock.year_length, clock::REAL_YEAR);
+        assert_eq!(clock.latitude, expected.latitude);
+    }
+}
+
+#[tokio::test]
+async fn a_test_clock_goes_on_between_two_players() {
+    let address = start(Config {
+        clock: ClockOptions {
+            day_length: Some(20.0),
+            year_length: Some(600.0),
+            start_date: Some("06-21".parse().unwrap()),
+        },
+        ..Config::default()
+    });
+    let first = clock_at(&address).await;
+    let before = Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let second = clock_at(&address).await;
+    let waited = before.elapsed().as_secs_f64();
+
+    assert_eq!((first.day_length, first.year_length), (20.0, 600.0));
+    let days = (second.time - first.time).rem_euclid(1.0);
+    assert!((days * 20.0 - waited).abs() < 0.3, "{days}");
+    let years = (second.season - first.season).rem_euclid(1.0);
+    assert!((years * 600.0 - waited).abs() < 0.3, "{years}");
 }
 
 #[tokio::test]

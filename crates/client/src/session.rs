@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use game_core::clock::Clock as WorldClock;
 use game_core::movement::{Input, Settings, SolidBlocks};
 use game_core::position::BlockPos;
 use glam::{DVec3, Vec3};
@@ -41,6 +42,8 @@ pub struct Game {
     pub terrain: Terrain,
     pub movement: Settings,
     solid: SolidBlocks,
+    /// The time when the player joined, and when that was.
+    clock: (WorldClock, Instant),
     prediction: Prediction,
     others: Players,
     names: HashMap<u32, String>,
@@ -193,6 +196,7 @@ impl Game {
             terrain: Terrain::new(world.looks, VIEW_DISTANCE),
             movement: world.movement,
             solid: world.solid,
+            clock: joined.clock,
             prediction: Prediction::new(joined.spawn, Instant::now()),
             others: Players::default(),
             names: HashMap::new(),
@@ -251,6 +255,12 @@ impl Game {
         });
     }
 
+    /// The date and time in the world.
+    pub fn clock(&self, now: Instant) -> WorldClock {
+        let (clock, joined) = self.clock;
+        clock.after(now.saturating_duration_since(joined))
+    }
+
     /// The other players and their names, if known.
     pub fn others(&self, now: Instant) -> impl Iterator<Item = (OtherPlayer, Option<&str>)> {
         (self.others.at(now)).map(|other| {
@@ -271,7 +281,7 @@ mod tests {
     use game_proto::{
         ChunkColumn, PlayerList, Pong, Positions, ServerMessage, Welcome, server_message,
     };
-    use game_server::Config;
+    use game_server::{ClockOptions, Config};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -508,7 +518,7 @@ mod tests {
         };
         tokio::spawn(game_server::serve(listener, config));
         let mut online = join(address, "online");
-        let url = crate::solo::start(SEED).unwrap();
+        let url = crate::solo::start(SEED, ClockOptions::default()).unwrap();
         let mut solo = Session::new(url, "solo".to_owned()).unwrap();
 
         play_until(&mut online, "land", can_walk).await;
@@ -525,6 +535,75 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(blocks(&solo) == blocks(&online));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn everyone_sees_the_same_sun_also_after_joining_again() {
+        // Fast enough that any mistake shows.
+        let clock = ClockOptions {
+            day_length: Some(60.0),
+            year_length: Some(600.0),
+            start_date: Some("06-21".parse().unwrap()),
+        };
+        let (listener, server) = listen().await;
+        let config = Config {
+            clock,
+            ..Config::default()
+        };
+        tokio::spawn(game_server::serve(listener, config));
+        let (listener, address) = listen().await;
+        let relay = start_relay(listener, server, Duration::ZERO);
+        let has_joined = |session: &Session| session.game.is_some();
+        let sun = |session: &Session, now| {
+            let clock = session.game.as_ref().unwrap().clock(now);
+            DVec3::from(clock.sun())
+        };
+        // At 60 seconds a day, the sun moves by about 0.1 a second.
+        let assert_same = |a: &Session, b: &Session| {
+            let now = Instant::now();
+            let apart = sun(a, now).distance(sun(b, now));
+            assert!(apart < 0.03, "{apart}");
+        };
+
+        let mut early = join(server, "early");
+        play_until(&mut early, "the first welcome", has_joined).await;
+        let start = sun(&early, Instant::now());
+        sleep(Duration::from_secs(1)).await;
+        let mut late = join(address, "late");
+        play_until(&mut late, "the second welcome", has_joined).await;
+        assert!(sun(&early, Instant::now()).distance(start) > 0.05);
+        assert_same(&early, &late);
+
+        relay.abort();
+        let lost = |session: &Session| title(session) == "Connection lost";
+        play_until(&mut late, "losing the connection", lost).await;
+        // The sun goes on.
+        assert_same(&early, &late);
+        let listener = TcpListener::bind(address).await.unwrap();
+        start_relay(listener, server, Duration::ZERO);
+        late.game = None;
+        play_until(&mut late, "joining again", has_joined).await;
+        assert_same(&early, &late);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_solo_world_has_the_clock_that_was_asked_for() {
+        let start_date = "12-21".parse().unwrap();
+        let options = ClockOptions {
+            day_length: Some(3600.0),
+            year_length: None,
+            start_date: Some(start_date),
+        };
+        let url = crate::solo::start(1, options).unwrap();
+        let mut session = Session::new(url, "solo".to_owned()).unwrap();
+        play_until(&mut session, "the welcome", |session| {
+            session.game.is_some()
+        })
+        .await;
+
+        let clock = session.game.unwrap().clock(Instant::now());
+        assert_eq!((clock.day_length, clock.date()), (3600.0, start_date));
+        assert!(clock.is_test());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -597,6 +676,11 @@ mod tests {
     fn welcome() -> server_message::Message {
         server_message::Message::Welcome(Welcome {
             spawn: Some(Default::default()),
+            clock: Some(game_proto::Clock {
+                year_length: 600.0,
+                day_length: 10.0,
+                ..Default::default()
+            }),
             items: ITEMS.to_owned(),
             recipes: RECIPES.to_owned(),
             movement: MOVEMENT.to_owned(),

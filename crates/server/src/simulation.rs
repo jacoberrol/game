@@ -18,6 +18,7 @@ use game_proto::{
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::clock::{ClockOptions, WorldClock};
 use crate::encode;
 use crate::world::{ColumnPos, World};
 
@@ -60,8 +61,13 @@ pub struct Join {
 
 /// Runs the game until all senders of `joins` are gone. `step_times` gets the time each step
 /// took.
-pub fn run(seed: u64, joins: Receiver<Join>, step_times: Option<Sender<Duration>>) {
-    let mut simulation = Simulation::new(seed, joins);
+pub fn run(
+    seed: u64,
+    clock: ClockOptions,
+    joins: Receiver<Join>,
+    step_times: Option<Sender<Duration>>,
+) {
+    let mut simulation = Simulation::new(seed, clock, joins);
     let mut last_log: Option<Instant> = None;
     let mut next = Instant::now();
     loop {
@@ -95,7 +101,8 @@ struct Simulation {
     movement: movement::Settings,
     solid: SolidBlocks,
     world: World,
-    /// What every new player gets, except for their ID.
+    clock: WorldClock,
+    /// What every new player gets, except for their ID and the time.
     welcome: Welcome,
     /// Where new players start.
     spawn: movement::Player,
@@ -113,7 +120,7 @@ impl Simulation {
     /// # Panics
     ///
     /// If the files in `data/`, which are built in, are invalid.
-    fn new(seed: u64, joins: Receiver<Join>) -> Self {
+    fn new(seed: u64, clock: ClockOptions, joins: Receiver<Join>) -> Self {
         let catalog = Catalog::parse(ITEMS, RECIPES).expect("the catalog is valid");
         // Made again at every start until worlds are saved.
         let mut numbers = ItemNumbers::default();
@@ -144,12 +151,14 @@ impl Simulation {
             item_numbers: (numbers.entries())
                 .map(|(number, id)| (number.into(), id.to_owned()))
                 .collect(),
+            clock: None,
         };
         Self {
             joins,
             movement,
             solid: SolidBlocks::new(&catalog, &numbers),
             world: World::new(generator),
+            clock: WorldClock::new(clock),
             welcome,
             spawn,
             view: columns_in_view(),
@@ -212,8 +221,16 @@ impl Simulation {
                 Err(TryRecvError::Disconnected) => return None,
             };
             let id = self.last_id + 1;
+            let clock = self.clock.now();
             let welcome = server_message::Message::Welcome(Welcome {
                 player_id: id,
+                clock: Some(game_proto::Clock {
+                    season: clock.season,
+                    time: clock.time,
+                    year_length: clock.year_length,
+                    day_length: clock.day_length,
+                    latitude: clock.latitude,
+                }),
                 ..self.welcome.clone()
             });
             let (sender, inputs) = mpsc::channel(INPUT_QUEUE);
@@ -481,7 +498,7 @@ mod tests {
     impl Game {
         fn start() -> Self {
             let (joins, new_players) = std::sync::mpsc::channel();
-            let simulation = Simulation::new(1, new_players);
+            let simulation = Simulation::new(1, ClockOptions::default(), new_players);
             Self { simulation, joins }
         }
 

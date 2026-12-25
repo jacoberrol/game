@@ -1,5 +1,6 @@
 //! The game server. This file is the network side; one thread in [`simulation`] owns the game.
 
+mod clock;
 mod simulation;
 mod world;
 
@@ -26,6 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
+pub use crate::clock::ClockOptions;
 use crate::simulation::Join;
 
 /// Messages waiting for one player before the server stops reading from them. Few, so that
@@ -46,6 +48,7 @@ type Socket = WebSocketStream<TcpStream>;
 pub struct Config {
     /// What the world is generated from.
     pub seed: u64,
+    pub clock: ClockOptions,
     /// How long a new connection has to complete the WebSocket handshake and send a valid
     /// hello.
     pub join_limit: Duration,
@@ -59,6 +62,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             seed: 1,
+            clock: ClockOptions::default(),
             join_limit: Duration::from_secs(10),
             send_limit: Duration::from_secs(10),
             step_times: None,
@@ -77,7 +81,7 @@ pub async fn serve(listener: TcpListener, config: Config) -> ! {
     std::thread::spawn(move || {
         // Dropped when this thread ends for any reason.
         let _running = running;
-        simulation::run(config.seed, new_players, config.step_times);
+        simulation::run(config.seed, config.clock, new_players, config.step_times);
     });
     tokio::select! {
         _ = stopped => panic!("the simulation stopped"),

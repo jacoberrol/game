@@ -1,6 +1,7 @@
 //! Text over the scene: the status in a corner, messages, and the names of players.
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind};
+use game_core::clock::Clock;
 use glam::Vec3;
 
 use crate::camera::Camera;
@@ -32,6 +33,18 @@ impl Name {
             position: player.top() + Vec3::Y * NAME_GAP,
         })
     }
+}
+
+/// The date and time, if the clock was changed for testing. In a normal game, only the sun
+/// tells the time.
+pub fn clock_lines(clock: &Clock) -> Vec<String> {
+    if !clock.is_test() {
+        return Vec::new();
+    }
+    vec![
+        format!("{}  {clock}", clock.date()),
+        format!("{:.1} h of daylight", clock.hours_of_daylight()),
+    ]
 }
 
 /// What to show.
@@ -203,6 +216,19 @@ mod tests {
         // Too far away, on land that is not here.
         assert!(is_shown(&terrain, eyes, eyes - Vec3::Z * 31.0));
         assert!(!is_shown(&terrain, eyes, eyes - Vec3::Z * 33.0));
+    }
+
+    #[test]
+    fn only_a_test_clock_is_shown() {
+        let settings = include_str!("../../../data/clock.toml");
+        let settings = game_core::clock::Settings::parse(settings).unwrap();
+        assert!(clock_lines(&settings.real_clock(1.8e9)).is_empty());
+
+        let date = "06-21".parse().unwrap();
+        for (day, year) in [(None, None), (Some(20.0), None), (Some(10.0), Some(600.0))] {
+            let lines = clock_lines(&settings.test_clock(date, day, year));
+            assert_eq!(lines, ["21 June  12:00", "17.1 h of daylight"]);
+        }
     }
 
     #[test]

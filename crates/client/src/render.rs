@@ -73,9 +73,12 @@ struct View {
     sun: Vec4,
     sunlit: Vec4,
     shade: Vec4,
+    above: Vec4,
     haze: Vec4,
     horizon: Vec4,
     zenith: Vec4,
+    glow: Vec4,
+    sun_color: Vec4,
     cloud: Vec4,
     cloud_foot: Vec4,
 }
@@ -233,7 +236,7 @@ pub struct Scene {
     view_group: wgpu::BindGroup,
     shadow_maps: Vec<ShadowMap>,
     shadow_group: wgpu::BindGroup,
-    /// Set by the first draw.
+    /// Set while the sun throws shadows.
     shadow_steps: Option<ShadowSteps>,
     /// Color and depth of the pass with antialiasing. Set by the first draw.
     targets: Option<[wgpu::Texture; 2]>,
@@ -459,37 +462,44 @@ impl Scene {
         players: &[Figure],
     ) {
         let Gpu { device, queue, .. } = gpu;
-        let steps = (self.shadow_steps).get_or_insert_with(|| ShadowSteps::new(daylight.direction));
-        steps.follow(daylight.direction);
+        ShadowSteps::update(&mut self.shadow_steps, daylight);
         // The highest piece of each column.
         let tops = self.columns.values().filter_map(|pieces| {
             let tops = pieces.iter().map(|piece| piece.top);
             tops.max_by(|a, b| a.y.total_cmp(&b.y))
         });
         let center = shadow_center(camera.position, tops);
+        let steps = self.shadow_steps.as_ref();
         let shadow: [Mat4; SHADOW_MAPS] = std::array::from_fn(|map| {
-            let sun = if map < 2 { steps.new } else { steps.old };
-            shadow_projection(center, sun, SHADOW_REACH[map % 2])
+            // Not used without steps.
+            steps.map_or(Mat4::IDENTITY, |steps| {
+                let sun = if map < 2 { steps.new } else { steps.old };
+                shadow_projection(center, sun, SHADOW_REACH[map % 2])
+            })
         });
-        let part = steps.part;
+        let part = steps.map_or(1.0, |steps| steps.part);
 
         let aspect_ratio = target.width() as f32 / target.height() as f32;
         let view_projection = camera.view_projection(aspect_ratio);
         let from_camera =
             Camera::new(Vec3::ZERO, camera.yaw, camera.pitch).view_projection(aspect_ratio);
+        let colors = &daylight.colors;
         let view = View {
             view_projection: from_camera,
             inverse: from_camera.inverse(),
             shadow,
             camera: (camera.position).extend(Camera::pixel_size(target.height())),
             sun: daylight.direction.extend(VIEW_DISTANCE),
-            sunlit: daylight.sunlit.extend(part),
-            shade: daylight.shade.extend(0.0),
-            haze: daylight.haze.extend(0.0),
-            horizon: daylight.horizon.extend(0.0),
-            zenith: daylight.zenith.extend(0.0),
-            cloud: daylight.cloud.extend(0.0),
-            cloud_foot: daylight.cloud_foot.extend(0.0),
+            sunlit: (colors.shade.lerp(colors.sunlit, daylight.direct)).extend(part),
+            shade: colors.shade.extend(daylight.direct),
+            above: colors.above.extend(0.0),
+            haze: colors.haze.extend(colors.ink),
+            horizon: colors.horizon.extend(colors.stars),
+            zenith: colors.zenith.extend(0.0),
+            glow: colors.glow.extend(colors.glow_part),
+            sun_color: colors.sun.extend(0.0),
+            cloud: colors.cloud.extend(0.0),
+            cloud_foot: colors.cloud_foot.extend(0.0),
         };
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
         let players = (!players.is_empty()).then(|| {
@@ -501,10 +511,10 @@ impl Scene {
         });
 
         // The maps for the old direction are only needed while shadows change.
-        let needed = if part < 1.0 {
-            SHADOW_MAPS
-        } else {
-            SHADOW_MAPS / 2
+        let needed = match steps {
+            None => 0,
+            Some(steps) if steps.part < 1.0 => SHADOW_MAPS,
+            Some(_) => SHADOW_MAPS / 2,
         };
         for (map, projection) in self.shadow_maps.iter().zip(&shadow).take(needed) {
             queue.write_buffer(&map.projection, 0, bytemuck::bytes_of(projection));

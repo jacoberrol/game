@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod chunk;
+pub mod clock;
 pub mod movement;
 pub mod position;
 pub mod worldgen;

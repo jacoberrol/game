@@ -13,6 +13,7 @@ proposed default. All numbers are first guesses, live in `data/*.toml`, and will
 |---|---|
 | World | 1 m voxel blocks, dig and place **(chosen by Jake)** |
 | Size | Finite, 2048 x 2048 m, 128 m tall **(size chosen by Jake; height proposed)** |
+| Time | A day lasts 2 real hours, and the season is that of the real date **(chosen by Jake)** |
 | Players | Up to ~20 at once in one world **(chosen by Jake)** |
 | Core loop | Build and trade, with pressure from estate upkeep **(chosen by Jake)** |
 | Conflict | Land claims, no PvP; competition is economic **(chosen by Jake)** |
@@ -24,6 +25,20 @@ proposed default. All numbers are first guesses, live in `data/*.toml`, and will
 | Art | Storybook: softly rounded blocks, round tree tops, small 3D plants, and warm, uneven paint with pen lines **(chosen by Jake)**. The first 16 px pixel art set is kept as a saved option |
 
 Not in the first version: combat, monsters, hunger, death, farming, sound, mobile clients.
+
+## Day, night and seasons
+
+- The sun moves as at 54 degrees north, between the Netherlands and Denmark **(northern Europe
+  chosen by Jake)**. At midsummer it is up for 17 of 24 parts of a day and gets 59 degrees high.
+  At midwinter that is 7.4 parts and 12.5 degrees.
+- North is fixed. The sun rises in the east, is in the south at noon and sets in the west. It
+  rises and sets farther north in summer and farther south in winter.
+- Midnight in the world is at every even hour in UTC, so noon is at every odd hour.
+- Dusk is long, and nights at midsummer stay pale. Nights are dark in mood, but players can
+  still walk, build and tell blocks apart.
+- **Only light follows the days of the world.** Upkeep, auctions, NPC limits and all other
+  economic rules count real days.
+- The sun moves on while the server is down. Upkeep and machines do not.
 
 ## Resources and deposits
 
