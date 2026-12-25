@@ -9,7 +9,7 @@ use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::{Inventory, InventoryError};
-use game_core::movement::{Input, Player, Settings, Space, Spaces};
+use game_core::movement::{self, Input, Player, Settings, Space, Spaces};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
 use game_proto::{
@@ -276,6 +276,11 @@ impl Session {
         }
     }
 
+    /// Whether the server has not answered the last [`move_to`](Self::move_to).
+    pub fn is_moving(&self) -> bool {
+        (self.game.as_ref()).is_some_and(|game| game.moving.is_some())
+    }
+
     /// How the last [`move_to`](Self::move_to) ended, once.
     pub fn take_moved(&mut self, now: Instant) -> Option<MoveResult> {
         let game = self.game.as_mut()?;
@@ -448,6 +453,23 @@ impl Game {
         let position = Some(Vector { x, y, z });
         // If the connection is gone, an event says so soon.
         let _ = (self.outbound).send(client_message::Message::MoveTo(MoveTo { id, position }));
+    }
+
+    /// Where the eyes of someone get who flies from `eyes` along a way. Solid blocks stop them as
+    /// they do on foot, and so does land that is not here yet, which would look like nothing.
+    pub fn fly(&self, eyes: Vec3, way: Vec3) -> Vec3 {
+        let is_solid = |pos| self.spaces.is_solid(self.terrain.block(pos));
+        let height = DVec3::Y * self.movement.eye_height();
+        let feet = (eyes.as_dvec3() - height).to_array();
+        // The camera is not exact, and could touch a wall that it slides along.
+        let feet = movement::fit(&self.movement, feet, is_solid).unwrap_or(feet);
+        let feet = movement::fly(&self.movement, feet, way.as_dvec3().to_array(), is_solid);
+        let there = (DVec3::from(feet) + height).as_vec3();
+        if self.terrain.has_land_around(there) {
+            there
+        } else {
+            eyes
+        }
     }
 
     fn update_positions(&mut self, update: &Update, now: Instant) {
@@ -1779,6 +1801,43 @@ mod tests {
         storage: None,
         door: None,
     };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flight_is_stopped_by_blocks_and_land_that_is_not_here_until_it_is() {
+        let (_solo, mut session) = join_solo().await;
+        let start = session.eyes(Instant::now()).unwrap();
+        let game = session.game.as_ref().unwrap();
+        let down = game.fly(start, Vec3::NEG_Y * 3.0);
+        assert!(down.distance(start) < 0.001, "{down} is not {start}");
+
+        let mut place = start.with_y(150.0);
+        let (camera, controls) = (Camera::new(place, 0.0, 0.0), &mut Controls::default());
+        controls.captured = true;
+        let mut flight = crate::flight::Flight::new(true, Instant::now());
+        flight.toggle(&camera, controls);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Much farther than land is loaded around the player at first.
+        while place.x < start.x + 400.0 {
+            session.receive();
+            session.take_moved(Instant::now());
+            let eyes = session.eyes(Instant::now()).unwrap();
+            let game = session.game.as_ref().unwrap();
+            assert_eq!(game.fly(place, Vec3::X * 500.0), place, "no land there");
+            place = game.fly(place, Vec3::X * 0.8);
+            assert!(game.terrain.has_land_around(place));
+            let camera = Camera::new(place, 0.0, 0.0);
+            if flight.is_ahead(&camera, eyes) && !session.is_moving() {
+                session.move_to(place, Instant::now());
+            }
+            session.tick(Instant::now(), Input::default(), Hands::default());
+            assert!(Instant::now() < deadline, "stopped at {place}");
+            sleep(Duration::from_millis(10)).await;
+        }
+        session.move_to(place, Instant::now());
+        let ended = wait_for_move(&mut session, Input::default(), Hands::default()).await;
+        assert_eq!(ended, Ok(()));
+        assert!(session.eyes(Instant::now()).unwrap().distance(place) < 0.5);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_is_moved_without_a_jump_back_and_can_dig_at_once() {

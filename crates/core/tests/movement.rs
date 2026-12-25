@@ -6,7 +6,7 @@ use game_core::block::BlockState;
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::movement::{
-    self, Input, Player, Settings, SettingsError, Space, Spaces, fit, is_in_reach, raise,
+    self, Input, Player, Settings, SettingsError, Space, Spaces, fit, fly, is_in_reach, raise,
 };
 use game_core::position::{BlockPos, ChunkPos};
 use game_core::worldgen::{self, WorldGenerator};
@@ -536,6 +536,89 @@ impl World {
             spawn.y().into(),
             f64::from(spawn.z()) + 0.5,
         )
+    }
+}
+
+/// Flies some blocks in one frame.
+fn glide(from: [f64; 3], way: [f64; 3], solid: impl Fn(BlockPos) -> bool) -> [f64; 3] {
+    let end = fly(&settings(), from, way, &solid);
+    assert!(
+        !is_inside_solid(at(end[0], end[1], end[2]), solid),
+        "{end:?}"
+    );
+    end
+}
+
+#[test]
+fn nothing_is_flown_through_at_any_speed() {
+    let box_around = |pos| {
+        let (x, y, z) = coordinates(pos);
+        [x, y, z].iter().any(|at| [40, 60].contains(at))
+    };
+    let start = [50.5, 50.0, 50.5];
+    for (axis, near, far) in [
+        (0, 41.0 + HALF_WIDTH, 60.0 - HALF_WIDTH),
+        (1, 41.0, 60.0 - HEIGHT),
+        (2, 41.0 + HALF_WIDTH, 60.0 - HALF_WIDTH),
+    ] {
+        for (way, stop) in [(-1.0, near), (1.0, far)] {
+            for distance in [15.0, 400.0] {
+                let mut along = [0.0; 3];
+                along[axis] = way * distance;
+                let mut expected = start;
+                expected[axis] = stop;
+                assert_close(glide(start, along, box_around), expected);
+            }
+        }
+    }
+    assert_close(
+        glide(start, [3.0, -4.0, 5.0], box_around),
+        [53.5, 46.0, 55.5],
+    );
+
+    // Nor around a block that is in the straight way.
+    let pillar = |pos| coordinates(pos).0 == 52 && coordinates(pos).2 == 52;
+    let end = glide(start, [4.0, 0.0, 4.0], pillar);
+    assert!(end[0] < 54.0 || end[2] < 54.0, "{end:?}");
+}
+
+#[test]
+fn a_flight_slides_along_walls_and_through_a_narrow_tunnel() {
+    let mut place = [50.5, 50.0, 50.5];
+    let wall = |pos| coordinates(pos).0 >= 53;
+    for _ in 0..100 {
+        place = glide(place, [0.5, 0.0, 0.25], wall);
+    }
+    assert_close(place, [53.0 - HALF_WIDTH, 50.0, 75.5]);
+
+    // One block wide and two high.
+    let tunnel = |pos| {
+        let (_, y, z) = coordinates(pos);
+        !((50..52).contains(&y) && z == 50)
+    };
+    let start = [50.5, 50.0, 50.5];
+    let end = glide(start, [20.0, 3.0, 2.0], tunnel);
+    assert_close(end, [70.5, 52.0 - HEIGHT, 51.0 - HALF_WIDTH]);
+    // A block that appears around the player there lets them out, but not into the rock.
+    let blocked = |pos| tunnel(pos) || coordinates(pos).0 == 50;
+    for way in [-1.0, 1.0] {
+        let out = fly(&settings(), start, [way * 2.0, 0.0, 0.0], blocked);
+        assert_close(out, [50.5 + way * 2.0, 50.0, 50.5]);
+    }
+    let end = fly(&settings(), start, [0.0, 2.0, 2.0], blocked);
+    assert_close(end, start);
+}
+
+#[test]
+fn a_flight_stays_where_a_player_can_be_moved_to() {
+    let start = [50.5, 200.0, 50.5];
+    for way in [
+        [-90.0, 0.0, 0.0],
+        [0.0, 900.0, 0.0],
+        [9000.0, -900.0, 9000.0],
+    ] {
+        let end = glide(start, way, |_| false);
+        assert!(is_in_reach(&settings(), end), "{end:?}");
     }
 }
 

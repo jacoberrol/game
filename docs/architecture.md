@@ -478,9 +478,13 @@ back once the player stops. They see no land: someone who gets nowhere jumps, an
 another way. Someone who loses the connection joins again in the same place. Someone who is
 trapped for a minute joins again at spawn with a new name, such as "Fern 2".
 
-F switches a flying camera on and off, only in a solo game. While it flies, it exists only in the
-client: the player stands still and the server does not know about it. Detail and drawing order
-follow the camera, but land still loads around the player, so the view ends about 140 m from them.
+F switches a flying camera on and off, only in a solo game. It takes as much room as a player and
+slides along solid blocks: `movement::fly` in `crates/core` uses the same box as walking. The
+client alone moves the camera. Land that is not loaded stops it too, also above the world.
+
+Land loads around the player, not the camera. So whenever the camera is more than 16 blocks ahead,
+the client asks the server to move the player to it, and the flight goes on meanwhile. The player
+falls from there until the next move. That is not heard, and their body is no longer drawn.
 
 The second F asks the server to [move the player](#server) so that their eyes are at the camera.
 Until the answer, the camera stays there and the player does nothing. Then the player goes on from

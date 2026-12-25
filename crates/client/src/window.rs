@@ -371,6 +371,12 @@ impl GameWindow {
         if let Some(moved) = self.session.take_moved(now) {
             self.flight.finish(moved, &mut self.camera, now);
         }
+        if let Some(eyes) = self.session.eyes(now)
+            && self.flight.is_ahead(&self.camera, eyes)
+            && !self.session.is_moving()
+        {
+            self.session.move_to(self.camera.position, now);
+        }
         let mut item = None;
         let mut change = Change::Nothing;
         if let Some(game) = self.session.game_mut() {
@@ -400,7 +406,9 @@ impl GameWindow {
             self.controls.forget_taps();
         }
         if let Some(game) = self.session.game_mut() {
-            let noises = game.take_noises();
+            let mut noises = game.take_noises();
+            // A player who comes along with the camera falls all the time.
+            noises.retain(|noise| noise.at.is_some() || !self.flight.is_on());
             self.hear(noises);
         }
         if self.draw_at.is_some_and(|at| at <= now) {
@@ -442,7 +450,11 @@ impl GameWindow {
         let mut status = vec![format!("{:.0} frames/s", self.frame_rate.per_second)];
         let eyes = self.session.eyes(now);
         if let Some(eyes) = eyes {
-            (self.flight).move_camera(&mut self.camera, &self.controls, eyes, now);
+            if let Some(game) = self.session.game_mut() {
+                let (camera, controls) = (&mut self.camera, &self.controls);
+                let fly = |eyes, way| game.fly(eyes, way);
+                (self.flight).move_camera(camera, controls, eyes, now, fly);
+            }
             let [x, y, z] = self.camera.position.to_array();
             status.push(format!("x {x:.1}  y {y:.1}  z {z:.1}"));
             if self.flight.is_on() {
