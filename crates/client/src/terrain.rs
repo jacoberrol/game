@@ -8,12 +8,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use game_core::catalog::AIR;
+use game_core::catalog::{AIR, MAX_LIGHT};
 use game_core::chunk::Chunk;
-use game_core::position::{BlockPos, ChunkPos};
+use game_core::position::{BlockPos, ChunkPos, LocalPos};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 
+use crate::glow::{self, Brick, Passing, Source};
 use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh, REACH, Shape};
 
 const CHUNK: f32 = CHUNK_SIZE as f32;
@@ -74,11 +75,12 @@ fn detail(distance: f32, now: Option<u8>) -> u8 {
 /// change together, or there would be holes between them for a moment.
 pub type Patch = Vec<ChunkMesh>;
 
-/// What to draw for one chunk.
+/// What is new to draw for one chunk. The rest stays as it is.
 pub struct ChunkMesh {
     /// The lowest corner in blocks.
     pub origin: IVec3,
-    pub pieces: Vec<Mesh>,
+    pub pieces: Option<Vec<Mesh>>,
+    pub glow: Option<Vec<Brick>>,
 }
 
 impl ChunkMesh {
@@ -94,6 +96,8 @@ pub struct ColumnMesh {
     /// Pieces of limited size, with the position of the lowest corner of their chunk in
     /// blocks. A chunk can have any number of them.
     pub pieces: Vec<(IVec3, Mesh)>,
+    /// The light of blocks in the column. Where there is no cube, it is dark.
+    pub glow: Vec<Brick>,
 }
 
 impl ColumnMesh {
@@ -107,16 +111,26 @@ struct Job {
     column: Column,
     detail: u8,
     around: Around,
+    sources: Vec<Source>,
 }
 
 /// The chunks of the 3 x 3 columns around and including one, or `None` outside the world.
 type Around = [Option<Chunks>; 9];
 
+/// What to build again for a chunk.
+#[derive(Clone, Copy, Default)]
+struct Change {
+    mesh: bool,
+    glow: bool,
+}
+
 /// A chunk to build again.
 struct PatchJob {
     origin: IVec3,
+    change: Change,
     detail: u8,
     around: Around,
+    sources: Vec<Source>,
 }
 
 /// A column whose mesh is built or being built.
@@ -135,13 +149,16 @@ pub struct Terrain {
     view_distance: f32,
     /// Everything that was inserted and not removed.
     columns: HashMap<Column, Chunks>,
+    /// What shines, for the same columns. Those where nothing does are left out.
+    sources: HashMap<Column, Vec<Source>>,
     meshed: HashMap<Column, Meshed>,
     /// Meshes that are built but not taken yet.
     ready: VecDeque<ColumnMesh>,
     /// Jobs handed out that have not come back.
     running: usize,
-    /// The chunks that show changed blocks, by their lowest corner, and are not being built yet.
-    changed: HashSet<IVec3>,
+    /// The chunks that show changed blocks or their light, by their lowest corner, and are not
+    /// being built yet.
+    changed: HashMap<IVec3, Change>,
     /// The columns of the patch that is being built. Only one at a time, so that patches come in
     /// order.
     patching: HashSet<Column>,
@@ -190,10 +207,11 @@ impl Terrain {
             looks,
             view_distance,
             columns: HashMap::new(),
+            sources: HashMap::new(),
             meshed: HashMap::new(),
             ready: VecDeque::new(),
             running: 0,
-            changed: HashSet::new(),
+            changed: HashMap::new(),
             patching: HashSet::new(),
             patches: VecDeque::new(),
             held_back: false,
@@ -211,6 +229,12 @@ impl Terrain {
 
     /// Adds the chunks of a column, from the bottom up.
     pub fn insert(&mut self, column: Column, chunks: Vec<Chunk>) {
+        let sources = find_sources(&self.looks, column, &chunks);
+        if sources.is_empty() {
+            self.sources.remove(&column);
+        } else {
+            self.sources.insert(column, sources);
+        }
         let chunks = Arc::new(chunks);
         let earlier = self.columns.insert(column, chunks.clone());
         // Meshes can be left from before the column was removed, and its blocks may have changed
@@ -231,9 +255,71 @@ impl Terrain {
         let Some(chunks) = self.columns.get_mut(&column) else {
             return;
         };
+        let place = IVec3::new(pos.x() as i32, pos.y() as i32, pos.z() as i32);
+        let earlier = chunks[chunk.y() as usize].get(pos.local());
         // Meshes being built keep the blocks they started with.
         Arc::make_mut(chunks)[chunk.y() as usize].set(pos.local(), block);
-        self.outdate_around(IVec3::new(pos.x() as i32, pos.y() as i32, pos.z() as i32));
+        self.outdate_around(place);
+
+        let looks = self.looks.clone();
+        let passing = |block| looks.shape(block).map_or(Passing::Free, Passing::through);
+        let changes_light = passing(earlier) != passing(block);
+        if looks.light(earlier) == looks.light(block) && !changes_light {
+            return;
+        }
+        // What shone before counts, and what shines now.
+        self.outdate_glow(place, changes_light);
+        let sources = self.sources.entry(column).or_default();
+        sources.retain(|(there, _)| *there != place);
+        if looks.light(block) > 0 {
+            sources.push((place, looks.light(block)));
+        }
+        if sources.is_empty() {
+            self.sources.remove(&column);
+        }
+        self.outdate_glow(place, changes_light);
+    }
+
+    /// Has the light of all chunks worked out again that a change at `place` can reach.
+    /// `changes_way` is whether the block there now lets more or less light through.
+    fn outdate_glow(&mut self, place: IVec3, changes_way: bool) {
+        let near = self.sources_around(column_of(place));
+        let bits = CHUNK_SIZE.ilog2();
+        // The border of a chunk is part of its light.
+        let far = i32::from(MAX_LIGHT) + 2;
+        let [low, high] = [-far, far].map(|far| (place + far) >> bits);
+        for y in low.y.max(0)..=high.y.min((WORLD_HEIGHT / CHUNK_SIZE) as i32 - 1) {
+            for z in low.z..=high.z {
+                for x in low.x..=high.x {
+                    let origin = IVec3::new(x, y, z) << bits;
+                    if near.iter().any(|source| {
+                        (changes_way || source.0 == place)
+                            && glow::reaches_through(*source, place, origin)
+                    }) {
+                        self.outdate(origin, |change| change.glow = true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Everything that shines in the 3 x 3 columns around and including one, and so all that can
+    /// be seen in it.
+    fn sources_around(&self, column: Column) -> Vec<Source> {
+        let sources = around(column).map(|column| self.sources.get(&column));
+        sources.into_iter().flatten().flatten().copied().collect()
+    }
+
+    /// Has a chunk built again. `mark` says what of it.
+    fn outdate(&mut self, origin: IVec3, mark: impl Fn(&mut Change)) {
+        let Some(meshed) = self.meshed.get_mut(&column_of(origin)) else {
+            return;
+        };
+        // The mesh being built comes too late, and is built again.
+        meshed.outdated |= meshed.running;
+        if meshed.built.is_some() {
+            mark(self.changed.entry(origin).or_default());
+        }
     }
 
     /// Has all chunks built again that show a change at `place`.
@@ -244,16 +330,8 @@ impl Terrain {
             for z in low.z..=high.z {
                 for x in low.x..=high.x {
                     let origin = IVec3::new(x, y, z) << bits;
-                    if !self.shows_change(origin, place) {
-                        continue;
-                    }
-                    let Some(meshed) = self.meshed.get_mut(&IVec2::new(x, z)) else {
-                        continue;
-                    };
-                    // The mesh being built comes too late, and is built again.
-                    meshed.outdated |= meshed.running;
-                    if meshed.built.is_some() {
-                        self.changed.insert(origin);
+                    if self.shows_change(origin, place) {
+                        self.outdate(origin, |change| change.mesh = true);
                     }
                 }
             }
@@ -282,6 +360,7 @@ impl Terrain {
     /// Forgets the blocks of a column. Its mesh stays until it is too far away.
     pub fn remove(&mut self, column: Column) {
         self.columns.remove(&column);
+        self.sources.remove(&column);
     }
 
     /// The block at a position, or `None` if its column is not here.
@@ -394,9 +473,14 @@ impl Terrain {
         for chunk in &patch {
             // What is drawn before a column that waits here must change too.
             for waiting in (self.ready.iter_mut()).filter(|mesh| mesh.column == chunk.column()) {
-                waiting.pieces.retain(|(origin, _)| *origin != chunk.origin);
-                let pieces = chunk.pieces.iter().map(|mesh| (chunk.origin, mesh.clone()));
-                waiting.pieces.extend(pieces);
+                if let Some(pieces) = &chunk.pieces {
+                    waiting.pieces.retain(|(origin, _)| *origin != chunk.origin);
+                    let pieces = pieces.iter().map(|mesh| (chunk.origin, mesh.clone()));
+                    waiting.pieces.extend(pieces);
+                }
+                if let Some(glow) = &chunk.glow {
+                    glow::replace_chunk(&mut waiting.glow, chunk.origin, glow);
+                }
             }
         }
         self.patches.push_back(patch);
@@ -409,7 +493,7 @@ impl Terrain {
             return;
         }
         let mut jobs = Vec::new();
-        for origin in self.changed.drain() {
+        for (origin, change) in std::mem::take(&mut self.changed) {
             let column = column_of(origin);
             // Without a mesh, or without all land around it, the column is built later as a
             // whole.
@@ -426,8 +510,10 @@ impl Terrain {
             self.patching.insert(column);
             jobs.push(PatchJob {
                 origin,
+                change,
                 detail,
                 around,
+                sources: self.sources_around(column),
             });
         }
         if let (false, Some(channels)) = (jobs.is_empty(), &self.channels) {
@@ -439,7 +525,7 @@ impl Terrain {
     fn hand_out_jobs(&mut self, position: Vec3) {
         let waiting: usize = self.ready.iter().map(ColumnMesh::size).sum();
         self.held_back = false;
-        let changed = self.changed.iter().map(|origin| column_of(*origin));
+        let changed = self.changed.keys().map(|origin| column_of(*origin));
         let changing = changed.chain(self.patching.iter().copied());
         let changing: HashSet<_> = changing.flat_map(around).collect();
         for column in columns_in_view(position, self.view_distance) {
@@ -475,6 +561,7 @@ impl Terrain {
                     column,
                     detail,
                     around,
+                    sources: self.sources_around(column),
                 });
             }
         }
@@ -517,10 +604,11 @@ fn work(looks: &Looks, jobs: &Mutex<Receiver<Job>>, results: &Sender<ColumnMesh>
 fn build_patches(looks: &Looks, jobs: &Receiver<Vec<PatchJob>>, patches: &Sender<Patch>) {
     let build = |job: &PatchJob| ChunkMesh {
         origin: job.origin,
-        pieces: build_chunk(looks, job.origin, job.detail, &job.around),
+        pieces: (job.change.mesh).then(|| build_chunk(looks, job.origin, job.detail, &job.around)),
+        glow: (job.change.glow).then(|| build_glow(looks, job.origin, &job.around, &job.sources)),
     };
     for jobs in jobs {
-        // At a corner, up to 8 chunks change at once.
+        // Next to a corner, up to 8 chunks change at once.
         let part = jobs.len().div_ceil(PATCH_THREADS);
         let patch = std::thread::scope(|scope| {
             let threads: Vec<_> = (jobs.chunks(part))
@@ -558,16 +646,50 @@ pub fn in_world(column: Column) -> bool {
 fn build_mesh(looks: &Looks, job: &Job) -> ColumnMesh {
     let &Job { column, detail, .. } = job;
     let mut pieces = Vec::new();
+    let mut glow = Vec::new();
     for y in 0..(WORLD_HEIGHT / CHUNK_SIZE) as i32 {
         let origin = IVec3::new(column.x, y, column.y) * CHUNK_SIZE as i32;
         let meshes = build_chunk(looks, origin, detail, &job.around);
         pieces.extend(meshes.into_iter().map(|mesh| (origin, mesh)));
+        glow.extend(build_glow(looks, origin, &job.around, &job.sources));
     }
     ColumnMesh {
         column,
         detail,
         pieces,
+        glow,
     }
+}
+
+/// The light in a chunk. `sources` has at least all that can reach it.
+fn build_glow(looks: &Looks, origin: IVec3, around: &Around, sources: &[Source]) -> Vec<Brick> {
+    let column = column_of(origin);
+    glow::light_chunk(origin, sources, |pos| {
+        let block = block(column, around, pos);
+        block.map_or(Passing::Never, |block| {
+            looks.shape(block).map_or(Passing::Free, Passing::through)
+        })
+    })
+}
+
+/// All blocks of a column that shine.
+fn find_sources(looks: &Looks, column: Column, chunks: &[Chunk]) -> Vec<Source> {
+    let size = CHUNK_SIZE as i32;
+    let mut sources = Vec::new();
+    for (y, chunk) in (0..).zip(chunks) {
+        if !chunk.may_have(|block| looks.light(block) > 0) {
+            continue;
+        }
+        let origin = IVec3::new(column.x, y, column.y) * size;
+        for index in 0..size.pow(3) {
+            let at = IVec3::new(index % size, index / size % size, index / size.pow(2));
+            let block = LocalPos::new(at.x, at.y, at.z).map_or(AIR, |at| chunk.get(at));
+            if looks.light(block) > 0 {
+                sources.push((origin + at, looks.light(block)));
+            }
+        }
+    }
+    sources
 }
 
 fn build_chunk(looks: &Looks, origin: IVec3, detail: u8, around: &Around) -> Vec<Mesh> {
@@ -639,8 +761,6 @@ pub fn columns_in_view(position: Vec3, view_distance: f32) -> Vec<Column> {
 mod tests {
     use std::collections::HashSet;
 
-    use game_core::position::LocalPos;
-
     use super::*;
     use crate::mesh::{BlockLook, Chance, Shape};
 
@@ -654,6 +774,7 @@ mod tests {
             tufts: 0.0,
             flowers: Chance::default(),
             autumn: Chance::default(),
+            light: 0,
         };
         Terrain::new(Looks(vec![look]), VIEW)
     }
@@ -837,21 +958,37 @@ mod tests {
         assert!(meshes.contains_key(&center));
     }
 
-    /// Builds everything and draws it as the scene does: `drawn` has the pieces of each chunk.
-    fn draw(terrain: &mut Terrain, position: Vec3, drawn: &mut HashMap<IVec3, Vec<Mesh>>) {
+    /// What is drawn of a chunk: its pieces and its light.
+    type Drawn = (Vec<Mesh>, Vec<Brick>);
+
+    /// Builds everything and draws it as the scene does.
+    fn draw(terrain: &mut Terrain, position: Vec3, drawn: &mut HashMap<IVec3, Drawn>) {
         loop {
             terrain.update(position);
             while let Some(patch) = terrain.next_patch() {
-                drawn.extend(patch.into_iter().map(|chunk| (chunk.origin, chunk.pieces)));
+                for ChunkMesh {
+                    origin,
+                    pieces,
+                    glow,
+                } in patch
+                {
+                    assert!(pieces.is_some() || glow.is_some());
+                    let chunk = drawn.entry(origin).or_default();
+                    chunk.0 = pieces.unwrap_or(std::mem::take(&mut chunk.0));
+                    chunk.1 = glow.unwrap_or(std::mem::take(&mut chunk.1));
+                }
             }
             while let Some(mesh) = terrain.next_mesh() {
                 drawn.retain(|origin, _| column_of(*origin) != mesh.column);
                 for (origin, piece) in mesh.pieces {
-                    drawn.entry(origin).or_default().push(piece);
+                    drawn.entry(origin).or_default().0.push(piece);
+                }
+                for brick in mesh.glow {
+                    drawn.entry(brick.chunk()).or_default().1.push(brick);
                 }
             }
             if terrain.is_complete() {
-                drawn.retain(|_, pieces| !pieces.is_empty());
+                drawn.retain(|_, (pieces, glow)| !pieces.is_empty() || !glow.is_empty());
                 return;
             }
             terrain.wait();
@@ -885,7 +1022,8 @@ mod tests {
         assert_eq!(terrain.block(missing), None);
     }
 
-    /// Air, and blocks of many kinds: 1 and 2 are cubes, 3 is leaves and 4 is glass.
+    /// Air, and blocks of many kinds: 1 and 2 are cubes, 3 is leaves, 4 is glass, 5 is a cube that
+    /// shines and 6 a plant that shines a little.
     fn terrain_of_many_kinds() -> Terrain {
         let look = |shape, rounding| BlockLook {
             shape,
@@ -897,6 +1035,11 @@ mod tests {
                 part: 0.5,
                 colors: 3,
             },
+            light: 0,
+        };
+        let shining = |shape, light| BlockLook {
+            light,
+            ..look(shape, 0.0)
         };
         let looks = vec![
             look(Shape::Cube, 0.0),
@@ -904,6 +1047,8 @@ mod tests {
             look(Shape::Cube, 0.4),
             look(Shape::Clump, 0.0),
             look(Shape::Pane, 0.03),
+            shining(Shape::Cube, MAX_LIGHT),
+            shining(Shape::Plant, 4),
         ];
         let mut terrain = Terrain::new(Looks(looks), VIEW);
         for column in columns_in_view(Vec3::splat(1000.0), VIEW + 1.5 * CHUNK) {
@@ -926,7 +1071,7 @@ mod tests {
             let offset = Vec3::new(random(1), random(2), random(3)) * 12.0 - 6.0;
             let place = corner + offset.floor().as_ivec3();
             let pos = BlockPos::new(place.x, place.y, place.z).unwrap();
-            let block = (random(4) * 5.0) as u16;
+            let block = (random(4) * 7.0) as u16;
             changed.set_block(pos, block);
             blocks.insert(pos, block);
             // Often while the changes before are still being built.
@@ -951,6 +1096,171 @@ mod tests {
                 assert!(drawn[origin] == *pieces, "{origin} after {step} changes");
             }
         }
+    }
+
+    /// The light in all chunks of a terrain that are drawn, worked out from nothing.
+    fn light_from_nothing(terrain: &Terrain) -> HashMap<IVec3, Vec<Brick>> {
+        let mut light = HashMap::new();
+        for &column in terrain.meshed.keys() {
+            let around = neighborhood(&terrain.columns, column).unwrap();
+            let sources: Vec<_> = (self::around(column).into_iter())
+                .filter_map(|column| {
+                    let chunks = terrain.columns.get(&column)?;
+                    Some(find_sources(&terrain.looks, column, chunks))
+                })
+                .flatten()
+                .collect();
+            for y in 0..4 {
+                let origin = IVec3::new(column.x, y, column.y) * CHUNK_SIZE as i32;
+                let bricks = build_glow(&terrain.looks, origin, &around, &sources);
+                if !bricks.is_empty() {
+                    light.insert(origin, bricks);
+                }
+            }
+        }
+        light
+    }
+
+    /// After every single change, so that no later one can make up for light that was not worked
+    /// out again. In the open and inside rock, around the corner of 8 chunks.
+    #[test]
+    fn every_change_updates_all_light_that_it_reaches() {
+        let position = Vec3::splat(1000.0);
+        let corner = IVec3::new(31 * 32, 64, 31 * 32);
+        for is_rock in [false, true] {
+            let mut terrain = terrain_of_many_kinds();
+            if is_rock {
+                for column in columns_in_view(position, VIEW + 1.5 * CHUNK) {
+                    terrain.insert(column, vec![Chunk::filled(1); 4]);
+                }
+            }
+            let mut drawn = HashMap::new();
+            draw(&mut terrain, position, &mut drawn);
+            let mut lit_chunks = 0;
+            for step in 0..60 {
+                let random = |salt| mesh::hash(IVec3::new(step, i32::from(is_rock), 7), salt);
+                // Close together in rock, so that there are caves.
+                let reach = if is_rock { 5.0 } else { 28.0 };
+                let offset = Vec3::new(random(1), random(2), random(3)) * reach - reach / 2.0;
+                let place = corner + offset.floor().as_ivec3();
+                let pos = BlockPos::new(place.x, place.y, place.z).unwrap();
+                let kinds = if is_rock {
+                    [0, 0, 0, 0, 1, 3, 5, 6]
+                } else {
+                    [0, 1, 1, 2, 3, 4, 5, 6]
+                };
+                // Take away what shines now and then, or it would be bright everywhere.
+                let sources = terrain.sources_around(column_of(corner));
+                if sources.len() > 3 {
+                    let (there, _) = sources[(random(5) * sources.len() as f32) as usize];
+                    let pos = BlockPos::new(there.x, there.y, there.z).unwrap();
+                    terrain.set_block(pos, kinds[(random(6) * 6.0) as usize]);
+                } else {
+                    terrain.set_block(pos, kinds[(random(4) * 8.0) as usize]);
+                }
+                // All of it in one patch.
+                terrain.update(position);
+                if !terrain.patching.is_empty() {
+                    terrain.wait();
+                }
+                assert!(terrain.patches.len() <= 1 && terrain.changed.is_empty());
+
+                draw(&mut terrain, position, &mut drawn);
+                let light: HashMap<_, _> = (drawn.iter())
+                    .filter(|(_, (_, glow))| !glow.is_empty())
+                    .map(|(origin, (_, glow))| (*origin, glow.clone()))
+                    .collect();
+                let expected = light_from_nothing(&terrain);
+                assert!(
+                    light == expected,
+                    "after change {step} at {place}, rock: {is_rock}"
+                );
+                lit_chunks = lit_chunks.max(light.len());
+            }
+            assert!(lit_chunks >= 8);
+        }
+    }
+
+    /// Opening and closing a wall changes the light on the other side, in a chunk that shows
+    /// nothing of the wall.
+    #[test]
+    fn a_door_lets_light_into_the_next_chunk() {
+        let position = Vec3::splat(1000.0);
+        let mut terrain = terrain_of_many_kinds();
+        for column in columns_in_view(position, VIEW + 1.5 * CHUNK) {
+            terrain.insert(column, vec![Chunk::filled(1); 4]);
+        }
+        let border = IVec3::new(31 * 32, 80, 31 * 32 + 16);
+        let at = |x: i32| {
+            let place = border + IVec3::X * x;
+            BlockPos::new(place.x, place.y, place.z).unwrap()
+        };
+        // A tunnel through the border with a wall 4 blocks before it.
+        for x in (-7..8).filter(|x| *x != -4) {
+            terrain.set_block(at(x), 0);
+        }
+        terrain.set_block(at(-7), 5);
+        let next = IVec3::new(31, 2, 31) * CHUNK_SIZE as i32;
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
+        assert!(drawn[&next].1.is_empty());
+        for (block, is_lit) in [(0, true), (2, false), (4, true), (3, true), (1, false)] {
+            terrain.set_block(at(-4), block);
+            draw(&mut terrain, position, &mut drawn);
+            assert_eq!(!drawn[&next].1.is_empty(), is_lit, "{block}");
+        }
+    }
+
+    #[test]
+    fn the_strongest_light_shows_as_far_away_as_it_reaches() {
+        let position = Vec3::splat(1000.0);
+        let next = IVec3::new(31, 2, 31) * CHUNK_SIZE as i32;
+        let mut terrain = terrain_of_many_kinds();
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
+        // The border around a chunk is part of its light.
+        for (away, is_lit) in [(MAX_LIGHT, true), (MAX_LIGHT + 1, false)] {
+            let pos = BlockPos::new(next.x - i32::from(away), next.y + 9, next.z + 9).unwrap();
+            for (block, is_lit) in [(5, is_lit), (AIR, false)] {
+                terrain.set_block(pos, block);
+                draw(&mut terrain, position, &mut drawn);
+                assert_eq!(drawn.contains_key(&next), is_lit, "{away} {block}");
+            }
+        }
+    }
+
+    #[test]
+    fn light_comes_and_goes_with_columns() {
+        let position = Vec3::splat(1000.0);
+        let mut terrain = terrain_of_many_kinds();
+        let column = IVec2::new(31, 31);
+        // Next to the border, so that it lights the next column too.
+        let mut chunks = vec![Chunk::default(); 4];
+        chunks[2].set(LocalPos::new(0, 3, 3).unwrap(), 5);
+        terrain.insert(column, chunks);
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
+        let is_lit = |drawn: &HashMap<IVec3, Drawn>, x| {
+            let chunk = drawn.get(&(IVec3::new(x, 2, 31) * CHUNK_SIZE as i32));
+            chunk.is_some_and(|(_, glow)| !glow.is_empty())
+        };
+        assert!(is_lit(&drawn, 30) && is_lit(&drawn, 31) && !is_lit(&drawn, 32));
+
+        // The server sends it again without the light, once also after it was forgotten.
+        let lit = terrain.columns[&column].clone();
+        for is_forgotten in [false, true] {
+            if is_forgotten {
+                terrain.remove(column);
+            }
+            terrain.insert(column, vec![Chunk::default(); 4]);
+            draw(&mut terrain, position, &mut drawn);
+            assert!(drawn.is_empty());
+            terrain.insert(column, lit.to_vec());
+            draw(&mut terrain, position, &mut drawn);
+            assert!(is_lit(&drawn, 30) && is_lit(&drawn, 31));
+        }
+        terrain.remove(column);
+        assert!(terrain.sources.is_empty());
     }
 
     /// Leaves bend away from blocks near them, also from those in the next chunk that do not
@@ -991,31 +1301,34 @@ mod tests {
 
     #[test]
     fn a_change_of_a_column_that_waits_to_be_drawn_loses_nothing() {
-        let mut terrain = terrain();
-        let position = Vec3::new(1000.0, 50.0, 1000.0);
-        insert_around(&mut terrain, position);
-        let column = IVec2::new(31, 31);
-        let waits = |terrain: &Terrain| terrain.ready.iter().any(|mesh| mesh.column == column);
-        terrain.update(position);
-        while !waits(&terrain) {
+        // The second one shines.
+        for (create, block) in [(terrain as fn() -> Terrain, 1), (terrain_of_many_kinds, 5)] {
+            let mut terrain = create();
+            let position = Vec3::new(1000.0, 50.0, 1000.0);
+            insert_around(&mut terrain, position);
+            let column = IVec2::new(31, 31);
+            let waits = |terrain: &Terrain| terrain.ready.iter().any(|mesh| mesh.column == column);
+            terrain.update(position);
+            while !waits(&terrain) {
+                terrain.wait();
+            }
+            let pos = BlockPos::new(31 * 32 + 15, 40, 31 * 32 + 15).unwrap();
+            terrain.set_block(pos, block);
+            terrain.update(position);
             terrain.wait();
+            assert!(waits(&terrain) && !terrain.patches.is_empty());
+
+            let mut drawn = HashMap::new();
+            draw(&mut terrain, position, &mut drawn);
+
+            let mut at_once = create();
+            insert_around(&mut at_once, position);
+            at_once.set_block(pos, block);
+            let mut expected = HashMap::new();
+            draw(&mut at_once, position, &mut expected);
+            assert_eq!(drawn.len(), expected.len());
+            assert!(drawn == expected);
         }
-        let pos = BlockPos::new(31 * 32 + 15, 40, 31 * 32 + 15).unwrap();
-        terrain.set_block(pos, 1);
-        terrain.update(position);
-        terrain.wait();
-        assert!(waits(&terrain) && !terrain.patches.is_empty());
-
-        let mut drawn = HashMap::new();
-        draw(&mut terrain, position, &mut drawn);
-
-        let mut at_once = self::terrain();
-        insert_around(&mut at_once, position);
-        at_once.set_block(pos, 1);
-        let mut expected = HashMap::new();
-        draw(&mut at_once, position, &mut expected);
-        assert_eq!(drawn.len(), expected.len());
-        assert!(drawn == expected);
     }
 
     #[test]

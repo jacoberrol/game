@@ -67,7 +67,8 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     line *= 1.0 - soft_step(end, from_dash, 0.6 * pixel);
 
     let crack = cracks(input.at, input.normal, input.cracks, pixel);
-    let light = clamp(dot(view.above.rgb + view.sunlit.rgb, vec3f(0.4)), 0.42, 1.0);
+    let glow = with_glow(vec3f(), PAPER, input.world, input.normal, 0.0);
+    let light = clamp(dot(max(view.above.rgb + view.sunlit.rgb, glow), vec3f(0.4)), 0.42, 1.0);
     let ink = INK * view.haze.w;
     let color = mix(PAPER * light, ink, paper);
     return vec4f(color, max(line, 0.92 * crack));

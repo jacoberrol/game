@@ -70,7 +70,9 @@ fn looks(catalog: &Catalog, numbers: &ItemNumbers) -> (Looks, Vec<Material>) {
         if look.colors.is_empty() {
             look.colors = colors_from_id(id).to_vec();
         }
-        look_of(&look)
+        let (mut shape, material) = look_of(&look);
+        shape.light = catalog.item(id).and_then(|item| item.light).unwrap_or(0);
+        (shape, material)
     });
     let (looks, materials) = looks.unzip();
     (Looks(looks), materials)
@@ -100,6 +102,7 @@ fn block_look(look: &Look) -> BlockLook {
         tufts: look.tufts,
         flowers: chance(&look.flowers),
         autumn: chance(&look.autumn),
+        light: 0,
     }
 }
 
@@ -190,6 +193,20 @@ pub mod tests {
                 assert!(difference > 0.05, "{index}: {material:?} {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn blocks_shine_as_far_as_their_number_says() {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog).unwrap();
+        let (looks, _) = looks(&catalog, &numbers);
+        for (number, id) in numbers.entries() {
+            let light = catalog.item(id).and_then(|item| item.light);
+            assert_eq!(looks.light(number), light.unwrap_or(0), "{id}");
+        }
+        assert!(numbers.entries().any(|(number, _)| looks.light(number) > 0));
+        assert_eq!(looks.light(game_core::catalog::AIR), 0);
     }
 
     #[test]

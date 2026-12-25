@@ -65,6 +65,18 @@ impl Chunk {
         }
     }
 
+    /// Whether some block can be one of a kind. Quick, but may also be true for kinds that are
+    /// gone.
+    pub fn may_have(&self, is_kind: impl Fn(u16) -> bool) -> bool {
+        match &self.blocks {
+            Blocks::Same(block) => is_kind(*block),
+            Blocks::Half { palette, .. } | Blocks::Byte { palette, .. } => {
+                palette.iter().any(|block| is_kind(*block))
+            }
+            Blocks::Full(numbers) => numbers.iter().any(|block| is_kind(*block)),
+        }
+    }
+
     pub fn get(&self, pos: LocalPos) -> u16 {
         let index = pos.index();
         match &self.blocks {

@@ -135,15 +135,25 @@ pub struct Options {
     /// Show that this many kinds of items were just picked up
     #[arg(long, value_name = "COUNT", requires = "building", default_value_t = 0)]
     pickups: usize,
-    /// Look from this place while building, such as 1004.6,61.7,1061.2
+    /// Look from this place, such as 1004.6,61.7,1061.2
     #[arg(
         long,
         value_name = "X,Y,Z",
-        requires = "building",
+        requires = "screenshot",
         value_delimiter = ',',
         num_args = 1
     )]
     from: Option<Vec<f32>>,
+    /// Add a person who stands at a place and looks this way, in degrees
+    #[arg(
+        long,
+        value_name = "X,Y,Z,DEGREES",
+        requires = "screenshot",
+        value_delimiter = ',',
+        num_args = 1,
+        allow_negative_numbers = true
+    )]
+    person: Option<Vec<f32>>,
     /// How many pixels each point of the overlay has, as on a screen with small pixels. The
     /// picture stays as large, so more also shows a smaller window
     #[arg(long, value_name = "PIXELS", requires = "screenshot", default_value_t = 1.0,
@@ -336,7 +346,7 @@ impl Studio {
             Vec3::new(x, ground.map_or(0, |y| y + 1) as f32, z)
         };
         let mut name = None;
-        let players = match options.figures {
+        let mut players = match options.figures {
             Some(Group::Landscape) => {
                 camera.position = on_ground(spawn.x + 5.0, spawn.z + 5.0) + Vec3::Y * 1.7;
                 (camera.yaw, camera.pitch) = (2.2, -0.13);
@@ -351,6 +361,11 @@ impl Studio {
                 vec![Figure::new(look, feet, 0.5, &Walk::default())]
             }
         };
+        if let Some(&[x, y, z, turn]) = options.person.as_deref() {
+            let look = PEOPLE.look_of(NAMES[0]);
+            let feet = Vec3::new(x, y, z);
+            players.push(Figure::new(look, feet, turn.to_radians(), &Walk::default()));
+        }
         if options.eye {
             camera.position = on_ground(spawn.x + 5.0, spawn.z + 5.0) + Vec3::Y * 1.7;
             (camera.yaw, camera.pitch) = (2.2, 0.0);
@@ -793,8 +808,37 @@ mod tests {
         };
         let (leaves, ground): (Vec<_>, Vec<_>) = places.iter().copied().partition(is_leaf);
         let corners: Vec<_> = places.iter().copied().filter(at_border).collect();
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog).unwrap();
+        let shines = |id: &str| (catalog.item(id)).is_some_and(|item| item.light.is_some());
+        let mut entries = numbers.entries();
+        let (light, _) = entries.find(|(_, id)| shines(id)).unwrap();
+        // In the air above, where they shine furthest.
+        let up = |pos: BlockPos| BlockPos::new(pos.x() as i32, pos.y() as i32 + 3, pos.z() as i32);
+        let lights: Vec<_> = (corners.iter())
+            .filter_map(|(pos, _)| Some((up(*pos)?, light)))
+            .collect();
+        // Blocks between about 100 lights that stay.
+        let lit = (places.iter())
+            .filter(|(pos, _)| pos.x() % 5 == 0 && pos.z() % 5 == 0)
+            .filter_map(|(pos, _)| up(*pos));
+        let lit: Vec<_> = lit.collect();
         let frame = Duration::from_secs(1) / 120;
-        for (name, places) in [("ground", ground), ("leaves", leaves), ("corners", corners)] {
+        for (name, places) in [
+            ("ground", ground),
+            ("leaves", leaves),
+            ("corners", corners.clone()),
+            ("lights", lights),
+            ("corners near lights", corners),
+        ] {
+            if name == "corners near lights" {
+                println!("{} lights", lit.len());
+                for pos in &lit {
+                    studio.terrain.set_block(*pos, light);
+                }
+                studio.draw().unwrap();
+            }
             let (mut shown, mut updates) = (Vec::new(), Vec::new());
             let step = (places.len() / 50).max(1);
             for &(pos, block) in places.iter().step_by(step).cycle().take(100) {

@@ -69,13 +69,15 @@ inputs = { ore = 1, coal = 1 }
   item can use it.
 - **How a block is dug is part of `block`:** `dig = { seconds = 3.0, gives = { ore = 2 } }`. A
   block without `dig` cannot be dug, and one without `gives` leaves nothing.
+- **`light = 12`** makes a block shine that many blocks far, from 1 to 15. There the light has
+  faded to nothing. All light has the same warm color.
 - **`tool = { speed = 3.0 }`** makes digging faster for whoever carries the item.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
   - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick`,
     `glass`, `tiles`, `cloth`, `plates`, `lamp` or `chest`. `leaves` also makes one soft surface
     around leaves that touch, `plant` a small plant, and `glass` a frame with holes. On top,
     `tiles` point to an open edge, where the roof goes down. The panes of a `lamp` stay bright in
-    the dark, but light nothing else. A `chest` has its lock on the south side.
+    the dark, but only `light` lights what is around it. A `chest` has its lock on the south side.
   - `colors`: up to 3. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
   - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
   - `lumps`: how many stick out of each side, and their color, as for coal and ore.
@@ -335,6 +337,13 @@ only as a hash.
 - The light of the sun and its shadows fade out as it reaches the horizon. While it is down,
   there are no shadow maps, and soft light from above still shows the shape of things. Dusk lasts
   until the sun is 16 degrees below the horizon, which it never is at midsummer.
+- Light of blocks takes the shortest way through what is not solid, also around corners, and
+  loses 1 for each block. Leaves count as 3, glass and plants as nothing. The strongest light
+  counts. It is worked out on the threads that build meshes, in `crates/client/src/glow.rs`, and
+  only lifts what is darker, so by day it hardly shows. There are no shadow maps for it.
+- For the graphics card, this light is kept in cubes of 16 blocks, and only for cubes that some
+  light reaches. Pages with room for 1024 cubes, 12 MB each, are added when needed and never
+  copied. After 8 pages, further cubes stay dark.
 - Outlines are the back of the same triangles, moved outwards a little. They get thinner and
   more see-through further away. The shader fades every pattern before it is finer than a
   pixel, or it would flicker.
@@ -357,7 +366,8 @@ only as a hash.
   the results from a queue and never waits for them.
 - A changed block replaces the old one at once, and all chunks that show it are built again:
   those within 1 block, and within 4 for leaves. Threads of their own build them ahead of new
-  land. They appear in the same frame, so there is no hole or seam between them.
+  land. They appear in the same frame, so there is no hole or seam between them. The light of
+  all chunks that the change can reach is part of this.
 - The client finds the block looked at with the same code as the server. It shows how far digging
   is, but only the server changes blocks and items. If the server refuses, digging starts again.
 - The pictures of items in the bar are the blocks themselves, drawn once for each game into one

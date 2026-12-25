@@ -46,6 +46,8 @@ pub struct BlockLook {
     pub tufts: f32,
     pub flowers: Chance,
     pub autumn: Chance,
+    /// How many blocks far it shines, or 0.
+    pub light: u8,
 }
 
 /// Something that only some places get, in one of several colors.
@@ -72,6 +74,11 @@ impl Looks {
     fn number(&self, block: u16) -> Option<u16> {
         let known = usize::from(block) < self.0.len();
         (block != AIR).then_some(if known { block } else { 0 })
+    }
+
+    /// How many blocks far a block shines, or 0.
+    pub fn light(&self, block: u16) -> u8 {
+        (self.number(block)).map_or(0, |look| self.0[usize::from(look)].light)
     }
 
     /// `None` for air.
@@ -672,6 +679,7 @@ mod tests {
             tufts: 0.0,
             flowers: Chance::default(),
             autumn: Chance::default(),
+            light: 0,
         };
         let half = Chance {
             part: 0.5,
