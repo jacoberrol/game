@@ -28,6 +28,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
+use crate::server_clock::ServerClock;
 use crate::terrain::{Column, in_world};
 use crate::world::World;
 
@@ -82,8 +83,7 @@ pub struct Joined {
     pub player_id: u32,
     pub world: World,
     pub spawn: movement::Player,
-    /// The time in the world, and when it was that.
-    pub clock: (Clock, Instant),
+    pub clock: ServerClock,
     /// Where to send the inputs of this connection.
     pub inputs: UnboundedSender<Input>,
 }
@@ -97,6 +97,8 @@ pub struct Update {
     /// The player's own state after that input.
     pub body: movement::Player,
     pub others: Vec<OtherPlayer>,
+    /// Only in some updates.
+    pub clock: Option<ServerClock>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -324,14 +326,7 @@ fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Join
         .collect::<Result<BTreeMap<_, _>, &str>>()?;
     let world = World::parse(&welcome.items, &welcome.recipes, &welcome.movement, numbers)
         .map_err(|error| error.to_string())?;
-    let clock = welcome.clock.ok_or("a missing clock")?;
-    let clock = Clock {
-        season: clock.season,
-        time: clock.time,
-        year_length: clock.year_length,
-        day_length: clock.day_length,
-        latitude: clock.latitude,
-    };
+    let clock = read_clock(welcome.clock.ok_or("a missing clock")?)?;
     Ok(Joined {
         player_id: welcome.player_id,
         world,
@@ -340,7 +335,7 @@ fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Join
             velocity: [0.0; 3],
             on_ground: true,
         },
-        clock: (clock.check()?, Instant::now()),
+        clock,
         inputs,
     })
 }
@@ -411,7 +406,22 @@ fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String>
             on_ground: positions.on_ground,
         },
         others,
+        clock: positions.clock.map(read_clock).transpose()?,
     }))
+}
+
+fn read_clock(clock: game_proto::Clock) -> Result<ServerClock, &'static str> {
+    let clock = Clock {
+        season: clock.season,
+        time: clock.time,
+        year_length: clock.year_length,
+        day_length: clock.day_length,
+        latitude: clock.latitude,
+    };
+    Ok(ServerClock {
+        clock: clock.check()?,
+        received: Instant::now(),
+    })
 }
 
 fn read_column(message: &ChunkColumn) -> Result<Event, String> {
@@ -533,6 +543,12 @@ mod tests {
             assert!(read(Message::Positions(positions)).is_err());
         };
         invalid(|positions| positions.last_input = 6);
+        invalid(|positions| {
+            positions.clock = Some(game_proto::Clock {
+                time: f64::NAN,
+                ..clock()
+            });
+        });
         invalid(|positions| positions.position = None);
         invalid(|positions| positions.velocity = None);
         invalid(|positions| positions.position.as_mut().unwrap().x = f64::INFINITY);

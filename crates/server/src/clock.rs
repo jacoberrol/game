@@ -48,10 +48,22 @@ impl WorldClock {
         Self::Test(clock, Instant::now())
     }
 
-    pub fn now(&self) -> Clock {
+    fn now(&self) -> Clock {
         match self {
             Self::Real(settings) => settings.real_clock(unix_time()),
             Self::Test(clock, start) => clock.after(start.elapsed()),
+        }
+    }
+
+    /// The time now, to send to a player.
+    pub fn message(&self) -> game_proto::Clock {
+        let clock = self.now();
+        game_proto::Clock {
+            season: clock.season,
+            time: clock.time,
+            year_length: clock.year_length,
+            day_length: clock.day_length,
+            latitude: clock.latitude,
         }
     }
 }

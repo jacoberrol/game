@@ -12,6 +12,7 @@ mod players;
 mod prediction;
 mod render;
 mod screenshot;
+mod server_clock;
 mod session;
 mod solo;
 mod terrain;

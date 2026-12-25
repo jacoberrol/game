@@ -104,6 +104,8 @@ message Positions {
   bool on_ground = 4;
   // Every other player near enough to see. One who is missing is out of sight.
   repeated OtherPlayer others = 5;
+  // The date and time when this was sent. Only in some, every few seconds.
+  Clock clock = 6;
 }
 
 message OtherPlayer {

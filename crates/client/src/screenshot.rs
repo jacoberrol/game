@@ -75,12 +75,20 @@ pub struct Options {
         long,
         value_name = "DEGREES",
         requires = "screenshot",
-        allow_negative_numbers = true
+        allow_negative_numbers = true, value_parser = parse_look
     )]
     look: Option<f32>,
     /// Draw a series of 60 files, with their number in the name
     #[arg(long, requires = "screenshot")]
     motion: Option<Motion>,
+}
+
+fn parse_look(text: &str) -> Result<f32, &'static str> {
+    let degrees = text
+        .parse()
+        .ok()
+        .filter(|degrees: &f32| degrees.is_finite());
+    degrees.ok_or("must be a number")
 }
 
 /// Returns the part of the day since midnight.

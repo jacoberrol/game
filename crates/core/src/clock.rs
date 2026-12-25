@@ -130,6 +130,20 @@ impl Clock {
         }
     }
 
+    /// How much real time this clock is ahead of another one that is as fast. Negative if it is
+    /// behind. Up to half a year, because the season tells days apart.
+    pub fn seconds_ahead_of(&self, other: &Self) -> f64 {
+        let apart = |part: f64, other: f64| part - other - (part - other).round();
+        let by_season = apart(self.season, other.season) * self.year_length;
+        let by_time = apart(self.time, other.time) * self.day_length;
+        // The longer of a day and a year tells more.
+        if self.year_length > self.day_length {
+            by_season
+        } else {
+            by_time
+        }
+    }
+
     /// Whether this is a [test clock](Settings::test_clock).
     pub fn is_test(&self) -> bool {
         self.year_length != REAL_YEAR

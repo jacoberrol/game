@@ -13,6 +13,7 @@ use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use crate::network::{self, EVENT_QUEUE, Event, Joined, OtherPlayer, Problem, Update};
 use crate::players::Players;
 use crate::prediction::{Clock, Prediction};
+use crate::server_clock::ServerClock;
 use crate::terrain::{Terrain, VIEW_DISTANCE};
 use crate::world::Material;
 
@@ -42,8 +43,7 @@ pub struct Game {
     pub terrain: Terrain,
     pub movement: Settings,
     solid: SolidBlocks,
-    /// The time when the player joined, and when that was.
-    clock: (WorldClock, Instant),
+    clock: ServerClock,
     prediction: Prediction,
     others: Players,
     names: HashMap<u32, String>,
@@ -88,7 +88,13 @@ impl Session {
                 break;
             };
             match event {
-                Event::Positions(update) => newest_update = Some(update),
+                Event::Positions(update) => {
+                    // Here and not below, because the newest update may have no clock.
+                    if let (Some(clock), Some(game)) = (update.clock, &mut self.game) {
+                        game.clock.update(clock);
+                    }
+                    newest_update = Some(update);
+                }
                 event => {
                     if matches!(event, Event::Joined(_)) {
                         // It was about the game before.
@@ -257,8 +263,7 @@ impl Game {
 
     /// The date and time in the world.
     pub fn clock(&self, now: Instant) -> WorldClock {
-        let (clock, joined) = self.clock;
-        clock.after(now.saturating_duration_since(joined))
+        self.clock.at(now)
     }
 
     /// The other players and their names, if known.
@@ -273,7 +278,7 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures_util::{SinkExt, StreamExt};
     use game_core::WORLD_HEIGHT;
@@ -292,6 +297,8 @@ mod tests {
     use super::*;
     use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
     use prost::Message as _;
+
+    const CLOCK: &str = include_str!("../../../data/clock.toml");
 
     /// Half of the added round trip.
     const DELAY: Duration = Duration::from_millis(40);
@@ -584,6 +591,46 @@ mod tests {
         late.game = None;
         play_until(&mut late, "joining again", has_joined).await;
         assert_same(&early, &late);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sun_is_right_again_after_the_computer_slept() {
+        let server = start_server().await;
+        let (mut awake, mut asleep) = (join(server, "awake"), join(server, "asleep"));
+        let has_joined = |session: &Session| session.game.is_some();
+        play_until(&mut awake, "the first welcome", has_joined).await;
+        play_until(&mut asleep, "the second welcome", has_joined).await;
+
+        // As if the timer had stood still for an hour.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let settings = game_core::clock::Settings::parse(CLOCK).unwrap();
+        let game = asleep.game.as_mut().unwrap();
+        game.clock.clock = settings.real_clock(now.as_secs_f64() - 3600.0);
+
+        let right = |session: &Session| {
+            let clock = |session: &Session| session.game.as_ref().unwrap().clock(Instant::now());
+            clock(session).seconds_ahead_of(&clock(&awake)).abs() < 0.5
+        };
+        assert!(!right(&asleep));
+        play_until(&mut asleep, "a newer clock", right).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_clock_after_the_welcome_ends_the_connection() {
+        let bad = server_message::Message::Positions(Positions {
+            position: Some(Default::default()),
+            velocity: Some(Default::default()),
+            clock: Some(Default::default()),
+            ..Default::default()
+        });
+        let (address, _) = start_fake_server(vec![positions(0), bad], None).await;
+        let mut session = join(address, "misled");
+
+        let lost = |session: &Session| title(session) == "Connection lost";
+        play_until(&mut session, "losing the connection", lost).await;
+
+        let lines = (session.message(Instant::now()).unwrap().lines).join("\n");
+        assert!(lines.contains("the length of a day"), "{lines}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

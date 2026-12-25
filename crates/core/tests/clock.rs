@@ -140,6 +140,24 @@ fn a_clock_goes_on_as_the_real_time_does() {
 }
 
 #[test]
+fn clocks_can_be_compared() {
+    let settings = settings();
+    let date = "12-31".parse().unwrap();
+    for start in [
+        settings.real_clock(MIDWINTER_2026),
+        settings.test_clock(date, Some(10.0), Some(600.0)),
+        // Here a year is shorter than a day.
+        settings.test_clock(date, None, Some(600.0)),
+    ] {
+        for seconds in [0.0, 0.1, 7.0, 250.0] {
+            let later = start.after(Duration::from_secs_f64(seconds));
+            assert_near(later.seconds_ahead_of(&start), seconds, 1e-6);
+            assert_near(start.seconds_ahead_of(&later), -seconds, 1e-6);
+        }
+    }
+}
+
+#[test]
 fn test_clocks_start_at_a_date_and_use_real_lengths_for_the_rest() {
     let settings = settings();
     let date: Date = "02-28".parse().unwrap();

@@ -105,7 +105,12 @@ Catalog changes take effect when the server restarts.
 - The season is the part of the year since the start of spring. It grows evenly, with an average
   year of 365.2425 days, so it does not jump at midnight, at New Year or in leap years.
 - `Welcome` holds the season, the time of day, how long a year and a day last, and the latitude.
-  The client goes on from there and never reads its own system clock.
+  The client goes on from there with its own timer and never reads its system clock.
+- The server sends the same numbers again with a position update every 2 seconds, because the
+  timer of a computer can stop while it sleeps and is never quite exact. The client takes over a
+  clock that is ahead of its own, and one that is more than 5 seconds behind. Smaller delays are
+  most likely the network, and following them would make the sun twitch. In 5 seconds the sun
+  turns by a quarter of a degree.
 - **For testing,** `cargo serve` and `cargo solo` take `--day-length`, `--year-length` and
   `--start-date`, together or alone. Lengths look like `20s`, `10m`, `2h` or `365d`. The clock
   then starts at noon on that date, or on today's date, each time the server starts. What is not
