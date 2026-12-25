@@ -2,18 +2,23 @@
 //!
 //! Network tasks reach it only through queues, and it never waits for them.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::num::NonZeroU32;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use game_core::TICKS_PER_SECOND;
-use game_core::catalog::{Catalog, ItemNumbers};
+use game_core::building::{self, BlockRules, Target};
+use game_core::catalog::{AIR, Catalog, ItemCounts, ItemNumbers};
+use game_core::inventory::Inventory;
 use game_core::movement::{self, SolidBlocks};
+use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
+use game_proto::input::Action;
 use game_proto::{
-    ColumnPosition, DropColumns, Input, ListedPlayer, OtherPlayer, PlayerList, Positions, Vector,
-    Welcome, server_message,
+    BlockPosition, ChangedBlock, ChangedBlocks, ColumnPosition, DropColumns, Input, ListedPlayer,
+    MAX_CHANGED_BLOCKS, OtherPlayer, Place, PlayerList, Positions, Vector, Welcome, server_message,
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -81,6 +86,15 @@ pub fn catalog() -> Catalog {
     Catalog::parse(ITEMS, RECIPES).expect("the catalog is valid")
 }
 
+/// The built-in rules for building.
+///
+/// # Panics
+///
+/// If `data/building.toml`, which is built in, is invalid.
+pub fn building() -> building::Settings {
+    building::Settings::parse(BUILDING).expect("the building settings are valid")
+}
+
 /// Runs the game until the sender of `stopping` is gone, and then saves it.
 pub fn run(
     mut config: Config,
@@ -120,6 +134,10 @@ pub fn run(
 
 struct Simulation {
     joins: Receiver<Join>,
+    catalog: Catalog,
+    /// Every item that anyone carries has a number.
+    numbers: ItemNumbers,
+    rules: BlockRules,
     movement: movement::Settings,
     solid: SolidBlocks,
     world: World,
@@ -128,6 +146,8 @@ struct Simulation {
     welcome: Welcome,
     /// Where new players start.
     spawn: movement::Player,
+    /// What new players carry.
+    no_items: Inventory,
     /// From a player's own column to those in view, closest first.
     view: Vec<(i32, i32)>,
     /// In the order they joined.
@@ -203,10 +223,15 @@ impl Simulation {
             yaw: 0.0,
             pitch: 0.0,
         };
+        let building = building();
         Self {
             joins,
+            no_items: Inventory::new(building.carry_limit()),
+            rules: BlockRules::new(building, &catalog, &numbers),
             movement,
             solid: SolidBlocks::new(&catalog, &numbers),
+            catalog,
+            numbers,
             world: World::new(generator, readers),
             clock: WorldClock::new(config.clock),
             welcome,
@@ -239,13 +264,11 @@ impl Simulation {
             self.update_player_list();
         }
 
-        for player in &mut self.players {
-            let is_solid = |pos| self.solid.is_solid(self.world.block(pos));
-            if player.arriving && player.has_land(&self.movement, &self.world) {
-                player.body = movement::raise(&self.movement, player.body, is_solid);
-                player.arriving = false;
-            }
-            player.run_inputs(&self.movement, is_solid);
+        for index in 0..self.players.len() {
+            self.run_inputs(index);
+        }
+        for index in 0..self.players.len() {
+            self.send_changes(index);
         }
 
         if self.steps.is_multiple_of(STEPS_PER_CLOCK) {
@@ -255,6 +278,11 @@ impl Simulation {
         }
         if self.steps.is_multiple_of(STEPS_PER_POSITIONS) {
             for index in 0..self.players.len() {
+                // The network can make room at any moment. Without this, positions could overtake
+                // the changes, and clients take it that what their last input did came before.
+                if self.players[index].lacks_changes() {
+                    continue;
+                }
                 let positions = self.positions_for(&self.players[index]);
                 let player = &mut self.players[index];
                 // If the queue is full, a newer update follows soon.
@@ -275,6 +303,138 @@ impl Simulation {
                 .retain(|column| (centers.iter()).any(|&at| column.is_within(KEEP_REACH, at)));
         }
         self.save();
+    }
+
+    /// Runs as many of a player's inputs as real time allows.
+    fn run_inputs(&mut self, index: usize) {
+        let is_solid = |pos| self.solid.is_solid(self.world.block(pos));
+        let player = &mut self.players[index];
+        if player.arriving && player.has_land(&self.movement, &self.world) {
+            player.body = movement::raise(&self.movement, player.body, is_solid);
+            player.arriving = false;
+        }
+        if player.allowance < MAX_ALLOWANCE {
+            player.allowance += 1;
+        } else if player.waiting.is_empty() {
+            // Without inputs for this long, the player still falls. This uses up the step
+            // that did not fit in the allowance.
+            player.body = movement::step(&self.movement, player.body, player.look, is_solid);
+        }
+        while let Some((input, action)) = self.players[index].next_input() {
+            // First, because the player chose it before moving.
+            self.act(index, action);
+            let is_solid = |pos| self.solid.is_solid(self.world.block(pos));
+            let player = &mut self.players[index];
+            player.body = movement::step(&self.movement, player.body, input, is_solid);
+        }
+        self.players[index].skip_inputs();
+    }
+
+    /// Digs or places a block, if that is allowed. Otherwise nothing changes.
+    fn act(&mut self, index: usize, action: Option<Action>) {
+        // Only an input that goes on with it brings this back.
+        let digging = self.players[index].digging.take();
+        match action {
+            Some(Action::Dig(block)) => self.dig(index, block, digging),
+            Some(Action::Place(place)) => self.place(index, place),
+            None => {}
+        }
+    }
+
+    /// The block that a player really looks at.
+    fn target(&self, player: &Player) -> Option<Target> {
+        let eye = self.movement.eye(player.body.position);
+        let block_at = |pos| self.world.block(pos);
+        (self.rules).find_target(eye, player.look.yaw, player.look.pitch, block_at)
+    }
+
+    /// Digs for one step. `digging` is what the player's last input dug.
+    fn dig(&mut self, index: usize, block: BlockPosition, digging: Option<Digging>) {
+        let player = &self.players[index];
+        let Some(Target { block: pos, .. }) = self.target(player) else {
+            return;
+        };
+        let block_there = self.world.block(pos);
+        let Some(dig) = block_there.and_then(|block| self.rules.dig(block)) else {
+            return;
+        };
+        if block_pos(block) != Some(pos) {
+            return;
+        }
+        let steps = match digging {
+            Some(digging) if digging.block == pos => digging.steps + 1,
+            _ => 1,
+        };
+        let player = &mut self.players[index];
+        if steps < player.inventory.dig_steps(&self.catalog, dig) {
+            player.digging = Some(Digging { block: pos, steps });
+        } else if player.inventory.add(&dig.gives).is_ok() {
+            player.needs_inventory = true;
+            self.change_block(pos, AIR);
+        }
+    }
+
+    fn place(&mut self, index: usize, Place { item, position }: Place) {
+        let player = &self.players[index];
+        let place = self.target(player).and_then(|target| target.in_front());
+        let Some(place) = place.filter(|&place| position.and_then(block_pos) == Some(place)) else {
+            return;
+        };
+        let Ok(block) = u16::try_from(item) else {
+            return;
+        };
+        let Some(id) = self.numbers.id(block) else {
+            return;
+        };
+        let players: Vec<_> = (self.players.iter())
+            .map(|player| player.body.position)
+            .collect();
+        let builder = player.body.position;
+        let block_at = |pos| self.world.block(pos);
+        if !(self.rules).can_place(&self.movement, block, place, builder, &players, block_at) {
+            return;
+        }
+        let one = ItemCounts::from([(id.to_owned(), NonZeroU32::MIN)]);
+        let player = &mut self.players[index];
+        if player.inventory.take(&one).is_ok() {
+            player.needs_inventory = true;
+            self.change_block(place, block);
+        }
+    }
+
+    /// Changes a block that is loaded, for everyone who has its column.
+    fn change_block(&mut self, pos: BlockPos, block: u16) {
+        let changed = self.world.set_block(pos, block);
+        assert!(changed, "only loaded blocks are changed");
+        let column = ColumnPos::of(pos.chunk());
+        for player in &mut self.players {
+            // Even if the next block there is of the same kind, it is a new one.
+            player.digging.take_if(|digging| digging.block == pos);
+            // Those who get the column later get it with the change.
+            if player.columns.contains(&column) {
+                player.changed.insert(pos, block);
+            }
+        }
+    }
+
+    /// Tells a player what changed, as far as the queue has room. The rest waits.
+    fn send_changes(&mut self, index: usize) {
+        self.players[index].send_changed_blocks();
+        if self.players[index].needs_inventory {
+            let inventory = self.inventory_message(&self.players[index].inventory);
+            let message = encode(server_message::Message::Inventory(inventory));
+            let player = &mut self.players[index];
+            player.needs_inventory = player.outbound.try_send(message).is_err();
+        }
+    }
+
+    fn inventory_message(&self, inventory: &Inventory) -> game_proto::Inventory {
+        let number = |id| self.numbers.number(id).expect("every item has a number");
+        game_proto::Inventory {
+            items: (inventory.counts())
+                .map(|(id, count)| (number(id).into(), count))
+                .collect(),
+        }
     }
 
     /// Hands over what changed in the last second, unless the last write is still going on.
@@ -310,7 +470,7 @@ impl Simulation {
         Changes {
             chunks: self.world.start_writing(),
             players: (self.unsaved_players.start_writing())
-                .map(|name| (name.clone(), self.known[name]))
+                .map(|name| (name.clone(), self.known[name].clone()))
                 .collect(),
         }
     }
@@ -349,17 +509,19 @@ impl Simulation {
             let playing = (self.players.iter()).position(|player| player.name == join.name);
             let state = match playing {
                 Some(index) => Some(self.players[index].state()),
-                None => self.known.get(&join.name).copied(),
+                None => self.known.get(&join.name).cloned(),
             };
             let state = state.unwrap_or(PlayerState {
                 position: self.spawn.position,
                 yaw: 0.0,
                 pitch: 0.0,
+                inventory: self.no_items.clone(),
             });
             let welcome = server_message::Message::Welcome(Welcome {
                 player_id: id,
                 spawn: Some(vector(state.position)),
                 clock: Some(self.clock.message()),
+                inventory: Some(self.inventory_message(&state.inventory)),
                 yaw: state.yaw,
                 pitch: state.pitch,
                 ..self.welcome.clone()
@@ -384,11 +546,7 @@ impl Simulation {
             self.players.push(Player::new(
                 id,
                 join.name,
-                movement::Player {
-                    position: state.position,
-                    ..self.spawn
-                },
-                look(state.yaw, state.pitch),
+                state,
                 inputs,
                 join.outbound,
                 replace,
@@ -446,6 +604,9 @@ struct Player {
     arriving: bool,
     /// An input that only looks where the player looks.
     look: movement::Input,
+    inventory: Inventory,
+    /// What the last input dug, unless it is done.
+    digging: Option<Digging>,
     /// From the player's network task.
     inputs: mpsc::Receiver<Input>,
     /// Inputs that have not run yet, oldest first.
@@ -463,14 +624,23 @@ struct Player {
     needs_clock: bool,
     /// The columns the player has.
     columns: HashSet<ColumnPos>,
+    /// Blocks in those columns that changed since they were sent.
+    changed: BTreeMap<BlockPos, u16>,
+    /// The player does not know the newest inventory.
+    needs_inventory: bool,
+}
+
+struct Digging {
+    block: BlockPos,
+    /// How many inputs in a row have dug this block.
+    steps: u32,
 }
 
 impl Player {
     fn new(
         id: u32,
         name: String,
-        body: movement::Player,
-        look: movement::Input,
+        state: PlayerState,
         inputs: mpsc::Receiver<Input>,
         outbound: mpsc::Sender<Bytes>,
         replace: oneshot::Sender<()>,
@@ -478,9 +648,15 @@ impl Player {
         Self {
             id,
             name,
-            body,
+            body: movement::Player {
+                position: state.position,
+                velocity: [0.0; 3],
+                on_ground: true,
+            },
             arriving: true,
-            look,
+            look: look(state.yaw, state.pitch),
+            inventory: state.inventory,
+            digging: None,
             inputs,
             waiting: VecDeque::new(),
             allowance: 0,
@@ -491,6 +667,8 @@ impl Player {
             // The welcome has it.
             needs_clock: false,
             columns: HashSet::new(),
+            changed: BTreeMap::new(),
+            needs_inventory: false,
         }
     }
 
@@ -503,6 +681,7 @@ impl Player {
             position: self.body.position,
             yaw: self.look.yaw,
             pitch: self.look.pitch,
+            inventory: self.inventory.clone(),
         }
     }
 
@@ -529,38 +708,57 @@ impl Player {
         true
     }
 
-    /// Moves the player by as many inputs as real time allows.
-    fn run_inputs(
-        &mut self,
-        settings: &movement::Settings,
-        is_solid: impl Fn(game_core::position::BlockPos) -> bool,
-    ) {
-        if self.allowance < MAX_ALLOWANCE {
-            self.allowance += 1;
-        } else if self.waiting.is_empty() {
-            // Without inputs for this long, the player still falls. This uses up the step
-            // that did not fit in the allowance.
-            self.body = movement::step(settings, self.body, self.look, &is_solid);
+    /// Takes the next input that may run now, and looks where it looks.
+    fn next_input(&mut self) -> Option<(movement::Input, Option<Action>)> {
+        if self.allowance == 0 {
+            return None;
         }
-        while self.allowance > 0
-            && let Some(input) = self.waiting.pop_front()
-        {
-            self.allowance -= 1;
-            self.last_input = input.number;
-            let input = movement::Input {
-                right: input.right,
-                forward: input.forward,
-                jump: input.jump,
-                yaw: input.yaw,
-                pitch: input.pitch,
-            }
-            .limited();
-            self.look = look(input.yaw, input.pitch);
-            self.body = movement::step(settings, self.body, input, &is_solid);
+        let input = self.waiting.pop_front()?;
+        self.allowance -= 1;
+        self.last_input = input.number;
+        let action = input.action;
+        let input = movement::Input {
+            right: input.right,
+            forward: input.forward,
+            jump: input.jump,
+            yaw: input.yaw,
+            pitch: input.pitch,
         }
+        .limited();
+        self.look = look(input.yaw, input.pitch);
+        Some((input, action))
+    }
+
+    /// Skips the oldest inputs if too many are waiting.
+    fn skip_inputs(&mut self) {
         while self.waiting.len() > MAX_WAITING_INPUTS {
             if let Some(skipped) = self.waiting.pop_front() {
                 self.last_input = skipped.number;
+            }
+        }
+    }
+
+    /// Whether something changed that the player was not told yet.
+    fn lacks_changes(&self) -> bool {
+        self.needs_inventory || !self.changed.is_empty()
+    }
+
+    /// Sends the blocks that changed, as far as the queue has room.
+    fn send_changed_blocks(&mut self) {
+        while !self.changed.is_empty() {
+            let blocks: Vec<_> = (self.changed.iter().take(MAX_CHANGED_BLOCKS))
+                .map(|(&pos, &block)| ChangedBlock {
+                    position: Some(position(pos)),
+                    block: block.into(),
+                })
+                .collect();
+            let sent = blocks.len();
+            let message = server_message::Message::ChangedBlocks(ChangedBlocks { blocks });
+            if self.outbound.try_send(encode(message)).is_err() {
+                return;
+            }
+            for _ in 0..sent {
+                self.changed.pop_first();
             }
         }
     }
@@ -586,6 +784,8 @@ impl Player {
         }));
         if self.outbound.try_send(message).is_ok() {
             self.columns.retain(|column| !far(column));
+            // If they come back, they have these changes and maybe newer ones.
+            (self.changed).retain(|pos, _| self.columns.contains(&ColumnPos::of(pos.chunk())));
         }
     }
 
@@ -636,6 +836,19 @@ fn look(yaw: f64, pitch: f64) -> movement::Input {
     }
 }
 
+fn position(pos: BlockPos) -> BlockPosition {
+    BlockPosition {
+        x: pos.x() as i32,
+        y: pos.y() as i32,
+        z: pos.z() as i32,
+    }
+}
+
+/// `None` if it is outside the world.
+fn block_pos(BlockPosition { x, y, z }: BlockPosition) -> Option<BlockPos> {
+    BlockPos::new(x, y, z)
+}
+
 fn vector([x, y, z]: [f64; 3]) -> Vector {
     Vector { x, y, z }
 }
@@ -643,9 +856,9 @@ fn vector([x, y, z]: [f64; 3]) -> Vector {
 #[cfg(test)]
 mod tests {
     use game_core::WORLD_HEIGHT;
-    use game_core::position::BlockPos;
-    use game_proto::ServerMessage;
+    use game_core::chunk::Chunk;
     use game_proto::server_message::Message;
+    use game_proto::{ChunkColumn, ServerMessage};
     use prost::Message as _;
     use rusqlite::Connection;
     use std::path::Path;
@@ -653,6 +866,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::stock::Stock;
     use crate::{OUTBOUND_QUEUE, WorldFile};
 
     const NORTH_EAST: Input = Input {
@@ -684,6 +898,11 @@ mod tests {
         positions: Positions,
         columns: Vec<(i32, i32)>,
         dropped: Vec<(i32, i32)>,
+        /// The columns as they came, and all blocks in them that changed later.
+        land: HashMap<(i32, i32), ChunkColumn>,
+        changed: HashMap<BlockPos, u16>,
+        /// By item number.
+        inventory: HashMap<u32, u32>,
     }
 
     impl Game {
@@ -722,6 +941,17 @@ mod tests {
             });
         }
 
+        /// Ends like a killed server: what was not handed over to be written is lost.
+        fn kill(self) {
+            let Simulation { saver, world, .. } = self.simulation;
+            world.close();
+            // Releases the file.
+            if let Some(mut saver) = saver {
+                let _ = saver.wait();
+                saver.close();
+            }
+        }
+
         /// Joins, waits for the land, and leaves again.
         fn visit(&mut self, name: &str) {
             let mut client = self.join(name);
@@ -744,6 +974,7 @@ mod tests {
             };
             let Accepted { inputs, replaced } = accept.try_recv().unwrap();
             let Vector { x, y, z } = welcome.spawn.unwrap();
+            let inventory = welcome.inventory.unwrap().items;
             Client {
                 id: welcome.player_id,
                 spawn: [x, y, z],
@@ -755,6 +986,9 @@ mod tests {
                 positions: Positions::default(),
                 columns: Vec::new(),
                 dropped: Vec::new(),
+                land: HashMap::new(),
+                changed: HashMap::new(),
+                inventory,
             }
         }
 
@@ -797,6 +1031,7 @@ mod tests {
                     Message::ChunkColumn(column) => {
                         assert!(!self.columns.contains(&(column.x, column.z)));
                         self.columns.push((column.x, column.z));
+                        self.land.insert((column.x, column.z), column);
                     }
                     Message::DropColumns(dropped) => {
                         for ColumnPosition { x, z } in dropped.columns {
@@ -804,8 +1039,19 @@ mod tests {
                             self.columns.retain(|column| *column != (x, z));
                             assert_eq!(self.columns.len(), had - 1);
                             self.dropped.push((x, z));
+                            self.land.remove(&(x, z));
+                            self.changed.retain(|pos, _| column_of(*pos) != (x, z));
                         }
                     }
+                    Message::ChangedBlocks(changed) => {
+                        assert!((1..=MAX_CHANGED_BLOCKS).contains(&changed.blocks.len()));
+                        for ChangedBlock { position, block } in changed.blocks {
+                            let pos = block_pos(position.unwrap()).unwrap();
+                            assert!(self.columns.contains(&column_of(pos)));
+                            self.changed.insert(pos, block as u16);
+                        }
+                    }
+                    Message::Inventory(inventory) => self.inventory = inventory.items,
                     other => panic!("unexpected {other:?}"),
                 }
             }
@@ -814,6 +1060,11 @@ mod tests {
         fn sees(&self, other: &Self) -> bool {
             self.positions.others.iter().any(|seen| seen.id == other.id)
         }
+    }
+
+    fn column_of(pos: BlockPos) -> (i32, i32) {
+        let ColumnPos { x, z } = ColumnPos::of(pos.chunk());
+        (x, z)
     }
 
     /// The columns to send to a player, which are all inside the world in these tests.
@@ -1315,5 +1566,754 @@ mod tests {
         assert_eq!(other.names, ["Ben", "Ann"]);
         // What the old connection still sends has no effect.
         assert!(old.inputs.try_send(NORTH_EAST).is_err());
+    }
+
+    /// Straight down.
+    const DOWN: Input = Input {
+        pitch: -2.0,
+        right: 0.0,
+        forward: 0.0,
+        jump: false,
+        ..NORTH_EAST
+    };
+
+    fn dig(pos: BlockPos) -> Option<Action> {
+        Some(Action::Dig(position(pos)))
+    }
+
+    fn place(item: u16, pos: BlockPos) -> Option<Action> {
+        let position = Some(position(pos));
+        let item = item.into();
+        Some(Action::Place(Place { item, position }))
+    }
+
+    fn beside(pos: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
+        let [px, py, pz] = [pos.x(), pos.y(), pos.z()].map(|value| value as i32);
+        BlockPos::new(px + x, py + y, pz + z).unwrap()
+    }
+
+    impl Game {
+        fn block(&self, pos: BlockPos) -> u16 {
+            self.simulation.world.block(pos).unwrap()
+        }
+
+        fn number(&self, id: &str) -> u16 {
+            self.simulation.numbers.number(id).unwrap()
+        }
+
+        /// Runs one input and returns whether it changed the block.
+        fn act(&mut self, client: &mut Client, input: Input, pos: BlockPos) -> bool {
+            let before = self.block(pos);
+            client.send(input);
+            self.simulation.step();
+            client.read();
+            self.block(pos) != before
+        }
+
+        /// Digs down at a block until it is gone, and returns how many inputs that took.
+        fn dig_down(&mut self, client: &mut Client, pos: BlockPos) -> u32 {
+            let input = Input {
+                action: dig(pos),
+                ..DOWN
+            };
+            1 + (0..100)
+                .take_while(|_| !self.act(client, input, pos))
+                .count() as u32
+        }
+
+        fn give(&mut self, client: &Client, items: &[(&str, u32)]) {
+            let limit = building().carry_limit();
+            let items = items.iter().map(|&(id, count)| (id.to_owned(), count));
+            let player = self.player(client);
+            player.inventory = Inventory::with_items(limit, items).unwrap();
+            player.needs_inventory = true;
+        }
+
+        fn carried(&mut self, client: &Client) -> Vec<(String, u32)> {
+            let inventory = &self.player(client).inventory;
+            let counts = inventory.counts();
+            counts.map(|(id, count)| (id.to_owned(), count)).collect()
+        }
+
+        /// Checks that a client knows the land and its items once it has read everything.
+        fn assert_knows_everything(&mut self, client: &mut Client) {
+            // What did not fit in the queue comes after what did.
+            client.read();
+            self.simulation.step();
+            client.read();
+            let carried = self.carried(client);
+            let known: BTreeMap<_, _> = (client.inventory.iter())
+                .map(|(&number, &count)| {
+                    let id = self.simulation.numbers.id(number as u16).unwrap();
+                    (id.to_owned(), count)
+                })
+                .collect();
+            assert_eq!(known.into_iter().collect::<Vec<_>>(), carried);
+            assert_eq!(client.land.len(), client.columns.len());
+            for (&(x, z), column) in &client.land {
+                let mut chunks: Vec<_> = (column.chunks.iter())
+                    .map(|chunk| Chunk::decode(chunk).unwrap())
+                    .collect();
+                for (pos, &block) in &client.changed {
+                    if column_of(*pos) == (x, z) {
+                        chunks[pos.chunk().y() as usize].set(pos.local(), block);
+                    }
+                }
+                let now = self.simulation.world.message(ColumnPos { x, z }).unwrap();
+                let Some(Message::ChunkColumn(now)) = ServerMessage::decode(now).unwrap().message
+                else {
+                    panic!("expected a column");
+                };
+                for (chunk, now) in chunks.iter().zip(&now.chunks) {
+                    assert!(*chunk == Chunk::decode(now).unwrap(), "{x} {z}");
+                }
+            }
+        }
+
+        /// Everything around the spawn and in the hands of players.
+        fn stock(&mut self) -> Stock {
+            let mut stock = Stock::default();
+            let center = ColumnPos::at(self.simulation.spawn.position);
+            let around = (-2..=2).flat_map(|x| (-2..=2).map(move |z| (center.x + x, center.z + z)));
+            for (x, z) in around {
+                let mut message = None;
+                self.wait_until("the land", |simulation| {
+                    message = simulation.world.message(ColumnPos { x, z });
+                    message.is_some()
+                });
+                let message = ServerMessage::decode(message.unwrap()).unwrap().message;
+                let Some(Message::ChunkColumn(column)) = message else {
+                    panic!("expected a column");
+                };
+                for chunk in &column.chunks {
+                    let Simulation {
+                        catalog, numbers, ..
+                    } = &self.simulation;
+                    stock.add_blocks(catalog, numbers, &Chunk::decode(chunk).unwrap());
+                }
+            }
+            for player in &self.simulation.players {
+                stock.add_carried(player.inventory.counts());
+            }
+            for (name, state) in &self.simulation.known {
+                if !(self.simulation.players.iter()).any(|player| player.name == *name) {
+                    stock.add_carried(state.inventory.counts());
+                }
+            }
+            stock
+        }
+    }
+
+    #[test]
+    fn everyone_near_sees_what_is_dug_and_placed() {
+        let mut game = Game::start();
+        let (mut ann, mut ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        game.load(&mut ben);
+        game.player(&ben).body.position[0] += 3.0;
+        let ground = ground(&game);
+        let (grass, dirt) = (game.number("grass"), game.number("dirt"));
+        assert_eq!(game.block(ground), grass);
+
+        // Half a second, and grass gives dirt.
+        assert_eq!(game.dig_down(&mut ann, ground), 10);
+        assert_eq!(game.carried(&ann), [("dirt".to_owned(), 1)]);
+
+        // The block above the ground beside the hole, seen from inside the hole.
+        for _ in 0..20 {
+            ann.send(DOWN);
+            game.simulation.step();
+        }
+        let side = beside(ground, 1, 0, 0);
+        let input = Input {
+            yaw: std::f64::consts::FRAC_PI_2,
+            pitch: -0.5,
+            ..DOWN
+        };
+        let input = |action| Input { action, ..input };
+        assert_eq!(game.block(side), grass);
+        while !game.act(&mut ann, input(dig(side)), side) {}
+        assert_eq!(game.carried(&ann), [("dirt".to_owned(), 2)]);
+        assert!(game.act(&mut ann, input(place(dirt, side)), side));
+        assert_eq!(game.block(side), dirt);
+        assert_eq!(game.carried(&ann), [("dirt".to_owned(), 1)]);
+
+        for client in [&mut ann, &mut ben] {
+            game.assert_knows_everything(client);
+            assert_eq!(client.changed, HashMap::from([(ground, AIR), (side, dirt)]));
+        }
+        let mut late = game.join("late");
+        game.load(&mut late);
+        assert!(late.changed.is_empty());
+        game.assert_knows_everything(&mut late);
+        // Tools make it faster, and what is carried at the end counts.
+        game.give(&ben, &[("better_tools", 1)]);
+        let ground = beside(ground, 3, 0, 0);
+        assert_eq!(game.dig_down(&mut ben, ground), 4);
+    }
+
+    #[test]
+    fn only_inputs_in_a_row_dig_a_block() {
+        let mut game = Game::start();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let ground = ground(&game);
+        let digs = Input {
+            action: dig(ground),
+            ..DOWN
+        };
+        let away = Input { pitch: 0.0, ..digs };
+        let other = Input {
+            action: dig(beside(ground, 0, -1, 0)),
+            ..DOWN
+        };
+        for interruption in [DOWN, away, other] {
+            for _ in 0..9 {
+                assert!(!game.act(&mut client, digs, ground));
+            }
+            assert!(!game.act(&mut client, interruption, ground));
+        }
+
+        // Someone changes the block, also to the same kind.
+        for _ in 0..9 {
+            assert!(!game.act(&mut client, digs, ground));
+        }
+        let grass = game.block(ground);
+        game.simulation.change_block(ground, AIR);
+        game.simulation.change_block(ground, grass);
+        for _ in 0..9 {
+            assert!(!game.act(&mut client, digs, ground));
+        }
+
+        // Skipped inputs do not count and do not interrupt.
+        game.player(&client).allowance = 0;
+        for _ in 0..20 {
+            client.send(DOWN);
+        }
+        for _ in 0..MAX_WAITING_INPUTS {
+            client.send(digs);
+        }
+        // One of those that only look runs first, so the row starts after it.
+        game.player(&client).allowance = 0;
+        game.simulation.step();
+        assert_eq!(game.player(&client).waiting.len(), MAX_WAITING_INPUTS);
+        assert!(game.player(&client).digging.is_none());
+        for _ in 0..4 {
+            game.simulation.step();
+        }
+        for _ in 0..20 {
+            client.send(Input { number: 0, ..digs });
+        }
+        let before = game.player(&client).digging.as_ref().unwrap().steps;
+        assert_eq!(before, 4);
+        game.simulation.step();
+        // Sixteen were skipped, and one ran.
+        assert_eq!(game.player(&client).digging.as_ref().unwrap().steps, 5);
+        let steps = (0..100).take_while(|_| {
+            game.simulation.step();
+            game.block(ground) != AIR
+        });
+        assert_eq!(steps.count(), 4);
+    }
+
+    #[test]
+    fn two_players_who_dig_one_block_get_its_items_once() {
+        let mut game = Game::start();
+        let (mut ann, mut ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        game.load(&mut ben);
+        let ground = ground(&game);
+        let digs = Input {
+            action: dig(ground),
+            ..DOWN
+        };
+        for _ in 0..12 {
+            ann.send(digs);
+            ben.send(digs);
+            game.simulation.step();
+        }
+        assert_eq!(game.block(ground), AIR);
+        assert_eq!(game.carried(&ann), [("dirt".to_owned(), 1)]);
+        assert_eq!(game.carried(&ben), []);
+    }
+
+    #[test]
+    fn a_block_stays_until_its_items_fit() {
+        let mut game = Game::start();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let ground = ground(&game);
+        let digs = Input {
+            action: dig(ground),
+            ..DOWN
+        };
+        // As after the limit was lowered.
+        for count in [1000, 5000] {
+            game.give(&client, &[("wood", count)]);
+            for _ in 0..25 {
+                assert!(!game.act(&mut client, digs, ground));
+            }
+            assert_eq!(game.carried(&client), [("wood".to_owned(), count)]);
+        }
+        assert!(!game.act(&mut client, DOWN, ground));
+        // It is tried again only after another full row.
+        for _ in 0..10 {
+            assert!(!game.act(&mut client, digs, ground));
+        }
+        game.give(&client, &[("wood", 999)]);
+        assert_eq!(game.dig_down(&mut client, ground), 10);
+        let full = [("dirt".to_owned(), 1), ("wood".to_owned(), 999)];
+        assert_eq!(game.carried(&client), full);
+
+        // What gives nothing always fits.
+        game.give(&client, &[("wood", 5000)]);
+        let leaves = game.number("leaves");
+        assert!(game.simulation.world.set_block(ground, leaves));
+        game.dig_down(&mut client, ground);
+        assert_eq!(game.block(ground), AIR);
+    }
+
+    #[test]
+    fn actions_that_are_not_allowed_change_nothing() {
+        let mut game = Game::start();
+        let (mut client, other) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut client);
+        let ground = ground(&game);
+        let [dirt, stone, wood, brick] =
+            ["dirt", "stone", "wood", "stone_brick"].map(|id| game.number(id));
+        let items = [("dirt", 2), ("wood", 2)];
+        game.give(&client, &items);
+        // A wall two blocks to the east, and Ben in front of it.
+        let feet = beside(ground, 0, 1, 0);
+        for y in 0..3 {
+            for x in 1..3 {
+                let block = if x == 2 { brick } else { AIR };
+                assert!(
+                    game.simulation
+                        .world
+                        .set_block(beside(feet, x, y, 0), block)
+                );
+            }
+        }
+        game.player(&other).body.position[0] += 1.0;
+        let before = game.stock();
+        let land = |game: &Game| -> Vec<_> {
+            let blocks = (-6..6).flat_map(|x| (-6..6).map(move |y| (x, y)));
+            let blocks = blocks.flat_map(|(x, y)| (-6..6).map(move |z| (x, y, z)));
+            blocks
+                .map(|(x, y, z)| game.block(beside(feet, x, y, z)))
+                .collect()
+        };
+        let land_before = land(&game);
+
+        let east = Input {
+            yaw: std::f64::consts::FRAC_PI_2,
+            ..DOWN
+        };
+        let level = Input { pitch: 0.0, ..east };
+        let wall = beside(feet, 2, 1, 0);
+        let in_front = beside(feet, 1, 1, 0);
+        let none = |x| Some(BlockPosition { x, y: 0, z: 0 });
+        let odd = |item, position| Some(Action::Place(Place { item, position }));
+        let tries = [
+            // Behind the wall, somewhere else, and nowhere.
+            (level, dig(beside(wall, 1, 0, 0))),
+            (level, dig(ground)),
+            (level, Some(Action::Dig(none(i32::MIN).unwrap()))),
+            (level, Some(Action::Dig(none(5000).unwrap()))),
+            // Ben is there, and so is Ann.
+            (level, place(dirt, in_front)),
+            (DOWN, place(dirt, feet)),
+            // Not carried, no block, air and numbers that no item has.
+            (level, place(stone, in_front)),
+            (level, place(brick, in_front)),
+            (level, place(wood, in_front)),
+            (level, place(AIR, in_front)),
+            (level, odd(999, none(5))),
+            (level, odd(70_000, Some(position(in_front)))),
+            (
+                level,
+                odd(u32::from(dirt) + 65_536, Some(position(in_front))),
+            ),
+            (level, odd(dirt.into(), None)),
+            (level, odd(dirt.into(), none(-1))),
+            // Not the place that the player looks at, and where something is.
+            (level, place(dirt, beside(in_front, 0, 1, 0))),
+            (level, place(dirt, wall)),
+        ];
+        for (index, (look, action)) in tries.into_iter().enumerate() {
+            for _ in 0..30 {
+                client.send(Input { action, ..look });
+                game.simulation.step();
+            }
+            assert!(land(&game) == land_before, "{index}");
+            assert_eq!(game.stock(), before, "{index}");
+        }
+        let odd_looks = [f64::NAN, f64::INFINITY, 1e300];
+        for yaw in odd_looks {
+            for pitch in odd_looks {
+                let action = place(dirt, feet);
+                client.send(Input {
+                    yaw,
+                    pitch,
+                    action,
+                    ..DOWN
+                });
+                game.simulation.step();
+            }
+        }
+        assert!(land(&game) == land_before);
+
+        // Ann is still connected, and once Ben is gone, there is room.
+        client.read();
+        game.player(&other).body.position[0] -= 1.0;
+        assert!(game.act(
+            &mut client,
+            Input {
+                action: place(dirt, in_front),
+                ..level
+            },
+            in_front
+        ));
+        assert_eq!(game.block(in_front), dirt);
+    }
+
+    #[test]
+    fn changes_wait_while_the_queue_is_full() {
+        let mut game = Game::start();
+        let (mut slow, mut fast) = (game.join("slow"), game.join("fast"));
+        game.load(&mut slow);
+        game.load(&mut fast);
+        let ground = ground(&game);
+        // The queue fills up with positions.
+        for _ in 0..3 * OUTBOUND_QUEUE as u64 * STEPS_PER_POSITIONS {
+            game.simulation.step();
+            fast.read();
+        }
+        assert_eq!(slow.messages.len(), OUTBOUND_QUEUE);
+        // More than fit in one message, some of them twice, and the one that Ann digs.
+        let stone = game.number("rock");
+        let many = MAX_CHANGED_BLOCKS as i32 + 500;
+        for block in [AIR, stone] {
+            for index in 0..many {
+                let pos = beside(
+                    ground,
+                    index % 16 - 8,
+                    -1 - index / 256,
+                    index / 16 % 16 - 8,
+                );
+                game.simulation.change_block(pos, block);
+            }
+        }
+        game.player(&slow).needs_inventory = true;
+        game.give(&slow, &[("wood", 3)]);
+        (0..10).for_each(|_| game.simulation.step());
+        assert!(slow.changed.is_empty());
+
+        // The first positions after the pause come after all changes.
+        while let Ok(bytes) = slow.messages.try_recv() {
+            assert!(matches!(
+                ServerMessage::decode(bytes).unwrap().message,
+                Some(Message::Positions(_))
+            ));
+        }
+        game.simulation.step();
+        slow.read();
+        assert_eq!(slow.changed.len(), many as usize);
+        for client in [&mut slow, &mut fast] {
+            game.assert_knows_everything(client);
+        }
+
+        // Changes that wait are forgotten together with their column.
+        let mut away = slow;
+        while away.messages.len() < OUTBOUND_QUEUE {
+            game.simulation.step();
+        }
+        game.simulation.change_block(ground, stone);
+        let start = game.player(&away).body.position;
+        game.player(&away).body.position[0] += 20.0 * 32.0;
+        game.simulation.step();
+        assert_eq!(game.player(&away).changed.len(), 1);
+        away.read();
+        // The network can make room at any moment, here after the changes were tried.
+        game.player(&away).drop_columns();
+        assert!(game.player(&away).changed.is_empty());
+        game.load(&mut away);
+        game.simulation.change_block(ground, AIR);
+        game.player(&away).body.position = start;
+        game.load(&mut away);
+        game.assert_knows_everything(&mut away);
+        game.assert_knows_everything(&mut fast);
+    }
+
+    #[test]
+    fn a_player_who_is_taken_over_while_digging_starts_again() {
+        let mut game = Game::start();
+        let mut old = game.join("Ann");
+        game.load(&mut old);
+        let first = ground(&game);
+        game.dig_down(&mut old, first);
+        for _ in 0..10 {
+            old.send(DOWN);
+            game.simulation.step();
+        }
+        let second = beside(first, 0, -1, 0);
+        let digs = Input {
+            action: dig(second),
+            ..DOWN
+        };
+        for _ in 0..9 {
+            assert!(!game.act(&mut old, digs, second));
+        }
+        // The input that would finish it is on the way when the other connection takes over.
+        old.send(digs);
+        let mut new = game.join("Ann");
+        assert_ne!(game.block(second), AIR);
+        assert_eq!(
+            new.inventory,
+            HashMap::from([(game.number("dirt").into(), 1)])
+        );
+
+        game.load(&mut new);
+        assert_eq!(game.dig_down(&mut new, second), 10);
+        assert_eq!(game.carried(&new), [("dirt".to_owned(), 2)]);
+        assert_eq!(game.simulation.players.len(), 1);
+        game.assert_knows_everything(&mut new);
+    }
+
+    #[test]
+    fn unreadable_land_is_never_changed() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let game = Game::open(&path);
+        let ground = ground(&game);
+        game.simulation.stop().unwrap();
+        let chunk = ground.chunk();
+        let sql = "INSERT INTO chunks (x, y, z, blocks) VALUES (?, ?, ?, x'64')";
+        (Connection::open(&path).unwrap())
+            .execute(sql, (chunk.x(), chunk.y(), chunk.z()))
+            .unwrap();
+
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        game.give(&client, &[("dirt", 5)]);
+        let dirt = game.number("dirt");
+        let top = beside(ground, 0, WORLD_HEIGHT as i32 - 1 - ground.y() as i32, 0);
+        for action in [
+            dig(top),
+            place(dirt, top),
+            place(dirt, beside(top, 1, 0, 0)),
+        ] {
+            for _ in 0..30 {
+                client.send(Input { action, ..DOWN });
+                game.simulation.step();
+            }
+        }
+        assert_eq!(game.simulation.world.block(top), None);
+        assert!(game.simulation.world.unsaved.iter().next().is_none());
+        assert_eq!(game.carried(&client), [("dirt".to_owned(), 5)]);
+    }
+
+    #[test]
+    fn items_that_left_the_catalog_are_kept_and_not_placed() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        game.visit("Ann");
+        game.simulation.stop().unwrap();
+        let file = Connection::open(&path).unwrap();
+        file.execute_batch(
+            "INSERT INTO items VALUES (500, 'gone');
+             UPDATE items SET number = (SELECT count(*) FROM items) WHERE id = 'gone';
+             INSERT INTO inventories SELECT 'Ann', number, 2000 FROM items WHERE id = 'gone';",
+        )
+        .unwrap();
+
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let gone = game.number("gone");
+        assert_eq!(client.inventory, HashMap::from([(gone.into(), 2000)]));
+        let ground = ground(&game);
+        let side = beside(ground, 1, 1, 0);
+        assert!(game.simulation.world.set_block(side, AIR));
+        let look = Input {
+            yaw: std::f64::consts::FRAC_PI_2,
+            pitch: -1.0,
+            action: place(gone, side),
+            ..DOWN
+        };
+        assert!(!game.act(&mut client, look, side));
+        // There is no room either.
+        assert_eq!(game.dig_down(&mut client, ground), 101);
+        game.simulation.stop().unwrap();
+        let sql = "SELECT count FROM inventories";
+        let count: u32 = file.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 2000);
+    }
+
+    #[test]
+    fn a_kill_loses_the_last_second_at_most_and_never_half_of_an_action() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let ground = ground(&game);
+        game.wait_until_saved();
+        game.dig_down(&mut client, ground);
+        let stock = game.stock();
+        // While nothing is being written, the next write starts within a second.
+        let mut idle = 0;
+        game.wait_until("the save", |simulation| {
+            idle += u64::from(!simulation.saver.as_ref().unwrap().is_writing());
+            simulation.world.unsaved.iter().next().is_none()
+        });
+        assert!(idle <= STEPS_PER_SAVE + 1, "{idle}");
+        // Too late to be saved.
+        game.simulation.next_save = u64::MAX;
+        let below = beside(ground, 0, -1, 0);
+        game.dig_down(&mut client, below);
+        assert_eq!(game.carried(&client), [("dirt".to_owned(), 2)]);
+        game.kill();
+
+        let mut game = Game::open(&path);
+        assert_eq!(game.stock(), stock);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        assert_eq!(game.carried(&client), [("dirt".to_owned(), 1)]);
+        assert_eq!(game.simulation.world.block(ground), Some(AIR));
+        assert_ne!(game.simulation.world.block(below), Some(AIR));
+    }
+
+    #[test]
+    fn whatever_players_do_no_item_is_created_or_lost() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut random = 1_u32;
+        let mut below = |limit: u32| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) % limit
+        };
+        let mut game = Game::open(&path);
+        let names = ["Ann", "Ben", "Cid", "Dan"];
+        let mut clients = names.map(|name| game.join(name));
+        for client in &mut clients {
+            game.load(client);
+        }
+        game.give(
+            &clients[0],
+            &[("better_tools", 1), ("planks", 40), ("lantern", 5)],
+        );
+        game.give(&clients[1], &[("dirt", 995)]);
+        game.give(&clients[2], &[("glass", 1500)]);
+        let start = game.stock();
+        let mut plans = [(DOWN, 0); 4];
+        let (mut dug, mut placed) = (0, 0);
+        for round in 0..6 {
+            for _ in 0..500 {
+                for (client, (input, left)) in clients.iter_mut().zip(&mut plans) {
+                    if *left == 0 {
+                        *left = below(50) + 1;
+                        *input = Input {
+                            yaw: f64::from(below(628)) / 100.0,
+                            pitch: f64::from(below(250)) / 100.0 - 1.6,
+                            forward: f64::from(below(6) / 5),
+                            jump: below(3) == 0,
+                            ..DOWN
+                        };
+                    }
+                    *left -= 1;
+                    // Mostly what the server also finds, from where the player is.
+                    let player = game.player(client);
+                    player.look = look(input.yaw, input.pitch);
+                    let (id, body) = (player.id, player.body);
+                    let player = game
+                        .simulation
+                        .players
+                        .iter()
+                        .find(|player| player.id == id);
+                    let target = game.simulation.target(player.unwrap());
+                    let [x, y, z] = body.position.map(|value| value as i32);
+                    let anywhere = BlockPos::new(
+                        x + below(9) as i32 - 4,
+                        y + below(9) as i32 - 4,
+                        z + below(9) as i32 - 4,
+                    );
+                    let kinds = game.simulation.numbers.entries().count() as u32;
+                    let carried: Vec<_> = client.inventory.keys().copied().collect();
+                    let item = match below(5) {
+                        0 => below(kinds + 3) as u16,
+                        n => (carried.get(n as usize % carried.len().max(1)))
+                            .map_or(0, |&item| item as u16),
+                    };
+                    input.action = match below(20) {
+                        0 => anywhere.and_then(dig),
+                        1 => anywhere.and_then(|pos| place(item, pos)),
+                        2 => None,
+                        3..6 => (target.and_then(|target| target.in_front()))
+                            .and_then(|pos| place(item, pos)),
+                        _ => target.and_then(|target| dig(target.block)),
+                    };
+                    // Now and then more than real time allows.
+                    for _ in 0..1 + below(20) / 19 * 8 {
+                        client.last_number += 1;
+                        let number = client.last_number;
+                        let _ = client.inputs.try_send(Input { number, ..*input });
+                    }
+                }
+                game.simulation.step();
+                for client in &mut clients {
+                    // Reading less often than the server sends.
+                    if below(8) == 0 {
+                        client.read();
+                    }
+                }
+            }
+            let center = ColumnPos::at(game.simulation.spawn.position);
+            for pos in clients.iter().flat_map(|client| client.changed.keys()) {
+                let (x, z) = column_of(*pos);
+                let is_counted = x.abs_diff(center.x) <= 2 && z.abs_diff(center.z) <= 2;
+                assert!(is_counted, "{pos:?} is not counted");
+            }
+            assert_eq!(game.stock(), start, "{round}");
+            for client in &mut clients {
+                game.load(client);
+                game.assert_knows_everything(client);
+            }
+            // Cid stays until the server is killed, and has seen everything since the start.
+            if round % 3 == 1 || round == 5 {
+                let blocks = clients[2].changed.values();
+                let empty = blocks.filter(|block| **block == AIR).count();
+                dug += empty;
+                placed += clients[2].changed.len() - empty;
+            }
+            match round % 3 {
+                // Someone takes over, and someone leaves and comes back.
+                0 => {
+                    clients[0] = game.join(names[0]);
+                    clients[1] = game.join("someone else");
+                    game.simulation.step();
+                    clients[1] = game.join(names[1]);
+                }
+                // The server is killed.
+                1 => {
+                    game.kill();
+                    game = Game::open(&path);
+                    assert_eq!(game.stock(), start, "after a kill");
+                    clients = names.map(|name| game.join(name));
+                }
+                _ => {}
+            }
+            for client in &mut clients {
+                // Back to where everything is counted.
+                let spawn = game.simulation.spawn;
+                let player = game.player(client);
+                (player.body, player.arriving) = (spawn, true);
+                game.load(client);
+            }
+        }
+        assert!(dug > 50 && placed > 50, "{dug} {placed}");
     }
 }

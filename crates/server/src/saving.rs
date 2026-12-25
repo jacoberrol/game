@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
+use game_core::inventory::Inventory;
 use game_core::position::ChunkPos;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
@@ -23,7 +24,8 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The step at position `n` turns version `n` of the format into version `n + 1`, and version 0
 /// is an empty file. Never change a step that was released; add a new one.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE world (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         seed INTEGER NOT NULL
@@ -47,7 +49,16 @@ const MIGRATIONS: &[&str] = &["
         yaw REAL NOT NULL,
         pitch REAL NOT NULL
     ) STRICT;
-"];
+",
+    "
+    CREATE TABLE inventories (
+        player TEXT NOT NULL,
+        item INTEGER NOT NULL,
+        count INTEGER NOT NULL CHECK (count > 0),
+        PRIMARY KEY (player, item)
+    ) STRICT, WITHOUT ROWID;
+",
+];
 
 /// Marks the file as a world of this game. Spells "game".
 const APPLICATION_ID: i32 = 0x6761_6d65;
@@ -59,12 +70,13 @@ pub(crate) const DEFAULT_SEED: u64 = 1;
 const FAILURES_PER_LOG: u32 = 60;
 
 /// What is saved about a player, apart from the name.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlayerState {
     /// The middle of the feet.
     pub position: [f64; 3],
     pub yaw: f64,
     pub pitch: f64,
+    pub inventory: Inventory,
 }
 
 /// Everything that changed since the last write, as it was at the end of one simulation step.
@@ -160,6 +172,21 @@ impl Writer {
                     "REPLACE INTO players (name, x, y, z, yaw, pitch) VALUES (?, ?, ?, ?, ?, ?)",
                 )?
                 .execute(params![name, x, y, z, player.yaw, player.pitch])?;
+            transaction
+                .prepare_cached("DELETE FROM inventories WHERE player = ?")?
+                .execute([name])?;
+            for (item, count) in player.inventory.counts() {
+                let added = transaction
+                    .prepare_cached(
+                        "INSERT INTO inventories (player, item, count)
+                         SELECT ?, number, ? FROM items WHERE id = ?",
+                    )?
+                    .execute(params![name, count, item])?;
+                // Without a number, the item would be lost.
+                if added != 1 {
+                    return Err(rusqlite::Error::StatementChangedRows(added));
+                }
+            }
         }
         transaction.commit()
     }
@@ -217,7 +244,7 @@ impl WorldFile {
         transaction.pragma_update(None, "user_version", migrations.len() as i64)?;
         let seed = load_seed(&transaction, version == 0, seed)?;
         let numbers = load_numbers(&transaction, catalog)?;
-        let players = load_players(&transaction)?;
+        let players = load_players(&transaction, &numbers)?;
         transaction.commit()?;
 
         let readers = (0..GENERATOR_THREADS)
@@ -342,16 +369,38 @@ fn load_numbers(transaction: &Transaction, catalog: &Catalog) -> Result<ItemNumb
     Ok(numbers)
 }
 
-fn load_players(transaction: &Transaction) -> rusqlite::Result<HashMap<String, PlayerState>> {
-    (transaction.prepare("SELECT name, x, y, z, yaw, pitch FROM players")?)
+fn load_players(
+    transaction: &Transaction,
+    numbers: &ItemNumbers,
+) -> Result<HashMap<String, PlayerState>, Error> {
+    let mut carried: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+    let mut statement = transaction.prepare("SELECT player, item, count FROM inventories")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let item = numbers.id(row.get(1)?);
+        let item = item.ok_or("it is damaged: a player has an unknown item")?;
+        let items = carried.entry(row.get(0)?).or_default();
+        items.push((item.to_owned(), row.get(2)?));
+    }
+    let limit = simulation::building().carry_limit();
+    let players = (transaction.prepare("SELECT name, x, y, z, yaw, pitch FROM players")?)
         .query_map([], |row| {
-            let player = PlayerState {
-                position: [row.get(1)?, row.get(2)?, row.get(3)?],
-                yaw: row.get(4)?,
-                pitch: row.get(5)?,
-            };
-            Ok((row.get(0)?, player))
+            let position = [row.get(1)?, row.get(2)?, row.get(3)?];
+            Ok((row.get(0)?, position, row.get(4)?, row.get(5)?))
         })?
+        .collect::<Result<Vec<(String, _, _, _)>, _>>()?;
+    (players.into_iter())
+        .map(|(name, position, yaw, pitch)| {
+            let items = carried.remove(&name).unwrap_or_default();
+            let inventory = Inventory::with_items(limit, items);
+            let player = PlayerState {
+                position,
+                yaw,
+                pitch,
+                inventory: inventory.ok_or("it is damaged: a player has too many items")?,
+            };
+            Ok((name, player))
+        })
         .collect()
 }
 
@@ -496,6 +545,8 @@ mod tests {
     /// A world as version 1 of the format saved it. Never change it, so that later versions are
     /// tested with it.
     const VERSION_1: &str = include_str!("../tests/worlds/version-1.sql");
+    /// The same for version 2.
+    const VERSION_2: &str = include_str!("../tests/worlds/version-2.sql");
 
     fn catalog(ids: &[&str]) -> Catalog {
         let item = |id| {
@@ -587,6 +638,7 @@ mod tests {
             position: [1000.5, 40.0, 1010.25],
             yaw: 1.5,
             pitch: -0.25,
+            inventory: Inventory::new(simulation::building().carry_limit()),
         };
         assert_eq!(world.players, HashMap::from([("Ann".to_owned(), ann)]));
         let chunks = read_column(&world.readers[0], 31, 32).unwrap();
@@ -599,12 +651,49 @@ mod tests {
     }
 
     #[test]
+    fn a_world_of_version_2_opens_with_everything_that_players_carry() {
+        let (folder, path) = world_from(VERSION_2);
+
+        let world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(
+            files(&folder),
+            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+        );
+        let carried = |name| world.players[name].inventory.counts().collect::<Vec<_>>();
+        // More than anyone can carry now, and an item that has left the catalog.
+        assert_eq!(carried("Ann"), [("gone", 7), ("wood", 5000)]);
+        assert_eq!(carried("Ben"), []);
+    }
+
+    #[test]
+    fn carried_items_without_a_number_are_an_error() {
+        let sql = format!("{VERSION_2}; INSERT INTO inventories VALUES ('Ben', 99, 1)");
+        let (_folder, path) = world_from(&sql);
+        let error = error(WorldFile::open(&path, None));
+        assert!(error.contains("unknown item"), "{error}");
+
+        let (_folder, path) = world_from(VERSION_2);
+        let mut world = WorldFile::open(&path, None).unwrap();
+        let mut player = world.players.remove("Ann").unwrap();
+        let items = [("wood".to_owned(), 1), ("nobody knows".to_owned(), 1)];
+        player.inventory = Inventory::with_items(10, items).unwrap();
+        let players = vec![("Ann".to_owned(), player)];
+        let chunks = Vec::new();
+        (world.writer.write(&Changes { chunks, players })).unwrap_err();
+        drop(world);
+        let world = WorldFile::open(&path, None).unwrap();
+        assert_eq!(world.players["Ann"].inventory.count("wood"), 5000);
+    }
+
+    #[test]
     fn an_older_world_is_backed_up_and_migrated() {
         let (folder, path) = world_from(VERSION_1);
         let taken = folder.path().join("world.db.v1-backup");
         fs::write(&taken, "an older backup").unwrap();
         let newer = [
             MIGRATIONS[0],
+            MIGRATIONS[1],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
         let open = |seed| WorldFile::open_with(&path, seed, &catalog(&["stone"]), &newer);
@@ -629,7 +718,11 @@ mod tests {
     #[test]
     fn a_failed_migration_changes_nothing() {
         let (_folder, path) = world_from(VERSION_1);
-        let broken = [MIGRATIONS[0], "DROP TABLE players; DROP TABLE missing"];
+        let broken = [
+            MIGRATIONS[0],
+            MIGRATIONS[1],
+            "DROP TABLE players; DROP TABLE missing",
+        ];
 
         error(WorldFile::open_with(
             &path,

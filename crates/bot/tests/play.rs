@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use game_proto::{ServerMessage, Welcome, server_message};
-use game_server::Config;
+use game_server::{Config, WorldFile};
 use prost::Message as _;
 use rcgen::{CertifiedKey, KeyPair};
 use tempfile::NamedTempFile;
@@ -201,20 +201,38 @@ async fn twenty_bots_get_the_land_and_walk() {
 }
 
 /// Checks the time limit of a step, so it needs a release build and a quiet computer:
-/// `cargo test --release -p game-bot --test play -- --ignored --nocapture`
+/// `cargo test --release -p game-bot --test play -- --ignored --nocapture --test-threads 1`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes 30 seconds and measures time"]
 async fn twenty_walking_bots_keep_every_step_short() {
+    measure_steps(&[]).await;
+}
+
+/// Like the test above.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes 30 seconds and measures time"]
+async fn twenty_building_bots_keep_every_step_short() {
+    measure_steps(&["--build"]).await;
+}
+
+/// Runs 20 bots on a world that is saved.
+async fn measure_steps(options: &[&str]) {
+    let folder = tempfile::TempDir::new().unwrap();
+    let world = WorldFile::open(&folder.path().join("world.db"), None).unwrap();
     let (listener, url) = listen().await;
     let (sender, step_times) = mpsc::channel();
     let config = Config {
+        world: Some(world),
         step_times: Some(sender),
         ..Config::default()
     };
     tokio::spawn(game_server::serve(listener, config));
 
-    // Joining takes a few seconds, and then they walk for at least 30.
-    let output = run_bot(&url, &["--bots", "20", "--duration", "36"]);
+    // Joining takes a few seconds, and then they are busy for at least 30.
+    let output = run_bot(
+        &url,
+        &[&["--bots", "20", "--duration", "36"], options].concat(),
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut times: Vec<_> = step_times.try_iter().collect();

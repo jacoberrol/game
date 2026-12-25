@@ -1,4 +1,4 @@
-//! Kills a program while it saves.
+//! Kills a program while it saves. A test of the bots also kills a whole server.
 //!
 //! This is a test program of its own, because a new process shares the open files of the one that
 //! starts it for a moment. Tests beside it that open worlds would find them still locked.
@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use game_core::chunk::Chunk;
+use game_core::inventory::Inventory;
 use game_core::position::{ChunkPos, LocalPos};
 use game_server::WorldFile;
 use game_server::saving::{Changes, PlayerState, Saver};
@@ -41,12 +42,22 @@ fn save_until_killed() {
             position: [count.into(); 3],
             yaw: 0.0,
             pitch: 0.0,
+            // The number of kinds changes too.
+            inventory: Inventory::with_items(
+                u32::MAX,
+                ["wood", "stone", "ore"][..1 + usize::from(count % 3)]
+                    .iter()
+                    .map(|id| ((*id).to_owned(), count.into())),
+            )
+            .unwrap(),
         };
         saver.write(Changes {
             chunks: (0..4)
                 .map(|y| (ChunkPos::new(3, y, 3).unwrap(), chunk.clone()))
                 .collect(),
-            players: ["Ann", "Ben"].map(|name| (name.to_owned(), player)).into(),
+            players: ["Ann", "Ben"]
+                .map(|name| (name.to_owned(), player.clone()))
+                .into(),
         });
         saver.wait().unwrap();
         println!("\n{count}");
@@ -71,7 +82,12 @@ fn saved_count(path: &Path) -> u16 {
     if counts.is_empty() {
         return 0;
     }
-    assert_eq!(counts, [counts[0]; 6]);
+    assert_eq!(counts.len(), 6);
+    let mut carried = file.prepare("SELECT count FROM inventories").unwrap();
+    let carried = carried.query_map([], |row| row.get::<_, u16>(0)).unwrap();
+    counts.extend(carried.map(|count| count.unwrap()));
+    let kinds = 1 + usize::from(counts[0] % 3);
+    assert_eq!(counts, vec![counts[0]; 6 + 2 * kinds]);
     counts[0]
 }
 
