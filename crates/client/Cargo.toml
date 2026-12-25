@@ -31,5 +31,6 @@ wgpu = "30.0.2"
 winit = "0.30.13"
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }

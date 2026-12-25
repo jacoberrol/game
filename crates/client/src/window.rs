@@ -9,17 +9,22 @@ use game_core::movement::Input;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::bar::Bar;
 use crate::camera::Camera;
 use crate::flight::Flight;
+use crate::hud::Hud;
+use crate::icons::Icons;
 use crate::light::Daylight;
 use crate::overlay::{self, Contents, Name};
-use crate::render::{Gpu, Scene};
-use crate::session::Session;
+use crate::render::{Gpu, Highlight, Scene};
+use crate::session::{Hands, Session};
 use crate::solo::Solo;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
@@ -95,8 +100,9 @@ impl ApplicationHandler for App {
         let Some(game) = &mut self.game else {
             return;
         };
-        // The overlay only shows text, so it never keeps input from the game.
-        let _ = game.egui_input.on_window_event(&game.window, &event);
+        let response = game.egui_input.on_window_event(&game.window, &event);
+        // While the game has the mouse, there is no pointer that could be over the overlay.
+        let for_overlay = response.consumed && !game.controls.captured;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -104,10 +110,19 @@ impl ApplicationHandler for App {
                 game.window.request_redraw();
             }
             WindowEvent::Focused(false) => game.release_mouse(),
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                ..
-            } => game.capture_mouse(),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if game.controls.captured {
+                    game.controls.mouse(button, pressed);
+                } else if pressed && !for_overlay {
+                    // This click only gives the mouse to the game.
+                    game.capture_mouse();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if game.controls.captured => {
+                let scale = game.window.scale_factor();
+                game.bar.go_on(game.controls.wheel(delta, scale));
+            }
             // Repeats of a held key would press it again after switching the camera.
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
@@ -119,6 +134,10 @@ impl ApplicationHandler for App {
                         && game.session.game_mut().is_some()
                     {
                         game.flight.toggle(&mut game.camera, &mut game.controls);
+                    } else if let Some(place) = place_of(key).filter(|_| game.controls.captured) {
+                        if event.state.is_pressed() {
+                            game.bar.choose(place);
+                        }
                     } else {
                         game.controls.key(key, event.state.is_pressed());
                     }
@@ -155,6 +174,9 @@ struct GameWindow {
     camera: Camera,
     controls: Controls,
     flight: Flight,
+    bar: Bar,
+    /// Of the items in the current game, once there is one.
+    icons: Option<Icons>,
     /// When to try again to draw the window, if that failed.
     draw_at: Option<Instant>,
     frame_rate: FrameRate,
@@ -211,6 +233,8 @@ impl GameWindow {
             camera: Camera::new(Vec3::ZERO, 0.0, 0.0),
             controls: Controls::default(),
             flight: Flight::new(solo, Instant::now()),
+            bar: Bar::default(),
+            icons: None,
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
         };
@@ -266,13 +290,30 @@ impl GameWindow {
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
             self.scene.start_world(&self.gpu, &materials);
+            if let Some(game) = self.session.game_mut() {
+                let renderer = &mut self.egui_renderer;
+                let icons = Icons::new(&self.gpu, &self.scene, renderer, &game.catalog);
+                if let Some(old) = self.icons.replace(icons) {
+                    renderer.free_texture(&old.texture);
+                }
+            }
+        }
+        let mut item = None;
+        if let Some(game) = self.session.game_mut() {
+            self.bar.update(&game.catalog, &game.inventory);
+            item = (self.bar.item()).and_then(|item| game.numbers.number(item));
         }
         if let Some(look) = self.session.take_first_look() {
             (self.camera.yaw, self.camera.pitch) = (look.yaw as f32, look.pitch as f32);
         }
         let input = self.flight.input(&self.camera, &self.controls);
-        if self.session.tick(now, input) {
-            self.controls.tapped.clear();
+        let hands = if self.flight.is_on() {
+            Hands::default()
+        } else {
+            self.controls.hands(item)
+        };
+        if self.session.tick(now, input, hands) {
+            self.controls.forget_taps();
         }
         if self.draw_at.is_some_and(|at| at <= now) {
             self.draw_at = None;
@@ -316,6 +357,9 @@ impl GameWindow {
                 status.push("Flying: press F to return".to_owned());
             }
         }
+        let digging = self.session.digging(now);
+        let mut hud = None;
+        self.scene.highlighted = None;
         let mut players = Vec::new();
         let mut names = Vec::new();
         let mut daylight = Daylight::default();
@@ -333,6 +377,24 @@ impl GameWindow {
                 let feet = eyes - Vec3::Y * game.movement.eye_height() as f32;
                 let in_air = game.is_in_air(feet);
                 players.extend(self.flight.body(look, feet, in_air, now));
+            }
+            if let (false, Some(icons)) = (self.flight.is_on(), &self.icons) {
+                let eye = self.camera.position.as_dvec3();
+                let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());
+                let target = game.target(eye, yaw, pitch).map(|target| target.block);
+                // While walking, this can be ahead of what is dug for a moment.
+                let progress = digging
+                    .filter(|(block, _)| target == Some(*block))
+                    .map(|(_, part)| part);
+                self.scene.highlighted = target
+                    .map(|block| Highlight::new(&game.terrain, block, progress.unwrap_or(0.0)));
+                hud = Some(Hud::new(
+                    &self.bar,
+                    icons,
+                    &game.catalog,
+                    &game.inventory,
+                    progress,
+                ));
             }
         }
 
@@ -357,6 +419,7 @@ impl GameWindow {
                 status,
                 message: self.session.message(now).as_ref(),
                 names: &names,
+                hud: hud.as_ref(),
             },
         );
         // egui shows the cursor when it changes it, so leave it alone while it is captured.
@@ -374,20 +437,77 @@ impl GameWindow {
     }
 }
 
-/// Whether the game has the mouse, and the keys held since it got it.
+/// The place in the bar that a number key chooses.
+fn place_of(key: KeyCode) -> Option<usize> {
+    use KeyCode::*;
+    let keys = [
+        Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    keys.iter().position(|number| *number == key)
+}
+
+/// How far to move two fingers for one place in the bar, in points.
+const SWIPE: f64 = 30.0;
+
+/// Whether the game has the mouse, and the keys and buttons held since it got it.
 #[derive(Default)]
 pub struct Controls {
     pub captured: bool,
     pub held: HashSet<KeyCode>,
     /// Keys pressed since the last tick, so that a short press between two ticks counts.
     tapped: HashSet<KeyCode>,
+    digging: bool,
+    /// The same as `tapped` for the buttons that dig and place.
+    dig_tapped: bool,
+    place_tapped: bool,
+    /// What the wheel turned that is not a whole place yet.
+    turned: f64,
 }
 
 impl Controls {
     /// Forgets the pressed keys and keeps the mouse.
     pub fn release_keys(&mut self) {
-        self.held.clear();
+        *self = Self {
+            captured: self.captured,
+            ..Self::default()
+        };
+    }
+
+    /// Presses since the last tick no longer count.
+    fn forget_taps(&mut self) {
         self.tapped.clear();
+        (self.dig_tapped, self.place_tapped) = (false, false);
+    }
+
+    fn mouse(&mut self, button: MouseButton, pressed: bool) {
+        let pressed = pressed && self.captured;
+        match button {
+            MouseButton::Left => {
+                self.digging = pressed;
+                self.dig_tapped |= pressed;
+            }
+            MouseButton::Right => self.place_tapped |= pressed,
+            _ => {}
+        }
+    }
+
+    /// How many places in the bar to go on. `scale` is the number of pixels in a point.
+    fn wheel(&mut self, delta: MouseScrollDelta, scale: f64) -> i32 {
+        self.turned -= match delta {
+            MouseScrollDelta::LineDelta(_, lines) => f64::from(lines),
+            MouseScrollDelta::PixelDelta(pixels) => pixels.y / scale / SWIPE,
+        };
+        let places = self.turned.trunc();
+        self.turned -= places;
+        places as i32
+    }
+
+    /// What the player does in the next tick with the chosen item.
+    fn hands(&self, item: Option<u16>) -> Hands {
+        Hands {
+            dig: self.digging || self.dig_tapped,
+            place: item.filter(|_| self.place_tapped),
+        }
     }
 
     pub fn key(&mut self, key: KeyCode, pressed: bool) {
@@ -477,6 +597,60 @@ mod tests {
             ..expected
         };
         assert_eq!(controls.input(&camera), expected);
+    }
+
+    #[test]
+    fn buttons_dig_and_place_only_while_the_mouse_is_captured() {
+        let mut controls = Controls::default();
+        controls.mouse(MouseButton::Left, true);
+        controls.mouse(MouseButton::Right, true);
+        assert_eq!(controls.hands(Some(3)), Hands::default());
+
+        controls.captured = true;
+        controls.mouse(MouseButton::Left, true);
+        controls.mouse(MouseButton::Right, true);
+        let both = Hands {
+            dig: true,
+            place: Some(3),
+        };
+        assert_eq!(controls.hands(Some(3)), both);
+        assert_eq!(controls.hands(None).place, None);
+        // Digging goes on, and placing happens once for each click.
+        controls.forget_taps();
+        let digs = Hands {
+            dig: true,
+            place: None,
+        };
+        assert_eq!(controls.hands(Some(3)), digs);
+        controls.mouse(MouseButton::Left, false);
+        assert_eq!(controls.hands(Some(3)), Hands::default());
+
+        // A short click between two ticks counts.
+        controls.mouse(MouseButton::Left, true);
+        controls.mouse(MouseButton::Left, false);
+        assert_eq!(controls.hands(Some(3)), digs);
+        controls.release_keys();
+        assert!(controls.captured);
+        assert_eq!(controls.hands(Some(3)), Hands::default());
+    }
+
+    #[test]
+    fn the_wheel_adds_up_small_turns() {
+        let mut controls = Controls::default();
+        assert_eq!(
+            controls.wheel(MouseScrollDelta::LineDelta(0.0, -1.0), 2.0),
+            1
+        );
+        assert_eq!(
+            controls.wheel(MouseScrollDelta::LineDelta(0.0, 2.0), 2.0),
+            -2
+        );
+        // Two fingers on a screen with small pixels.
+        let mut swipe = |y| {
+            let delta = winit::dpi::PhysicalPosition::new(0.0, y);
+            controls.wheel(MouseScrollDelta::PixelDelta(delta), 2.0)
+        };
+        assert_eq!([swipe(-45.0), swipe(-45.0), swipe(-45.0)], [0, 1, 1]);
     }
 
     #[test]

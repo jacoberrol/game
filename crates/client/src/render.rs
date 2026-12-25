@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
+use game_core::position::BlockPos;
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -20,10 +21,10 @@ use crate::light::{
     Daylight, SHADOW_REACH, SHADOW_SIZE, ShadowSteps, shadow_center, shadow_projection,
     shadow_region,
 };
-use crate::mesh::{Mesh, Vertex};
+use crate::mesh::{Mesh, Shape, Vertex};
 use crate::people::Look;
 use crate::region::Region;
-use crate::terrain::{self, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
+use crate::terrain::{self, ChunkMesh, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
 use crate::world::Material;
 
 /// Also for the shadow maps. With 16 bits, they would take half the memory, but small shadows
@@ -48,6 +49,7 @@ const LIGHT_SHADER: &str = include_str!("common.wgsl");
 const BLOCK_SHADER: &str = include_str!("scene.wgsl");
 const PLAYER_SHADER: &str = include_str!("player.wgsl");
 const SKY_SHADER: &str = include_str!("sky.wgsl");
+const HIGHLIGHT_SHADER: &str = include_str!("highlight.wgsl");
 
 /// An open graphics device.
 pub struct Gpu {
@@ -96,6 +98,72 @@ struct View {
     sun_color: Vec4,
     cloud: Vec4,
     cloud_foot: Vec4,
+}
+
+impl View {
+    fn new(
+        from_camera: Mat4,
+        camera: Vec4,
+        daylight: &Daylight,
+        shadow: [Mat4; SHADOW_MAPS],
+        part: f32,
+    ) -> Self {
+        let colors = &daylight.colors;
+        Self {
+            view_projection: from_camera,
+            inverse: from_camera.inverse(),
+            shadow,
+            camera,
+            sun: daylight.direction.extend(VIEW_DISTANCE),
+            sunlit: (colors.shade.lerp(colors.sunlit, daylight.direct)).extend(part),
+            shade: colors.shade.extend(daylight.direct),
+            above: colors.above.extend(0.0),
+            haze: colors.haze.extend(colors.ink),
+            horizon: colors.horizon.extend(colors.stars),
+            zenith: colors.zenith.extend(0.0),
+            glow: colors.glow.extend(colors.glow_part),
+            sun_color: colors.sun.extend(0.0),
+            cloud: colors.cloud.extend(0.0),
+            cloud_foot: colors.cloud_foot.extend(0.0),
+        }
+    }
+}
+
+/// How to look at the things in small pictures. See [`Scene::draw_pictures`].
+pub struct PictureView {
+    /// The lowest corner of the chunk that the meshes are in.
+    pub origin: IVec3,
+    pub camera: Camera,
+    /// How many times larger things are than for a player.
+    pub zoom: f32,
+    pub sun: Vec3,
+    /// How thick outlines are at least, in blocks for each block of distance.
+    pub ink_width: f32,
+    /// Width and height of a picture in pixels.
+    pub size: u32,
+}
+
+impl PictureView {
+    fn view(&self) -> View {
+        let turned = Camera::new(Vec3::ZERO, self.camera.yaw, self.camera.pitch);
+        let zoom = Mat4::from_scale(Vec3::new(self.zoom, self.zoom, 1.0));
+        // Everything is far outside of the shadow maps, and so in the sun.
+        let outside = Mat4::from_translation(Vec3::splat(1e4));
+        View::new(
+            zoom * turned.view_projection(1.0),
+            self.camera.position.extend(self.ink_width),
+            &Daylight::new(self.sun),
+            [outside; SHADOW_MAPS],
+            1.0,
+        )
+    }
+}
+
+/// One of the pictures in a texture.
+pub struct Picture {
+    /// Where its upper left corner is, in pixels.
+    pub corner: [u32; 2],
+    pub meshes: Vec<Mesh>,
 }
 
 /// The first part of a [`Piece`]'s buffer, its position as 4 numbers. Then come its vertices
@@ -266,6 +334,32 @@ impl People<'_> {
     }
 }
 
+/// The block that the player looks at. See `highlight.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Highlight {
+    /// The lowest corner.
+    pub block: Vec3,
+    /// How far cracks have spread, from 0 to 1.
+    pub cracks: f32,
+    /// How far the block can stick out of its place, in blocks.
+    pub lift: f32,
+}
+
+impl Highlight {
+    /// For the block at `pos`, which is dug by this part.
+    pub fn new(terrain: &Terrain, pos: BlockPos, dug: f32) -> Self {
+        let shape = terrain.block(pos).and_then(|block| terrain.shape(block));
+        // The others are not flat enough for cracks.
+        let is_cube = matches!(shape, Some(Shape::Cube | Shape::Pane));
+        Self {
+            block: Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32),
+            cracks: if is_cube { dug } else { 0.0 },
+            lift: if is_cube { 0.0 } else { 0.6 },
+        }
+    }
+}
+
 /// A part of the shadow texture that can be drawn to.
 struct ShadowMap {
     view: wgpu::TextureView,
@@ -284,6 +378,9 @@ pub struct Scene {
     /// The simpler and the finer shape of everyone in the last frame.
     bodies: HashMap<Look, [Body; 2]>,
     sky: wgpu::RenderPipeline,
+    highlight: wgpu::RenderPipeline,
+    /// Set to show which block the player looks at.
+    pub highlighted: Option<Highlight>,
     view: wgpu::Buffer,
     view_layout: wgpu::BindGroupLayout,
     /// The view and the materials.
@@ -374,11 +471,17 @@ impl Scene {
             ],
         })];
         let shader = |label, source| create_shader(device, label, source);
-        let (block_shader, player_shader, sky_shader) = (
+        let (block_shader, player_shader, sky_shader, highlight_shader) = (
             shader("blocks", BLOCK_SHADER),
             shader("players", PLAYER_SHADER),
             shader("sky", SKY_SHADER),
+            shader("highlight", HIGHLIGHT_SHADER),
         );
+        let highlight_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<Highlight>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32],
+        })];
         let for_blocks = |stage| {
             create_pipeline(
                 device,
@@ -456,6 +559,15 @@ impl Scene {
             figure_layout,
             bodies: HashMap::new(),
             sky: create_pipeline(device, format, &layouts, &sky_shader, &[], Stage::Solid),
+            highlight: create_pipeline(
+                device,
+                format,
+                &layouts,
+                &highlight_shader,
+                &highlight_buffers,
+                Stage::Glass,
+            ),
+            highlighted: None,
             view_group: create_view_group(device, &view_layout, &view, &[Material::zeroed()]),
             view_layout,
             view,
@@ -475,6 +587,10 @@ impl Scene {
         }
     }
 
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
     /// Forgets the terrain of the world before. `materials` has the colors of each block number
     /// in the new one, and must not be empty.
     pub fn start_world(&mut self, gpu: &Gpu, materials: &[Material]) {
@@ -491,6 +607,12 @@ impl Scene {
             self.columns.remove(&column);
             self.upload.take_if(|upload| upload.column == column);
         }
+        // All at once and without a limit, because parts of a change would leave holes.
+        while let Some(patch) = terrain.next_patch() {
+            for chunk in patch {
+                self.replace(gpu, chunk);
+            }
+        }
         let mut uploaded = 0;
         while uploaded < upload_limit
             && let Some(mut upload) = (self.upload.take()).or_else(|| next_upload(terrain))
@@ -502,6 +624,76 @@ impl Scene {
                 self.upload = Some(upload);
             } else {
                 self.columns.insert(upload.column, upload.done);
+            }
+        }
+    }
+
+    /// Replaces the pieces of one chunk, wherever its column is.
+    fn replace(&mut self, gpu: &Gpu, chunk: ChunkMesh) {
+        let column = chunk.column();
+        let ChunkMesh { origin, pieces } = chunk;
+        let build = || {
+            pieces
+                .iter()
+                .map(|mesh| Piece::new(&gpu.device, origin, mesh))
+        };
+        let is_other = |piece: &Piece| piece.origin != origin.as_vec3();
+        if let Some(drawn) = self.columns.get_mut(&column) {
+            drawn.retain(is_other);
+            drawn.extend(build());
+        }
+        if let Some(upload) = (self.upload.as_mut()).filter(|upload| upload.column == column) {
+            upload.waiting.retain(|(there, _)| *there != origin);
+            upload.done.retain(is_other);
+            upload.done.extend(build());
+        }
+    }
+
+    /// Draws small pictures next to each other, seen from the same place in the light of day.
+    /// What is around them can be seen through. They get no shadows, so this needs no shadow
+    /// maps. `target` must have the format of the scene.
+    pub fn draw_pictures(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        materials: &[Material],
+        view: &PictureView,
+        pictures: &[Picture],
+    ) {
+        let device = &gpu.device;
+        let buffer = device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("picture view"),
+            contents: bytemuck::bytes_of(&view.view()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = create_view_group(device, &self.view_layout, &buffer, materials);
+        let [color, depth] =
+            [self.format, DEPTH_FORMAT].map(|format| create_target(device, target.size(), format));
+        let mut pass = begin_scene(encoder, &color, &depth, target, wgpu::Color::TRANSPARENT);
+        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(1, &self.shadow_group, &[]);
+        for picture in pictures {
+            let [x, y] = picture.corner.map(|pixels| pixels as f32);
+            let size = view.size as f32;
+            pass.set_viewport(x, y, size, size, 0.0, 1.0);
+            let pieces = (picture.meshes.iter()).map(|mesh| Piece::new(device, view.origin, mesh));
+            let pieces: Vec<_> = pieces.collect();
+            for (pipeline, is_glass) in [
+                (&self.blocks.solid, false),
+                (&self.glass[0], true),
+                (&self.blocks.outline, false),
+                (&self.glass[1], true),
+            ] {
+                pass.set_pipeline(pipeline);
+                for piece in &pieces {
+                    let indices = if is_glass {
+                        piece.glass()
+                    } else {
+                        piece.solid()
+                    };
+                    piece.draw(&mut pass, indices);
+                }
             }
         }
     }
@@ -538,24 +730,13 @@ impl Scene {
         let view_projection = camera.view_projection(aspect_ratio);
         let from_camera =
             Camera::new(Vec3::ZERO, camera.yaw, camera.pitch).view_projection(aspect_ratio);
-        let colors = &daylight.colors;
-        let view = View {
-            view_projection: from_camera,
-            inverse: from_camera.inverse(),
+        let view = View::new(
+            from_camera,
+            camera.position.extend(Camera::pixel_size(target.height())),
+            daylight,
             shadow,
-            camera: (camera.position).extend(Camera::pixel_size(target.height())),
-            sun: daylight.direction.extend(VIEW_DISTANCE),
-            sunlit: (colors.shade.lerp(colors.sunlit, daylight.direct)).extend(part),
-            shade: colors.shade.extend(daylight.direct),
-            above: colors.above.extend(0.0),
-            haze: colors.haze.extend(colors.ink),
-            horizon: colors.horizon.extend(colors.stars),
-            zenith: colors.zenith.extend(0.0),
-            glow: colors.glow.extend(colors.glow_part),
-            sun_color: colors.sun.extend(0.0),
-            cloud: colors.cloud.extend(0.0),
-            cloud_foot: colors.cloud_foot.extend(0.0),
-        };
+            part,
+        );
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
         self.bodies
             .retain(|look, _| players.iter().any(|player| player.look == *look));
@@ -635,23 +816,7 @@ impl Scene {
                     .map(|format| create_target(device, target.size(), format)),
             ),
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("scene"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &color.create_view(&Default::default()),
-                depth_slice: None,
-                resolve_target: Some(&target.create_view(&Default::default())),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Discard,
-                },
-            })],
-            depth_stencil_attachment: Some(clear_depth(
-                &depth.create_view(&Default::default()),
-                wgpu::StoreOp::Discard,
-            )),
-            ..Default::default()
-        });
+        let mut pass = begin_scene(encoder, color, depth, target, wgpu::Color::BLACK);
         pass.set_bind_group(0, &self.view_group, &[]);
         pass.set_bind_group(1, &self.shadow_group, &[]);
 
@@ -678,6 +843,16 @@ impl Scene {
         pass.set_pipeline(&self.glass[1]);
         for piece in pieces.iter().rev() {
             piece.draw(&mut pass, piece.glass());
+        }
+        if let Some(highlighted) = &self.highlighted {
+            let buffer = device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("highlight"),
+                contents: bytemuck::bytes_of(highlighted),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            pass.set_pipeline(&self.highlight);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..36, 0..1);
         }
     }
 }
@@ -852,6 +1027,33 @@ fn create_target(
     })
 }
 
+/// Starts the pass with antialiasing.
+fn begin_scene<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    color: &wgpu::Texture,
+    depth: &wgpu::Texture,
+    target: &wgpu::Texture,
+    background: wgpu::Color,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("scene"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &color.create_view(&Default::default()),
+            depth_slice: None,
+            resolve_target: Some(&target.create_view(&Default::default())),
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(background),
+                store: wgpu::StoreOp::Discard,
+            },
+        })],
+        depth_stencil_attachment: Some(clear_depth(
+            &depth.create_view(&Default::default()),
+            wgpu::StoreOp::Discard,
+        )),
+        ..Default::default()
+    })
+}
+
 fn clear_depth(
     view: &wgpu::TextureView,
     store: wgpu::StoreOp,
@@ -907,7 +1109,7 @@ mod tests {
 
     #[test]
     fn shaders_are_valid() {
-        for source in [BLOCK_SHADER, PLAYER_SHADER, SKY_SHADER] {
+        for source in [BLOCK_SHADER, PLAYER_SHADER, SKY_SHADER, HIGHLIGHT_SHADER] {
             let source = with_light(source);
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));

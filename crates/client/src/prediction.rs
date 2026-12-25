@@ -48,7 +48,7 @@ impl Clock {
     }
 
     /// How much of the time from the last tick to the next has passed, from 0 to 1.
-    fn progress(&self, now: Instant) -> f64 {
+    pub fn progress(&self, now: Instant) -> f64 {
         let left = self.next.saturating_duration_since(now);
         1.0 - left.div_duration_f64(TICK).min(1.0)
     }
@@ -80,6 +80,11 @@ impl Prediction {
 
     pub fn body(&self) -> &Player {
         &self.body
+    }
+
+    /// The number of the last input, or 0 before the first.
+    pub fn last_number(&self) -> u64 {
+        self.last_number
     }
 
     /// Moves by one tick. Returns the number of the input, to send it to the server.

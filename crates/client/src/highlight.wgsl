@@ -1,0 +1,109 @@
+// The outline of the block that the player looks at, and cracks while it is dug. Both are on
+// the sides of a box that is a little larger than the block.
+
+struct VertexOutput {
+    @builtin(position) position: vec4f,
+    @location(0) world: vec3f,
+    // From 0 to 1 in the block.
+    @location(1) at: vec3f,
+    @location(2) @interpolate(flat) normal: vec3f,
+    @location(3) @interpolate(flat) cracks: f32,
+}
+
+const PAPER = vec3f(0.98, 0.86, 0.62);
+
+const CORNERS = array(vec2f(0, 0), vec2f(1, 0), vec2f(1, 1), vec2f(0, 0), vec2f(1, 1), vec2f(0, 1));
+const SIDE_U = array(vec3f(0, 1, 0), vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 1, 0));
+const SIDE_V = array(vec3f(0, 0, 1), vec3f(1, 0, 0), vec3f(0, 1, 0), vec3f(0, 1, 0), vec3f(0, 0, 1), vec3f(1, 0, 0));
+
+// `cracks` is how far they have spread, from 0 to 1. `lift` is how many blocks nearer the box
+// counts as, for blocks that stick out of their place.
+@vertex
+fn vertex(
+    @builtin(vertex_index) index: u32,
+    @location(0) block: vec3f,
+    @location(1) cracks: f32,
+    @location(2) lift: f32,
+) -> VertexOutput {
+    let corner = CORNERS[index % 6];
+    let u = SIDE_U[index / 6];
+    let v = SIDE_V[index / 6];
+    let normal = cross(u, v);
+    let at = u * corner.x + v * corner.y + max(normal, vec3f());
+    let away = distance(block + 0.5, view.camera.xyz);
+    let world = block + 0.5 + (at - 0.5) * (1.008 + 0.002 * away);
+    var position = on_screen(world);
+    if lift > 0.0 {
+        let nearer = on_screen(world - normalize(world - view.camera.xyz) * min(lift, 0.8 * away));
+        position.z = nearer.z / nearer.w * position.w;
+    }
+    return VertexOutput(position, world, at, normal, cracks);
+}
+
+@fragment
+fn fragment(input: VertexOutput) -> @location(0) vec4f {
+    let pixel = length(fwidth(input.world)) * 0.7;
+    let away = distance(input.world, view.camera.xyz);
+    let to_edges = min(input.at, 1.0 - input.at) + 9.0 * abs(input.normal);
+    let edge = min(to_edges.x, min(to_edges.y, to_edges.z));
+    let wave = noise3(input.world * 5.0) - 0.5;
+    // A thin paper line with ink on its inner side, to be seen on anything. `fine` is how much
+    // of the block one pixel is across the line. `point` is the same for 1 of 1080 parts of the
+    // height of the screen, so that lines are not too thin on screens with small pixels.
+    let fine = clamp(fwidth(edge), 0.0002, 0.05);
+    let point = fine * max(1.0, 0.00107 / view.camera.w);
+    let paper_end = max(0.0085, 1.7 * point) * (1.0 + 0.4 * wave);
+    let ink_end = paper_end + max(0.0075, 1.8 * point) * (1.0 + 0.4 * wave);
+    var paper = soft_step(paper_end, edge, 0.6 * fine);
+    var line = 1.0 - soft_step(ink_end, edge, 0.6 * fine);
+    // Pen strokes along each edge, with one around each corner. The place along the edge
+    // is the one that is neither the normal nor the way to the edge.
+    let across = select(select(vec3f(0, 0, 1), vec3f(0, 1, 0), to_edges.y <= to_edges.z),
+        vec3f(1, 0, 0), to_edges.x <= min(to_edges.y, to_edges.z));
+    let along = dot(input.at, 1.0 - across - abs(input.normal));
+    let from_dash = abs(fract(along * 6.0 + 0.5) - 0.5) / 6.0;
+    let end = 0.052 + 0.012 * wave;
+    paper = max(paper, soft_step(end - (ink_end - paper_end), from_dash, 0.6 * pixel));
+    line *= 1.0 - soft_step(end, from_dash, 0.6 * pixel);
+
+    let crack = cracks(input.at, input.normal, input.cracks, pixel);
+    let light = clamp(dot(view.above.rgb + view.sunlit.rgb, vec3f(0.4)), 0.42, 1.0);
+    let ink = INK * view.haze.w;
+    let color = mix(PAPER * light, ink, paper);
+    return vec4f(color, max(line, 0.92 * crack));
+}
+
+// Ink along the borders of uneven pieces, from the middle of each side outwards.
+fn cracks(at: vec3f, normal: vec3f, spread: f32, pixel: f32) -> f32 {
+    if spread <= 0.0 {
+        return 0.0;
+    }
+    // The place on this side, with other pieces on each.
+    let side = select(select(at.xy, at.xz, abs(normal.y) > 0.5), at.zy, abs(normal.x) > 0.5);
+    let wobble = vec2f(noise(side * 7.0), noise(side * 7.0 + 20.0)) - 0.5;
+    let p = side * 3.1 + 0.25 * wobble + 40.0 + 11.0 * dot(normal, vec3f(1.0, 2.0, 3.0));
+    let cell = floor(p);
+    var nearest = vec2f(9.0);
+    for (var i = 0; i < 9; i++) {
+        let to = piece_center(cell + vec2f(vec2i(i % 3, i / 3) - 1)) - p;
+        if dot(to, to) < dot(nearest, nearest) {
+            nearest = to;
+        }
+    }
+    var border = 9.0;
+    for (var i = 0; i < 25; i++) {
+        let to = piece_center(cell + vec2f(vec2i(i % 5, i / 5) - 2)) - p;
+        let between = to - nearest;
+        if dot(between, between) > 0.0001 {
+            border = min(border, dot(0.5 * (to + nearest), normalize(between)));
+        }
+    }
+    let from_middle = length(at - 0.5) - 0.5;
+    let reached = spread * 0.42 - from_middle + 0.10 * (noise3(at * 4.0 + 9.0) - 0.5);
+    let width = 0.042 * smoothstep(0.0, 0.22, reached) * (0.6 + 0.6 * spread);
+    return smoothstep(width + 1.6 * pixel, width - 1.6 * pixel, border) * smoothstep(0.0, 0.03, reached);
+}
+
+fn piece_center(cell: vec2f) -> vec2f {
+    return cell + 0.15 + 0.7 * hash22(cell);
+}

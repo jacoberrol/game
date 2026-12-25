@@ -337,8 +337,13 @@ only as a hash.
 - Your own body is only drawn while the camera flies.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
-- A changed block replaces the old one at once, and the meshes of all columns that show it are
-  built again.
+- A changed block replaces the old one at once, and all chunks that show it are built again:
+  those within 1 block, and within 4 for leaves. Threads of their own build them ahead of new
+  land. They appear in the same frame, so there is no hole or seam between them.
+- The client finds the block looked at with the same code as the server. It shows how far digging
+  is, but only the server changes blocks and items. If the server refuses, digging starts again.
+- The pictures of items in the bar are the blocks themselves, drawn once for each game into one
+  texture. An item without a block looks like pieces of a block that gives it.
 - Your own movement is immediate, using the same movement code as the server. Each position
   update starts again from the server's state and repeats the inputs it has not handled yet.
   If the result differs, the view moves there within 100 ms, or at once beyond 4 blocks.
@@ -353,6 +358,9 @@ only as a hash.
   sees. With `--figures`, it shows people: `line-up` and `walking` from the front, the side and
   the back, and `landscape` a few of them outside. `--date 12-21 --time 15:15` chooses the date
   and the time of day, and `--look 225` turns the camera to the southwest.
+- `--building 0.6` adds the outline of the block looked at, digging that is 60 percent done, and
+  a full bar. `--from x,y,z` and `--pitch` move the camera. `--scale 2` draws the overlay as on
+  a screen with small pixels, or in a window of half the size.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
 

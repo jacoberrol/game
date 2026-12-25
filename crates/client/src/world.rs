@@ -70,10 +70,15 @@ fn looks(catalog: &Catalog, numbers: &ItemNumbers) -> (Looks, Vec<Material>) {
         if look.colors.is_empty() {
             look.colors = colors_from_id(id).to_vec();
         }
-        (block_look(&look), material(&look))
+        look_of(&look)
     });
     let (looks, materials) = looks.unzip();
     (Looks(looks), materials)
+}
+
+/// What the mesh and what the shader need for a look.
+pub fn look_of(look: &Look) -> (BlockLook, Material) {
+    (block_look(look), material(look))
 }
 
 fn block_look(look: &Look) -> BlockLook {
@@ -122,7 +127,7 @@ fn material(look: &Look) -> Material {
 }
 
 /// Three colors that are always the same for an ID, and most likely unlike those of others.
-fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
+pub fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
     let mut random = Random::from_text(id);
     let mut random = || random.next();
     let color = |hue: f32, saturation: f32, brightness: f32| {

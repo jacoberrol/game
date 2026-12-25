@@ -6,6 +6,7 @@ use glam::Vec3;
 
 use crate::camera::Camera;
 use crate::figure::Figure;
+use crate::hud::{self, Hud};
 use crate::render::Gpu;
 use crate::session::Message;
 use crate::terrain::Terrain;
@@ -15,8 +16,8 @@ const NAME_DISTANCE: f32 = 32.0;
 /// Space between a player and the name, in blocks.
 const NAME_GAP: f32 = 0.25;
 
-const INK: Color32 = Color32::from_rgb(66, 48, 56);
-const PAPER: Color32 = Color32::from_rgb(250, 241, 222);
+pub const INK: Color32 = Color32::from_rgb(66, 48, 56);
+pub const PAPER: Color32 = Color32::from_rgb(250, 241, 222);
 
 /// A name and where to show it.
 pub struct Name {
@@ -53,6 +54,8 @@ pub struct Contents<'a> {
     pub status: Vec<String>,
     pub message: Option<&'a Message>,
     pub names: &'a [Name],
+    /// Only for players who can build.
+    pub hud: Option<&'a Hud>,
 }
 
 /// Draws over `target` and returns what egui asks of the window.
@@ -69,6 +72,10 @@ pub fn draw(
     let mut output = context.run_ui(input, |ui| {
         let context = ui.ctx();
         draw_names(context, contents.camera, contents.names);
+        if let Some(hud) = contents.hud {
+            let painter = context.layer_painter(egui::LayerId::background());
+            hud::draw(&painter, context.content_rect(), hud);
+        }
         if !contents.status.is_empty() {
             egui::Area::new(egui::Id::unique("status"))
                 .fixed_pos((8.0, 8.0))

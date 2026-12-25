@@ -314,6 +314,12 @@ impl Builder<'_> {
         self.cell(pos) == Cell::Outside || self.has_shape(pos, Shape::Cube)
     }
 
+    /// Whether nothing can be seen through any of the blocks around this one, corners too.
+    fn is_buried(&self, pos: IVec3) -> bool {
+        let range = || -1..=1;
+        range().all(|y| range().all(|z| range().all(|x| self.is_opaque(pos + IVec3::new(x, y, z)))))
+    }
+
     /// Whether this leaves no room for the rounded edge of a block next to it.
     fn is_full(&self, pos: IVec3) -> bool {
         self.is_opaque(pos) || self.has_shape(pos, Shape::Pane)
@@ -366,6 +372,11 @@ impl Builder<'_> {
     }
 
     fn add_cube(&mut self, pos: IVec3, look: u16) {
+        // Most blocks are deep in the ground, and this is much faster than going through their
+        // sides.
+        if self.is_buried(pos) {
+            return;
+        }
         for side in 0..CUBE.len() {
             self.add_side(pos, look, side);
         }
