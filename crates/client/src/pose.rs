@@ -55,6 +55,30 @@ const EASE: f32 = 0.055;
 /// Longest time between two frames that counts, so that nothing jumps after a pause.
 const MAX_STEP: Duration = Duration::from_millis(100);
 
+/// How someone stands. Everyone does it a little differently.
+#[derive(Clone, Copy, Debug)]
+pub struct Stance {
+    /// Which leg carries more of the body, from -1 for the left one to 1 for the right one.
+    weight: f32,
+    /// How much the left and the right arm are bent, from 0 to 1.
+    arms: [f32; 2],
+    /// Where the head is turned to, from -1 for left to 1 for right.
+    turn: f32,
+}
+
+impl Stance {
+    pub fn new(bearing: [u8; 4]) -> Self {
+        let [weight, left, right, turn] = bearing.map(|number| f32::from(number) / 255.0);
+        let weight = weight * 2.0 - 1.0;
+        Self {
+            // Nobody stands evenly on both legs, which would look stiff.
+            weight: (0.5 + 0.5 * weight.abs()).copysign(weight),
+            arms: [left, right],
+            turn: turn * 2.0 - 1.0,
+        }
+    }
+}
+
 /// A player's movement over time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Walk {
@@ -111,8 +135,8 @@ impl Walk {
         self.phase = (self.phase + steps * (1.0 - 0.8 * self.air)).fract();
     }
 
-    /// `bearing` makes people stand a little differently, from -1 to 1.
-    pub fn bones(&self, bearing: f32) -> Bones {
+    pub fn bones(&self, stance: &Stance) -> Bones {
+        let weight = stance.weight;
         let speed = self.velocity.length();
         let gait = Gait::at(speed);
         // Shorter than 1 when almost standing, so that turning back does not jump.
@@ -127,24 +151,25 @@ impl Walk {
         // Lowest while a foot carries the body.
         let bob = -0.022 * pace * around(2.0 * (self.phase - gait.ground / 2.0));
         let shift = Vec3::new(
-            0.020 * bearing * still
+            0.032 * weight * still
                 - 0.012 * walking * ground * around(self.phase - gait.ground / 2.0),
-            (bob - 0.018 * pace - 0.004) * ground - 0.02 * self.air,
+            (bob - 0.018 * pace - 0.004) * ground - 0.003 * still - 0.02 * self.air,
             0.0,
         );
         let swing = around(self.phase) * pace * ground;
         let hips = Quat::from_rotation_y(-self.twist - 0.10 * swing)
-            * Quat::from_rotation_z(-0.045 * bearing * still);
+            * Quat::from_rotation_z(0.050 * weight * still);
         let hips = joint(Vec3::Y * HIP.y, Vec3::Y * HIP.y + shift, hips);
         // Leans to where it goes.
         let lean = Vec3::new(-direction.y, 0.0, -direction.x) * (0.09 * pace * ground)
             - Vec3::X * 0.05 * self.air;
         let chest = Quat::from_scaled_axis(lean)
             * Quat::from_rotation_y(-0.30 * self.twist + 0.13 * swing)
-            * Quat::from_rotation_z(0.035 * bearing * still);
+            * Quat::from_rotation_z(-0.030 * weight * still);
         let chest = joint(WAIST, hips.transform_point3(WAIST), chest);
         let head = Quat::from_rotation_x(-0.02 - 0.03 * pace)
-            * Quat::from_rotation_z(-0.06 * bearing * still);
+            * Quat::from_rotation_y(-0.24 * stance.turn * still)
+            * Quat::from_rotation_z(0.03 * weight * still);
         let head = joint(NECK, chest.transform_point3(NECK), head);
 
         let mut bones = [Affine3A::IDENTITY; BONES];
@@ -164,13 +189,13 @@ impl Walk {
             let stand = turned * (on_side(BALL) * Vec3::new(1.0 - 0.45 * pace, 1.0, 1.0));
             let along = Vec3::new(direction.x, 0.0, -direction.y) * step.along * walking * ground;
             let hang = turned * Vec3::new(0.0, 0.10 + 0.05 * side, 0.07 * side) * self.air;
-            // One foot is a little ahead while standing.
-            let ahead = Vec3::NEG_Z * 0.035 * bearing * side * still;
+            // The foot with less weight is a little ahead while standing.
+            let ahead = Vec3::Z * 0.045 * weight * side * still;
             let ball = stand + along + hang + ahead + Vec3::Y * step.up * walking * ground;
             // The foot rolls the other way when walking back.
             let forward = (turned.inverse() * Vec3::new(direction.x, 0.0, -direction.y)).z;
             let pitch = step.pitch * -forward * walking * ground - 0.45 * self.air;
-            let out = 0.13 + 0.06 * bearing * side;
+            let out = 0.15 - 0.10 * weight * side;
             let toe_out = -side * out * (1.0 - 0.8 * walking);
             let foot = turned * Quat::from_rotation_y(toe_out) * Quat::from_rotation_x(pitch);
             let ankle = ball + foot * (on_side(ANKLE) - on_side(BALL));
@@ -202,20 +227,21 @@ impl Walk {
             set(shin_bone, joint(on_side(KNEE), knee, shin));
             set(foot_bone, joint(on_side(ANKLE), ankle, foot));
 
+            let bent = stance.arms[usize::from(side > 0.0)];
             // Each arm swings with the leg of the other side. Less when walking sideways.
             let with = direction.y * (0.4 + 0.6 * pace) * walking * ground;
             let forward = around(phase + 0.5 - 0.03) * with;
-            let swing = 0.47 * forward - 0.14 * pace * ground + 0.05 * bearing * side * still;
-            let away = 0.02 + 0.05 * pace + 0.30 * self.air;
+            let swing = 0.47 * forward - 0.14 * pace * ground - (0.06 + 0.05 * bent) * still;
+            let away = 0.02 + 0.03 * still + 0.05 * pace + 0.30 * self.air;
             let arm = chest_rotation(&chest)
                 * Quat::from_rotation_z(side * away)
                 * Quat::from_rotation_x(swing + 0.15 * self.air);
             let bend = 0.20
-                + 0.12 * bearing * side * still
+                + (0.13 + 0.30 * bent) * still
                 + ground * pace * 0.62
                 + 0.16 * forward.max(-0.6)
                 + 0.45 * self.air;
-            let inward = Quat::from_rotation_y(side * (0.12 + 0.25 * pace));
+            let inward = Quat::from_rotation_y(side * (0.12 + 0.15 * still + 0.25 * pace));
             let shoulder = chest.transform_point3(on_side(SHOULDER));
             let upper = joint(on_side(SHOULDER), shoulder, arm);
             let elbow = upper.transform_point3(on_side(ELBOW));
@@ -371,7 +397,13 @@ fn basis(up: Vec3, forward: Vec3) -> Mat3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::people::PEOPLE;
 
+    const STANCE: Stance = Stance {
+        weight: 0.8,
+        arms: [0.9, 0.2],
+        turn: 1.0,
+    };
     const FRAME: Duration = Duration::from_millis(10);
 
     /// Someone who moves over level ground and looks north.
@@ -397,7 +429,7 @@ mod tests {
             self.now += FRAME;
             self.feet += velocity * FRAME.as_secs_f32();
             self.walk.advance(self.now, self.feet, 0.0, false);
-            self.walk.bones(0.5)
+            self.walk.bones(&STANCE)
         }
 
         /// Where the balls of both feet are in the world.
@@ -414,7 +446,7 @@ mod tests {
         let hand = Vec3::new(0.2, 0.75, 0.0);
         let left = |place: Vec3| place * Vec3::new(-1.0, 1.0, 1.0);
         let ends = [
-            (Bone::Head, Vec3::Y * 1.8),
+            (Bone::Head, Vec3::new(0.0, 1.7, -0.1)),
             (Bone::LeftForearm, left(hand)),
             (Bone::RightForearm, hand),
             (Bone::LeftThigh, left(KNEE)),
@@ -463,14 +495,40 @@ mod tests {
     }
 
     #[test]
+    fn everyone_stands_differently_with_both_feet_on_the_ground() {
+        let mut poses: Vec<Bones> = Vec::new();
+        for number in 0..100 {
+            let name = format!("Name {number}");
+            let stance = Stance::new(PEOPLE.look_of(&name).bearing);
+            let walker = Walker::new();
+            let bones = walker.walk.bones(&stance);
+            for ball in walker.balls(&bones) {
+                assert!(ball.y.abs() < 0.002, "{name}: {ball}");
+            }
+            let place = |bone: Bone, place: Vec3| bones[bone as usize].transform_point3(place);
+            for (arm, side) in [(Bone::LeftForearm, -1.0), (Bone::RightForearm, 1.0)] {
+                let [elbow, wrist] = [ELBOW, Vec3::new(ELBOW.x, 0.86, ELBOW.z)]
+                    .map(|at| place(arm, at * Vec3::new(side, 1.0, 1.0)));
+                // The elbow is bent, so the hand is a little in front of it.
+                assert!(wrist.z < elbow.z - 0.01, "{name}");
+            }
+            poses.push(bones);
+        }
+        // Two people can happen to stand alike, but hardly ever do.
+        let pairs = poses.iter().zip(poses.iter().skip(1));
+        let alike = pairs.filter(|(a, b)| difference(a, b) < 0.02).count();
+        assert!(alike <= 5, "{alike}");
+    }
+
+    #[test]
     fn people_settle_within_a_moment_of_stopping() {
         let mut walker = Walker::new();
-        let standing = walker.walk.bones(0.5);
+        let standing = walker.walk.bones(&STANCE);
         for frames in 60..90 {
             for _ in 0..frames {
                 walker.go(Vec3::NEG_Z * 4.5);
             }
-            let mut bones = walker.walk.bones(0.5);
+            let mut bones = walker.walk.bones(&STANCE);
             assert!(difference(&bones, &standing) > 0.1);
             for _ in 0..25 {
                 bones = walker.go(Vec3::ZERO);
@@ -510,7 +568,7 @@ mod tests {
 
     #[test]
     fn arms_swing_against_the_legs() {
-        let bones = Walk::striding(0.0).bones(0.0);
+        let bones = Walk::striding(0.0).bones(&STANCE);
         let ahead = |bone: Bone, place: Vec3| -bones[bone as usize].transform_point3(place).z;
         let right = Vec3::new(0.2, 0.8, 0.0);
         let left = right * Vec3::new(-1.0, 1.0, 1.0);

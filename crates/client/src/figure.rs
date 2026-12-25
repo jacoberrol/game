@@ -5,7 +5,7 @@ use glam::{Quat, Vec3, Vec4};
 
 use crate::body::{HEAD, HEIGHT};
 use crate::people::Look;
-use crate::pose::{BONES, Bones, Walk};
+use crate::pose::{BONES, Bones, Stance, Walk};
 
 /// How far hands, feet and long coats reach from the middle at most, in blocks.
 pub const REACH: f32 = 0.7;
@@ -31,11 +31,12 @@ impl Figure {
     /// `yaw` is in radians, growing to the right.
     pub fn new(look: Look, feet: Vec3, yaw: f32, walk: &Walk) -> Self {
         let turn = glam::Affine3A::from_quat(Quat::from_rotation_y(-yaw));
-        let bearing = f32::from(look.bearing) / 127.5 - 1.0;
         Self {
             feet,
             look,
-            bones: walk.bones(bearing).map(|bone| turn * bone),
+            bones: walk
+                .bones(&Stance::new(look.bearing))
+                .map(|bone| turn * bone),
         }
     }
 

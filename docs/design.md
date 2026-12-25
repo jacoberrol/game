@@ -53,6 +53,8 @@ Not in the first version: combat, monsters, hunger, death, farming, sound, mobil
 - A look follows from the name, so someone always looks the same. Among twenty people, hardly
   ever do two have the same top color, hair and extra.
 - Legs and arms swing as fast as someone walks, and settle within a moment of stopping.
+- People stand at ease: elbows a little bent, and more weight on one leg. How exactly, and where
+  the head turns, follows from the name too.
 - NPC traders will be made from the same parts, so they belong to the same world.
 
 ## Resources and deposits

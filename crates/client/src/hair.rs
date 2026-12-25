@@ -4,7 +4,7 @@ use std::f32::consts::PI;
 
 use glam::Vec3;
 
-use crate::body::{Builder, HEAD, Paint, Pattern, Ring, hanging, head, head_at, step};
+use crate::body::{Builder, HEAD, Paint, Pattern, Ring, hanging, head, head_at, step, tube};
 use crate::people::{ExtraKind, Garment, HairStyle, Look};
 
 /// The lower edge of hair from the front to the back: how far around, and the height, both as
@@ -252,33 +252,64 @@ fn add_hair(builder: &mut Builder, look: &Look, hat: bool) {
         }
         HairStyle::Locs => {
             shell(builder, size, &strands, over(HAIRLINE), |d| {
-                thick(0.012, &|_| 0.0, d)
+                thick(0.010, &|_| 0.0, d)
             });
-            const COUNT: u16 = 18;
-            for index in 0..COUNT {
-                let part = (f32::from(index) + 0.5) / f32::from(COUNT) * 2.0 - 1.0;
-                // From one temple around the back to the other.
-                let turn = PI - part * 0.60 * PI;
-                let level = if index % 2 == 0 { 0.94 } else { 0.72 };
-                let on_head = |up: f32, away: f32| {
-                    let out = (1.0 - up * up).sqrt();
-                    let d = Vec3::new(turn.sin() * out, up, -turn.cos() * out);
-                    head_at(d) + d * away
-                };
-                // Shorter towards the front.
-                let end = 1.460 + 0.055 * part * part + 0.025 * (f32::from(index) * 2.3).sin();
-                let low = on_head(-0.10, 0.026);
-                let thin = if hat { 0.010 } else { 0.017 };
-                let ring = |at: Vec3, radius: f32| [at.x, at.y, at.z, radius, radius, radius];
-                let path: [Ring; 5] = [
-                    ring(low.with_y(end), 0.012),
-                    ring(low.with_y((low.y + end) / 2.0), 0.017),
-                    ring(low, 0.017),
-                    ring(on_head(0.42, 0.012), thin),
-                    ring(on_head(level, 0.006), thin),
-                ];
-                builder.tube([14, 8], &strands, head, (&path, [0.01, 0.01], 1.0));
-            }
+            add_locs(builder, look, hat);
+        }
+    }
+}
+
+/// Thick strands that fall from a parting to both sides and the back, in two layers.
+fn add_locs(builder: &mut Builder, look: &Look, hat: bool) {
+    const RADIUS: f32 = 0.022;
+    let paint = Paint::new(look.hair_color, Pattern::Locs);
+    // For each layer: how many on each side, how far from the head they fall, and how much
+    // light gets there.
+    for (layer, count, away, open) in [(0.0, 5_u8, 0.000, 0.0), (1.0, 6, 0.024, 1.0)] {
+        for index in 0..2 * count {
+            let side = if index < count { -1.0 } else { 1.0 };
+            let part = (f32::from(index % count) + 0.5) / f32::from(count);
+            // Any number that differs between neighbors.
+            let uneven = (f32::from(index) * 2.3 + layer).sin();
+            let turn = PI * (0.32 + 0.68 * part) + 0.03 * uneven;
+            let toward = |up: f32| {
+                let out = (1.0 - up * up).sqrt();
+                Vec3::new(side * turn.sin() * out, up, -turn.cos() * out)
+            };
+            let on_head = |d: Vec3, away: f32| below_top(head_at(d) + d * away);
+
+            let edge = height_of(HAT_EDGE, turn / PI);
+            let (above, thin) = if hat { (0.004, 0.009) } else { (0.012, RADIUS) };
+            let root = Vec3::new(side * 0.13, 0.85, -0.50 + 1.0 * part).normalize();
+            let shoulder = toward(if hat { edge + 0.10 } else { 0.30 });
+            let brow = shoulder.lerp(root, 0.5).normalize();
+            let low = on_head(toward(if hat { edge - 0.16 } else { -0.10 }), away);
+            let out = Vec3::new(low.x, 0.0, low.z).normalize() * 0.014 * part;
+            let end = 1.490 - 0.075 * part + 0.040 * uneven - 0.005 * layer;
+            let ring = |at: Vec3, radius: f32| [at.x, at.y, at.z, radius, radius, radius];
+            let path: [Ring; 6] = [
+                ring((low + out).with_y(end), RADIUS),
+                ring((low + out * 0.7).with_y((low.y + end) / 2.0), RADIUS),
+                ring(low, RADIUS),
+                ring(on_head(shoulder, above), thin),
+                ring(on_head(brow, above), thin),
+                ring(on_head(root, 0.004), thin),
+            ];
+            let strand = tube(&path, [0.022, 0.010], 1.0);
+            let paint = Paint { open, ..paint };
+            builder.surface([18, 12], &paint, hanging, |along, turn| {
+                let (place, around) = strand(along, turn);
+                let middle = (place + strand(along, turn + 0.5).0) / 2.0;
+                let from_head = (middle - HEAD) * Vec3::new(1.0, step(1.60, 1.70, middle.y), 1.0);
+                // How much this side faces away from the head. The ink is in between strands.
+                let facing = (place - middle)
+                    .normalize_or_zero()
+                    .dot(from_head.normalize());
+                (
+                    below_top(place),
+                    Vec3::new(around, place.y + uneven, facing),
+                )
+            });
         }
     }
 }

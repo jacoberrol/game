@@ -45,8 +45,8 @@ pub struct Look {
     pub extra: Option<Garment<ExtraKind>>,
     pub trousers: Color,
     pub boots: Color,
-    /// Any number, for small differences in how people stand.
-    pub bearing: u8,
+    /// Any numbers, for small differences in how people stand.
+    pub bearing: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
@@ -142,7 +142,7 @@ impl People {
             },
             trousers: random.pick(&self.trousers),
             boots: random.pick(&self.boots),
-            bearing: (random.next() * 256.0) as u8,
+            bearing: std::array::from_fn(|_| (random.next() * 256.0) as u8),
         }
     }
 }

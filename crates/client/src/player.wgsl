@@ -121,6 +121,7 @@ const COILS = 12u;
 const SLEEVE = 13u;
 const TWEED = 14u;
 const COLLAR = 15u;
+const LOCS = 16u;
 
 // The color of the paint, and how much ink is on it.
 fn paint(input: VertexOutput, pixel: f32) -> vec4f {
@@ -256,6 +257,14 @@ fn paint(input: VertexOutput, pixel: f32) -> vec4f {
             let arc = abs(length(to) - 0.22) * 0.030;
             let is_arc = step(to.x * (random.x - 0.5) + to.y * 0.5, 0.05) * step(0.35, random.y);
             return vec4f(color, 0.75 * line(arc, 0.0013, pixel) * is_arc);
+        }
+        case LOCS: {
+            // Ink where a strand meets the next one, and short marks where it is wound.
+            let groove = smoothstep(0.0, 0.15, p.z) * smoothstep(0.52, 0.42, p.z);
+            let inside = 1.0 - 0.35 * smoothstep(0.42, 0.0, p.z);
+            let wound = abs(fract((p.y + p.x * 0.5) / 0.034) - 0.5) * 0.034;
+            let mark = line(wound, 0.0010, pixel) * smoothstep(0.92, 0.75, p.z);
+            return vec4f(color * inside, max(0.85 * groove, 0.5 * mark));
         }
         case SLEEVE: {
             // Folds inside the elbow, and the seam of the cuff.

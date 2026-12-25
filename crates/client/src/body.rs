@@ -55,6 +55,7 @@ pub enum Pattern {
     Sleeve,
     Tweed,
     Collar,
+    Locs,
 }
 
 #[derive(Clone, Copy)]
@@ -677,7 +678,7 @@ mod tests {
 
     use super::*;
     use crate::people::PEOPLE;
-    use crate::pose::{Bones, Walk};
+    use crate::pose::{Bones, Stance, Walk};
 
     /// People who together have every part with every other one.
     fn everyone() -> impl Iterator<Item = Look> {
@@ -706,7 +707,7 @@ mod tests {
         let side = movement.width() as f32 / 2.0;
         for look in everyone() {
             let (corners, _) = mesh(&look, 0.5);
-            let (low, high) = bounds(&corners, &Walk::default().bones(0.0));
+            let (low, high) = bounds(&corners, &Walk::default().bones(&Stance::new(look.bearing)));
             assert!(
                 low.y > -0.01 && high.y <= HEIGHT + 0.001,
                 "{look:?} {low} {high}"
@@ -724,7 +725,7 @@ mod tests {
             let feet: Vec<_> = (corners.into_iter())
                 .filter(|corner| corner.position.y < 0.05)
                 .collect();
-            let (low, high) = bounds(&feet, &Walk::default().bones(0.0));
+            let (low, high) = bounds(&feet, &Walk::default().bones(&Stance::new(look.bearing)));
             // North, where someone with a yaw of 0 looks.
             assert!(-low.z > 1.5 * high.z, "{low} {high}");
         }
@@ -735,7 +736,7 @@ mod tests {
         for look in everyone().take(30) {
             let (corners, _) = mesh(&look, 0.5);
             for step in 0..20 {
-                let bones = Walk::striding(step as f32 / 20.0).bones(1.0);
+                let bones = Walk::striding(step as f32 / 20.0).bones(&Stance::new(look.bearing));
                 let (low, high) = bounds(&corners, &bones);
                 let out = low.abs().max(high.abs()).with_y(0.0).max_element();
                 assert!(out <= 0.45, "{step} {low} {high}");
