@@ -1,5 +1,5 @@
-//! Makes the sound effects in code: soft knocks, filtered noise and small grains, like things
-//! made of wood and paper.
+//! Makes the sound effects in code from filtered noise and small grains, like things made of wood
+//! and paper. Nothing has a clear pitch, because repeated notes sound like a marimba.
 
 use std::error::Error;
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -91,6 +91,7 @@ impl Sound {
         let mut canvas = Canvas {
             samples: Vec::new(),
             tune,
+            ring: 1.0,
             random,
         };
         match self {
@@ -100,27 +101,32 @@ impl Sound {
                 // It touches, then settles.
                 canvas.touch(material, 0.0, 0.88, 1.0);
                 canvas.touch(material, 0.055, 0.97, 0.35);
-                canvas.thump(0.0, 170.0, 0.035, 0.25);
+                if material == Material::Earth {
+                    canvas.thump(0.0, 170.0, 0.035, 0.25);
+                } else {
+                    canvas.noise(0.0, 0.004, 0.02, [110.0, 420.0], 0.25);
+                }
             }
             Self::Step(material) => canvas.step(material),
             Self::PickUp => {
-                // Two small wooden bars, the second one higher, and a rustle of paper.
-                canvas.bar(0.0, 523.0, 0.04, 0.7);
-                canvas.bar(0.075, 784.0, 0.055, 0.8);
-                canvas.noise(0.0, 0.02, 0.04, [900.0, 3500.0], 0.25);
+                // A soft pop that opens upwards, and a rustle of paper.
+                canvas.noise(0.0, 0.012, 0.012, [280.0, 1000.0], 0.7);
+                canvas.noise(0.035, 0.012, 0.014, [600.0, 2100.0], 0.8);
+                canvas.grains(0.04, 0.1, 8, [1500.0, 4200.0], 0.004, 0.4);
             }
             Self::Jump => {
                 canvas.noise(0.0, 0.035, 0.035, [250.0, 900.0], 0.8);
                 canvas.noise(0.03, 0.04, 0.04, [600.0, 2200.0], 0.45);
             }
             Self::Land => {
-                canvas.thump(0.0, 140.0, 0.045, 0.6);
+                canvas.noise(0.0, 0.006, 0.035, [100.0, 380.0], 0.6);
                 canvas.noise(0.0, 0.006, 0.045, [220.0, 1100.0], 0.9);
                 canvas.noise(0.03, 0.02, 0.05, [500.0, 2000.0], 0.2);
             }
             Self::Choose => {
-                canvas.bar(0.0, 740.0, 0.016, 0.6);
-                canvas.noise(0.0, 0.002, 0.008, [1200.0, 4000.0], 0.25);
+                canvas.noise(0.0, 0.0015, 0.005, [1100.0, 3600.0], 0.6);
+                canvas.noise(0.0, 0.002, 0.007, [350.0, 1100.0], 0.5);
+                canvas.grains(0.008, 0.02, 3, [1500.0, 4000.0], 0.002, 0.4);
             }
         }
         finish(canvas.samples, self.level())
@@ -132,6 +138,8 @@ struct Canvas<'a> {
     samples: Vec<f32>,
     /// All frequencies are multiplied by this.
     tune: f32,
+    /// How long metal and glass ring, where 1 is freely.
+    ring: f32,
     random: &'a mut Random,
 }
 
@@ -147,55 +155,49 @@ impl Canvas<'_> {
                 self.grains(at + 0.01, 0.07, 10, [800.0, 2600.0], 0.005, 0.55 * gain);
             }
             Material::Stone => {
-                let modes = [
-                    (610.0, 0.020, 0.6),
-                    (1130.0, 0.016, 0.7),
-                    (1870.0, 0.010, 0.4),
-                ];
-                self.knock(at, 0.0008, &modes, gain);
-                self.noise(at, 0.001, 0.009, [900.0, 3800.0], 0.9 * gain);
-                self.grains(at + 0.012, 0.05, 5, [1500.0, 4500.0], 0.003, 0.25 * gain);
+                // Two rough faces touch more than once.
+                self.body(
+                    at,
+                    0.005,
+                    &[(650.0, 0.8), (1250.0, 0.8), (2300.0, 0.6)],
+                    gain,
+                );
+                let again = at + self.between([0.006, 0.014]);
+                self.body(again, 0.004, &[(900.0, 0.8), (1800.0, 0.8)], 0.5 * gain);
+                self.noise(at, 0.002, 0.012, [180.0, 600.0], 0.45 * gain);
+                self.grains(at + 0.008, 0.07, 12, [1200.0, 4200.0], 0.003, 0.55 * gain);
             }
             Material::Wood => {
-                let modes = [
-                    (310.0, 0.045, 0.6),
-                    (585.0, 0.038, 0.6),
-                    (1090.0, 0.022, 0.45),
-                    (1910.0, 0.012, 0.25),
-                ];
-                self.knock(at, 0.0015, &modes, gain);
-                self.noise(at, 0.002, 0.012, [500.0, 2600.0], 0.55 * gain);
+                self.body(
+                    at,
+                    0.014,
+                    &[(270.0, 1.0), (460.0, 0.8), (980.0, 0.35)],
+                    gain,
+                );
+                self.noise(at, 0.002, 0.007, [400.0, 2200.0], 0.5 * gain);
+                self.grains(at + 0.004, 0.05, 6, [900.0, 3000.0], 0.002, 0.5 * gain);
             }
             Material::Metal => {
-                let modes = [
-                    (392.0, 0.13, 0.5),
-                    (397.0, 0.16, 0.3),
-                    (1015.0, 0.15, 0.45),
-                    (1022.0, 0.11, 0.25),
-                    (1790.0, 0.08, 0.25),
-                    (2870.0, 0.045, 0.14),
-                ];
-                self.knock(at, 0.002, &modes, gain);
-                self.noise(at, 0.002, 0.01, [500.0, 3000.0], 0.35 * gain);
+                self.body(
+                    at,
+                    0.007,
+                    &[(620.0, 0.8), (1500.0, 0.8), (2900.0, 0.5)],
+                    gain,
+                );
+                self.partials(at, 70, [480.0, 5200.0], 0.065, 1.0 * gain);
             }
             Material::Glass => {
-                let modes = [
-                    (1720.0, 0.050, 0.5),
-                    (2890.0, 0.060, 0.45),
-                    (2908.0, 0.045, 0.25),
-                    (4430.0, 0.030, 0.2),
-                ];
-                self.knock(at, 0.0012, &modes, gain);
-                self.noise(at, 0.001, 0.006, [1500.0, 6000.0], 0.4 * gain);
+                self.body(at, 0.003, &[(2300.0, 0.7), (4300.0, 0.8)], 0.8 * gain);
+                self.partials(at, 60, [1900.0, 7500.0], 0.035, 1.0 * gain);
             }
             Material::Cloth => {
-                self.thump(at, 140.0, 0.025, 0.2 * gain);
-                self.noise(at, 0.014, 0.035, [180.0, 800.0], gain);
-                self.noise(at + 0.01, 0.02, 0.03, [900.0, 2400.0], 0.3 * gain);
+                self.noise(at, 0.016, 0.03, [110.0, 480.0], gain);
+                self.noise(at + 0.02, 0.035, 0.03, [1000.0, 3200.0], 0.3 * gain);
+                self.grains(at + 0.02, 0.1, 5, [1000.0, 3000.0], 0.01, 0.2 * gain);
             }
             Material::Leaves => {
-                self.noise(at, 0.01, 0.03, [1400.0, 5000.0], 0.35 * gain);
-                self.grains(at, 0.11, 22, [1700.0, 5500.0], 0.004, 0.8 * gain);
+                self.noise(at, 0.012, 0.025, [1000.0, 3600.0], 0.13 * gain);
+                self.grains(at, 0.13, 10, [1300.0, 5500.0], 0.003, gain);
             }
         }
         self.tune = tune;
@@ -210,38 +212,43 @@ impl Canvas<'_> {
                 self.grains(0.03, 0.24, 40, [600.0, 2600.0], 0.006, 0.7);
             }
             Material::Stone => {
-                self.thump(0.0, 140.0, 0.04, 0.6);
-                self.noise(0.005, 0.01, 0.07, [350.0, 2200.0], 0.6);
-                self.tumble(material, 5, 0.26, [0.9, 1.6], 0.45);
-                self.grains(0.03, 0.26, 26, [900.0, 3800.0], 0.005, 0.4);
+                self.noise(0.0, 0.005, 0.03, [120.0, 450.0], 0.6);
+                self.noise(0.005, 0.01, 0.06, [350.0, 2200.0], 0.5);
+                self.tumble(material, 6, 0.26, [0.8, 1.5], 0.6);
+                self.grains(0.03, 0.26, 30, [900.0, 3800.0], 0.005, 0.5);
             }
             Material::Wood => {
-                // A short crack of fibres, then two pieces that fall.
-                self.grains(0.0, 0.05, 12, [700.0, 3200.0], 0.003, 0.7);
-                self.tumble(material, 3, 0.2, [1.1, 1.7], 0.5);
+                // A short crack of fibres, then pieces that fall.
+                self.grains(0.0, 0.08, 18, [700.0, 3200.0], 0.003, 0.8);
+                self.noise(0.0, 0.004, 0.03, [180.0, 900.0], 0.5);
+                self.tumble(material, 4, 0.22, [0.9, 1.6], 0.55);
             }
             Material::Metal => {
-                self.thump(0.0, 150.0, 0.05, 0.5);
-                self.tumble(material, 3, 0.22, [1.1, 1.5], 0.4);
+                self.noise(0.0, 0.005, 0.03, [130.0, 600.0], 0.5);
+                self.ring = 0.6;
+                self.tumble(material, 4, 0.22, [0.8, 1.5], 0.55);
             }
             Material::Glass => {
                 self.noise(0.0, 0.003, 0.03, [1500.0, 5500.0], 0.4);
-                self.tumble(material, 11, 0.3, [0.8, 1.5], 0.42);
+                self.ring = 0.7;
+                self.tumble(material, 12, 0.3, [0.7, 1.4], 0.5);
             }
             Material::Cloth => {
                 // It tears softly, then drops.
-                self.grains(0.01, 0.12, 40, [500.0, 2300.0], 0.004, 0.35);
-                self.noise(0.1, 0.03, 0.06, [130.0, 700.0], 0.8);
+                self.grains(0.01, 0.12, 40, [800.0, 2800.0], 0.005, 0.45);
+                self.noise(0.1, 0.03, 0.05, [110.0, 500.0], 0.8);
             }
             Material::Leaves => {
-                self.noise(0.02, 0.05, 0.09, [1300.0, 4500.0], 0.4);
-                self.grains(0.02, 0.32, 60, [1400.0, 5500.0], 0.005, 0.8);
+                self.noise(0.02, 0.05, 0.07, [900.0, 3400.0], 0.14);
+                self.grains(0.02, 0.32, 26, [1200.0, 5500.0], 0.0035, 1.0);
             }
         }
     }
 
     /// A foot in a soft shoe: the heel, then the ball of the foot.
     fn step(&mut self, material: Material) {
+        // The shoe dampens what it touches.
+        self.ring = 0.3;
         self.noise(0.0, 0.007, 0.018, [170.0, 650.0], 0.3);
         self.touch(material, 0.0, 0.8, 0.55);
         let ball = self.between([0.06, 0.075]);
@@ -249,7 +256,7 @@ impl Canvas<'_> {
         match material {
             Material::Earth => self.grains(0.02, 0.11, 14, [600.0, 2600.0], 0.005, 0.35),
             Material::Stone => self.noise(0.03, 0.02, 0.025, [900.0, 2800.0], 0.16),
-            Material::Leaves => self.grains(0.02, 0.15, 24, [1600.0, 5200.0], 0.004, 0.4),
+            Material::Leaves => self.grains(0.02, 0.15, 8, [1300.0, 5200.0], 0.003, 0.5),
             _ => {}
         }
     }
@@ -268,26 +275,30 @@ impl Canvas<'_> {
         }
     }
 
-    /// A small wooden bar, like on a xylophone.
-    fn bar(&mut self, at: f32, pitch: f32, decay: f32, gain: f32) {
-        let modes = [
-            (pitch, decay, 0.8),
-            (pitch * 2.02, decay * 0.4, 0.3),
-            (pitch * 3.93, decay * 0.2, 0.2),
-        ];
-        self.knock(at, 0.002, &modes, gain);
-        self.noise(at, 0.002, 0.007, [500.0, 2800.0], 0.6 * gain);
+    /// The body of a firm thing: a burst of noise that it dampens strongly. Each resonance has its
+    /// frequency and share, and is too broad to be heard as a note.
+    fn body(&mut self, at: f32, decay: f32, resonances: &[(f32, f32)], gain: f32) {
+        for &(middle, share) in resonances {
+            let middle = middle * self.between([0.85, 1.18]);
+            let decay = decay * self.between([0.8, 1.25]);
+            let band = [middle * 0.72, middle * 1.4];
+            self.noise(at, 0.0012, decay, band, share * gain);
+        }
     }
 
-    /// Tones that die away, each with its frequency, the time until it is down to a third, and
-    /// its share. They start softly within `attack`.
-    fn knock(&mut self, at: f32, attack: f32, modes: &[(f32, f32, f32)], gain: f32) {
-        for &(frequency, decay, share) in modes {
-            let frequency = frequency * self.tune * self.between([0.985, 1.015]);
-            let share = share * gain * self.between([0.75, 1.25]);
+    /// The short ring of metal or glass: many weak tones at random, so that none stands out.
+    fn partials(&mut self, at: f32, count: u32, band: [f32; 2], decay: f32, gain: f32) {
+        let [low, high] = band.map(|edge| edge * self.tune);
+        for part in 0..count {
+            // Spread over the whole band, but unevenly.
+            let place = (part as f32 + self.random.next()) / count as f32;
+            let frequency = low * (high / low).powf(place);
+            let decay = decay * self.ring * self.between([0.6, 1.3]) * (1.3 - 0.7 * place);
+            let share = gain * self.between([0.4, 1.0]) * (2.0 / count as f32).sqrt();
+            let phase = TAU * self.random.next();
             self.add(at, decay * 8.0, |time| {
-                let swell = 1.0 - (-time / attack).exp();
-                share * swell * (-time / decay).exp() * (TAU * frequency * time).sin()
+                let swell = 1.0 - (-time / 0.0012).exp();
+                share * swell * (-time / decay).exp() * (TAU * frequency * time + phase).sin()
             });
         }
     }
