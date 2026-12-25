@@ -752,6 +752,39 @@ mod tests {
         poses
     }
 
+    /// The first moments after someone walks another way or stops, for changes at several
+    /// moments of a step.
+    fn changes(stance: &Stance) -> Vec<(String, Bones)> {
+        const FRAME: Duration = Duration::from_nanos(16_666_667);
+        let [stop, right, forward] = [Vec3::ZERO, Vec3::X, Vec3::NEG_Z].map(|way| way * 4.5);
+        let mut poses = Vec::new();
+        for (from, to) in [
+            (right, -right),
+            (-right, right),
+            (forward, -forward),
+            (-forward, forward),
+            (forward, right),
+            (right, stop),
+            (stop, right),
+        ] {
+            for change in (30..62).step_by(4) {
+                let mut walk = Walk::default();
+                let mut now = Instant::now();
+                let mut feet = Vec3::ZERO;
+                for frame in 0..=change + 13 {
+                    walk.advance(now, feet, 0.0, false);
+                    now += FRAME;
+                    feet += if frame < change { from } else { to } / 60.0;
+                    if frame > change && (frame - change) % 2 == 1 {
+                        let what = format!("{from} to {to} at {change}, frame {frame}");
+                        poses.push((what, walk.bones(stance)));
+                    }
+                }
+            }
+        }
+        poses
+    }
+
     #[test]
     fn the_body_stays_inside_the_clothes() {
         let mut kinds = Vec::new();
@@ -761,8 +794,13 @@ mod tests {
             }
             kinds.push(look.top.kind);
             let cut = Cut::of(look.top.kind);
-            let poses = poses(&Stance::new(look.bearing));
-            for detail in [0.5, 1.0] {
+            let stance = Stance::new(look.bearing);
+            // The fine shape has far more triangles, so it is only checked in fewer poses.
+            for (detail, poses) in [
+                (0.5, changes(&stance)),
+                (0.5, poses(&stance)),
+                (1.0, poses(&stance)),
+            ] {
                 let (corners, indices) = mesh(&look, detail);
                 let triangles = |is_part: &dyn Fn(&Corner) -> bool| -> Vec<[&Corner; 3]> {
                     (indices.as_chunks().0.iter())
@@ -781,7 +819,8 @@ mod tests {
                 });
                 // Right at the hem, legs may show.
                 let body = triangles(&|corner| {
-                    corner.pattern == Pattern::Trousers as u32 && corner.position.y > cut.hem + 0.05
+                    corner.pattern == Pattern::Trousers as u32
+                        && corner.position.y > cut.hem + 0.015
                 });
                 assert!(!top.is_empty() && !body.is_empty());
                 for (what, bones) in &poses {
