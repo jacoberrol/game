@@ -1,0 +1,208 @@
+//! How each kind of block looks, worked out from the catalog.
+
+use bytemuck::{Pod, Zeroable};
+use game_core::catalog::{Catalog, Color, ItemNumbers, Look, MAX_COLORS, Pattern, Sprinkle};
+use game_core::movement::Spaces;
+use game_core::random::Random;
+use game_core::slope::Role;
+
+use crate::mesh::{BlockLook, Chance, Looks, Shape};
+
+/// How the shader paints a kind of block. All colors are linear.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct Material {
+    colors: [LinearColor; MAX_COLORS],
+    lumps: LinearColor,
+    flowers: [LinearColor; MAX_COLORS],
+    autumn: [LinearColor; MAX_COLORS],
+    /// The number of the [`Pattern`]. The others are not used.
+    pattern: [u32; 4],
+}
+
+/// Red, green and blue. The last number is not used.
+type LinearColor = [f32; 4];
+
+/// How each block number looks. The first is for numbers without an item ID, and an item
+/// without look data gets a plain look that depends on its ID. After them come the undersides of
+/// slopes.
+pub fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Looks, Vec<Material>) {
+    let unknown = std::iter::once((None, ""));
+    let entries = unknown.chain((numbers.entries()).map(|(number, id)| (Some(number), id)));
+    let known = 1 + numbers.entries().count();
+    let mut insides = Vec::new();
+    let looks = entries.map(|(number, id)| {
+        let block = catalog.item(id).and_then(|item| item.block.as_ref());
+        let mut look = block
+            .and_then(|block| block.look.clone())
+            .unwrap_or_default();
+        if look.colors.is_empty() {
+            look.colors = colors_from_id(id).to_vec();
+        }
+        let (mut shape, material) = look_of(&look);
+        shape.light = catalog.item(id).and_then(|item| item.light).unwrap_or(0);
+        shape.role = spaces.role(number);
+        if let Some(slopes) = block.and_then(|block| block.slopes.as_ref()) {
+            shape.inside = (known + insides.len()) as u16;
+            insides.push(look_of(&slopes.inside));
+        }
+        (shape, material)
+    });
+    let looks: Vec<_> = looks.collect();
+    let (looks, materials) = looks.into_iter().chain(insides).unzip();
+    (Looks(looks), materials)
+}
+
+/// What the mesh and what the shader need for a look.
+pub fn look_of(look: &Look) -> (BlockLook, Material) {
+    (block_look(look), material(look))
+}
+
+fn block_look(look: &Look) -> BlockLook {
+    let chance = |sprinkle: &Option<Sprinkle>| {
+        sprinkle.as_ref().map_or(Chance::default(), |s| Chance {
+            part: s.chance,
+            colors: s.colors.len() as u8,
+        })
+    };
+    BlockLook {
+        shape: match look.pattern {
+            Pattern::Leaves => Shape::Clump,
+            Pattern::Plant => Shape::Plant,
+            Pattern::Glass => Shape::Pane,
+            Pattern::Door => Shape::Door,
+            Pattern::Ladder => Shape::Ladder,
+            _ => Shape::Cube,
+        },
+        rounding: look.rounding,
+        lumps: look.lumps.as_ref().map_or(0, |lumps| lumps.count),
+        tufts: look.tufts,
+        flowers: chance(&look.flowers),
+        autumn: chance(&look.autumn),
+        light: 0,
+        role: Role::Solid,
+        inside: 0,
+    }
+}
+
+fn material(look: &Look) -> Material {
+    let all = |colors: &[Color]| {
+        std::array::from_fn(|index| colors.get(index).copied().map_or([0.0; 4], to_linear))
+    };
+    let sprinkled = |sprinkle: &Option<Sprinkle>| all(sprinkle.as_ref().map_or(&[], |s| &s.colors));
+    let mut colors = all(&look.colors);
+    let main = colors[0];
+    // The second color is mostly for what is light, and the third for what is dark.
+    if look.colors.len() < 2 {
+        colors[1] = main.map(|channel| channel + 0.25 * (1.0 - channel));
+    }
+    if look.colors.len() < 3 {
+        colors[2] = main.map(|channel| channel * 0.6);
+    }
+    Material {
+        colors,
+        lumps: (look.lumps.as_ref()).map_or([0.0; 4], |lumps| to_linear(lumps.color)),
+        flowers: sprinkled(&look.flowers),
+        autumn: sprinkled(&look.autumn),
+        pattern: [look.pattern as u32, 0, 0, 0],
+    }
+}
+
+/// Three colors that are always the same for an ID, and most likely unlike those of others.
+pub fn colors_from_id(id: &str) -> [Color; MAX_COLORS] {
+    let mut random = Random::from_text(id);
+    let mut random = || random.fraction();
+    let color = |hue: f32, saturation: f32, brightness: f32| {
+        Color([0.0, 4.0, 2.0].map(|offset| {
+            let strength = ((hue * 6.0 + offset) % 6.0 - 3.0).abs() - 1.0;
+            let channel = brightness * (1.0 - saturation * (1.0 - strength.clamp(0.0, 1.0)));
+            (channel * 255.0) as u8
+        }))
+    };
+    let (hue, dots) = (random(), random());
+    let saturation = 0.2 + 0.3 * random();
+    let brightness = 0.6 + 0.2 * random();
+    [
+        color(hue, saturation, brightness),
+        color(hue, saturation * 0.8, brightness + 0.1),
+        color(dots, 0.5, 0.45),
+    ]
+}
+
+pub fn to_linear(Color(channels): Color) -> LinearColor {
+    let [r, g, b] = channels.map(|channel| {
+        let channel = f32::from(channel) / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    [r, g, b, 1.0]
+}
+
+#[cfg(test)]
+pub mod tests {
+    use game_core::catalog::Item;
+
+    use super::*;
+
+    pub const ITEMS: &str = include_str!("../../../data/items.toml");
+    pub const RECIPES: &str = include_str!("../../../data/recipes.toml");
+
+    #[test]
+    fn everything_in_the_catalog_looks_different() {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut entries = vec![(1, "gone".to_owned())];
+        entries.extend((2..).zip(catalog.items().iter().map(|item| item.id.clone())));
+        let numbers = ItemNumbers::from_entries(entries).unwrap();
+
+        let (looks, materials) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
+
+        let has_slopes = |item: &&Item| item.block.as_ref().is_some_and(|b| b.slopes.is_some());
+        let undersides = catalog.items().iter().filter(has_slopes).count();
+        assert_eq!(looks.0.len(), catalog.items().len() + 2 + undersides);
+        assert_eq!(materials.len(), looks.0.len());
+        for (index, material) in materials.iter().enumerate() {
+            for other in &materials[..index] {
+                // By any of the colors that show on the sides.
+                let colors = |m: &Material| [m.colors[0], m.colors[1], m.colors[2], m.lumps];
+                let difference = (colors(material).as_flattened().iter())
+                    .zip(colors(other).as_flattened())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(difference > 0.05, "{index}: {material:?} {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_shine_as_far_as_their_number_says() {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog).unwrap();
+        let (looks, _) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
+        for (number, id) in numbers.entries() {
+            let light = catalog.item(id).and_then(|item| item.light);
+            assert_eq!(looks.light(number), light.unwrap_or(0), "{id}");
+        }
+        assert!(numbers.entries().any(|(number, _)| looks.light(number) > 0));
+        assert_eq!(looks.light(game_core::catalog::AIR), 0);
+    }
+
+    #[test]
+    fn a_block_without_look_data_keeps_its_colors() {
+        assert_eq!(colors_from_id("mud"), colors_from_id("mud"));
+        assert_ne!(colors_from_id("mud"), colors_from_id("mug"));
+    }
+
+    #[test]
+    fn missing_colors_come_from_the_first() {
+        let look = Look {
+            colors: vec![Color([100; 3])],
+            ..Look::default()
+        };
+        let [main, light, dark] = material(&look).colors;
+        assert!(dark[0] < main[0] && main[0] < light[0]);
+    }
+}

@@ -11,6 +11,7 @@ use game_core::clock::Clock as WorldClock;
 use game_core::inventory::{Inventory, InventoryError};
 use game_core::movement::{self, Input, Settings, Spaces};
 use game_core::position::BlockPos;
+use game_draw::{Figure, Material, PEOPLE, Terrain, VIEW_DISTANCE, is_in_air, on_slope};
 use game_proto::input::Action;
 use game_proto::{
     BlockPosition, CloseStorage, Craft, Flight, MoveItems, Place, TurnDoor, client_message,
@@ -19,17 +20,12 @@ use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
 
-use crate::figure::Figure;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
 use crate::noise::{self, Noise, Noises};
 use crate::notices::{Notices, Refusal};
-use crate::people::PEOPLE;
 use crate::players::Players;
-use crate::pose::{is_in_air, on_slope};
 use crate::prediction::{Clock, Prediction};
 use crate::server_clock::ServerClock;
-use crate::terrain::{Terrain, VIEW_DISTANCE};
-use crate::world::Material;
 
 pub struct Session {
     url: String,
@@ -646,6 +642,7 @@ mod tests {
     use game_core::chunk::Chunk;
     use game_core::position::LocalPos;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+    use game_draw::Camera;
     use game_proto::{
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
         ServerMessage, Welcome, server_message,
@@ -660,7 +657,6 @@ mod tests {
 
     use super::*;
     use crate::bar::Bar;
-    use crate::camera::Camera;
     use crate::icons::Icons;
     use crate::menu::Menu;
     use crate::menu::tests::Page;

@@ -1103,19 +1103,18 @@ dependencies = [
 name = "game-client"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "clap",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "futures-util",
  "game-core",
+ "game-draw",
  "game-proto",
  "game-server",
  "glam",
  "kira",
  "png",
- "pollster",
  "prost",
  "rcgen",
  "rusqlite",
@@ -1135,6 +1134,19 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "toml",
+]
+
+[[package]]
+name = "game-draw"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "game-core",
+ "glam",
+ "pollster",
+ "serde",
+ "toml",
+ "wgpu",
 ]
 
 [[package]]

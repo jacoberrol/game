@@ -22,7 +22,7 @@ trousers = ["#46536b", "#a58f6d", "#5d5a58", "#6b5342", "#7c8791", "#3a3f4b"]
 # The part of the people who wear one of the extras below.
 extra_chance = 0.6
 
-# Every style can have every color. The styles are shapes in `crates/client/src/hair.rs`.
+# Every style can have every color. The styles are shapes in `crates/draw/src/hair.rs`.
 [hair]
 styles = [
   "crop",

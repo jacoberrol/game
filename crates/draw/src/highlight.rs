@@ -47,7 +47,7 @@ impl Vertex {
 }
 
 /// The block that the player looks at, as triangles.
-pub struct Highlight(pub Vec<Vertex>);
+pub struct Highlight(pub(crate) Vec<Vertex>);
 
 impl Highlight {
     /// For the block at `pos`, which is dug by this part.

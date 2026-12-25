@@ -59,7 +59,7 @@ impl Camera {
     }
 
     /// The size of a pixel in blocks for each block of distance, in an image of this height.
-    pub fn pixel_size(height: u32) -> f32 {
+    pub(crate) fn pixel_size(height: u32) -> f32 {
         2.0 * (VERTICAL_FOV / 2.0).tan() / height as f32
     }
 }

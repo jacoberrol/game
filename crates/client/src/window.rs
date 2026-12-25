@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use game_core::movement::{Flight, Input};
 use game_core::position::BlockPos;
+use game_draw::{Camera, Daylight, Gpu, Highlight, Scene};
 use game_proto::TurnDoor;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -21,15 +22,11 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::audio::Audio;
 use crate::bar::{Bar, BarFile};
-use crate::camera::Camera;
-use crate::highlight::Highlight;
 use crate::hud::Hud;
 use crate::icons::Icons;
-use crate::light::Daylight;
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Change, Page, PageKeys};
-use crate::render::{Gpu, Scene};
 use crate::session::{Game, Hands, Session, StorageUse};
 use crate::solo::Solo;
 use crate::sound::Sound;

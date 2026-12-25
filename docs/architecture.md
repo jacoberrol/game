@@ -26,10 +26,18 @@ data/                blocks, recipes, world generation, clock, people, economy n
 crates/core/         chunks, world generation, movement, clock, recipes, economy; no I/O
 crates/proto/        generated protocol code
 crates/server/       simulation loop, network, SQLite
-crates/client/       window, rendering, input, UI
+crates/draw/         blocks, light, sky, plants, people and pictures of items, with their shaders
+crates/client/       window, input, session, UI, sound
 crates/bot/          headless client for tests and load
 docs/                these documents
 ```
+
+- Rules that more than one crate needs go in `core`.
+- What makes the world look as it does goes in `draw`. It depends only on `core` of our crates, and
+  knows nothing of sessions, inventories, pages or messages. The client tells it what to show: the
+  blocks, the camera, the time and the people. The start of its `lib.rs` lists all that it offers.
+- Everything else that a player sees or does goes in `client`: it talks to the server, decides
+  what is shown, and draws the pages, the bar and the names over the picture with `egui`.
 
 ## Items and recipes
 
@@ -378,7 +386,7 @@ only as a hash.
   It also has a part in the empty place below, which is still air for everything but movement and
   looks.
   `slope.rs` in `crates/core` works it out, for movement and for what players point at on both
-  sides, and `slopes.rs` in the client draws the same shape with sharp edges. Players are boxes that
+  sides, and `slopes.rs` in `crates/draw` draws the same shape with sharp edges. Players are boxes that
   stand on the highest place under them. On a slope, people are drawn a little lower, so that
   their feet touch it.
 - Leaves that touch are drawn as one mass. The outer sides of their blocks bend towards a smooth
@@ -387,8 +395,8 @@ only as a hash.
   Within about 6 m, a slight tint and faint lines show the blocks.
 - There are no textures or model files. The shader paints each pattern from the position in
   the world and the item's colors.
-- Doors and ladders are put together from boards in `joinery.rs`. Of two doors of the same kind
-  side by side, the right one is mirrored.
+- Doors and ladders are put together from boards in `crates/draw/src/joinery.rs`. Of two doors
+  of the same kind side by side, the right one is mirrored.
 - Columns have three levels of detail, by distance from the player: nearer than 24 m, nearer
   than 80 m, and beyond. They change 8 m later than that in either direction, so that a column
   does not switch back and forth. The old mesh is drawn until the new one is ready.
@@ -403,13 +411,13 @@ only as a hash.
 - Light has flat steps, with pen strokes in the shade. The direction of the sun and the colors
   of light, shade and sky are one value, `Daylight`, given to every frame. The
   colors depend on the height of the sun, and are mixed from a few sets in
-  `crates/client/src/light.rs`.
+  `crates/draw/src/light.rs`.
 - The light of the sun and its shadows fade out as it reaches the horizon. While it is down,
   there are no shadow maps, and soft light from above still shows the shape of things. Dusk lasts
   until the sun is 16 degrees below the horizon, which it never is at midsummer.
 - Light of blocks takes the shortest way through what is not solid, also around corners, and
   loses 1 for each block. Leaves count as 3; glass, plants, ladders and open doors as nothing. The strongest light
-  counts. It is worked out on the threads that build meshes, in `crates/client/src/glow.rs`, and
+  counts. It is worked out on the threads that build meshes, in `crates/draw/src/glow.rs`, and
   only lifts what is darker, so by day it hardly shows. There are no shadow maps for it.
 - For the graphics card, this light is kept in cubes of 16 blocks, and only for cubes that some
   light reaches. Pages with room for 1024 cubes, 12 MB each, are added when needed and never

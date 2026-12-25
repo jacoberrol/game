@@ -5,10 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
+use game_draw::Walk;
 use glam::Vec3;
 
 use crate::network::OtherPlayer;
-use crate::pose::Walk;
 
 /// How far in the past to show others. Updates come every 100 ms, and some a little late.
 const DELAY: Duration = Duration::from_millis(150);

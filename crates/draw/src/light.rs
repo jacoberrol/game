@@ -25,11 +25,11 @@ const SHADOW_BLUR: f32 = 1.0;
 #[derive(Clone, Copy, Debug)]
 pub struct Daylight {
     /// To the sun, with a length of 1. Below the horizon at night.
-    pub direction: Vec3,
+    pub(crate) direction: Vec3,
     /// How strong the light of the sun is, from 0 to 1. It fades out as the sun comes to the
     /// horizon, and with it the shadows and all else that depends on where the sun is.
-    pub direct: f32,
-    pub colors: Colors,
+    pub(crate) direct: f32,
+    pub(crate) colors: Colors,
 }
 
 /// What the height of the sun decides. All colors are linear.
@@ -185,7 +185,7 @@ const NIGHT: Colors = Colors {
 
 impl Daylight {
     /// `sun` is the direction to it, with a length of 1.
-    pub fn new(sun: Vec3) -> Self {
+    pub(crate) fn new(sun: Vec3) -> Self {
         /// The sun has its full strength from this height, in degrees.
         const FULL: f32 = 3.0;
         let height = sun.y.clamp(-1.0, 1.0).asin().to_degrees();

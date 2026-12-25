@@ -6,8 +6,7 @@ use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::path::Path;
 
 use game_core::catalog::Material;
-
-use crate::random::Random;
+use game_core::random::Random;
 
 /// Samples per second.
 pub const RATE: u32 = 48_000;
@@ -89,7 +88,7 @@ impl Sound {
 
     /// Makes the sound. It differs a little each time.
     pub fn make(self, random: &mut Random) -> Vec<f32> {
-        let vary = random.next() - 0.5;
+        let vary = random.fraction() - 0.5;
         self.make_at(vary, random)
     }
 
@@ -308,7 +307,7 @@ impl Canvas<'_> {
     /// Pieces that touch the ground, one after another and ever softer.
     fn tumble(&mut self, material: Material, count: u32, over: f32, pitches: [f32; 2], gain: f32) {
         for piece in 0..count {
-            let part = (piece as f32 + 0.3 + 0.7 * self.random.next()) / count as f32;
+            let part = (piece as f32 + 0.3 + 0.7 * self.random.fraction()) / count as f32;
             let pitch = self.between(pitches);
             self.touch(
                 material,
@@ -322,7 +321,7 @@ impl Canvas<'_> {
     /// Pieces that differ in loudness and timing only, so that they do not play a tune.
     fn scatter(&mut self, material: Material, count: u32, over: f32, gain: f32) {
         for piece in 0..count {
-            let part = (piece as f32 + self.random.next()) / count as f32;
+            let part = (piece as f32 + self.random.fraction()) / count as f32;
             let gain = gain * (1.0 - 0.7 * part) * self.between([0.3, 1.0]);
             self.touch(material, 0.025 + over * part, 1.0, gain);
         }
@@ -347,11 +346,11 @@ impl Canvas<'_> {
         let gain = gain * (2.0 / count as f32).sqrt();
         for part in 0..count {
             // Spread over the whole band, but unevenly.
-            let place = (part as f32 + same.next()) / count as f32;
+            let place = (part as f32 + same.fraction()) / count as f32;
             let frequency = low * (high / low).powf(place);
-            let decay = decay * (0.9 + 0.2 * same.next()) * (1.15 - 0.3 * place);
-            let share = gain * (0.6 + 0.4 * same.next());
-            let phase = TAU * same.next();
+            let decay = decay * (0.9 + 0.2 * same.fraction()) * (1.15 - 0.3 * place);
+            let share = gain * (0.6 + 0.4 * same.fraction());
+            let phase = TAU * same.fraction();
             self.add(at, decay * 8.0, |time| {
                 let swell = 1.0 - (-time / 0.0012).exp();
                 share * swell * (-time / decay).exp() * (TAU * frequency * time + phase).sin()
@@ -367,11 +366,11 @@ impl Canvas<'_> {
         const HIGHEST: f32 = 1900.0;
         let mut same = Random::from_text("plate");
         for part in 0..COUNT {
-            let place = (part as f32 + same.next()) / COUNT as f32;
+            let place = (part as f32 + same.fraction()) / COUNT as f32;
             let frequency = LOWEST * (HIGHEST / LOWEST).powf(place);
             let decay = decay * (LOWEST / frequency).powf(0.5);
-            let share = RING_GAIN * (0.7 + 0.3 * same.next()) * (2.0 / COUNT as f32).sqrt();
-            let phase = TAU * same.next();
+            let share = RING_GAIN * (0.7 + 0.3 * same.fraction()) * (2.0 / COUNT as f32).sqrt();
+            let phase = TAU * same.fraction();
             self.add(0.0, decay * 8.0, |time| {
                 let swell = 1.0 - (-time / 0.003).exp();
                 share * swell * (-time / decay).exp() * (TAU * frequency * time + phase).sin()
@@ -391,7 +390,7 @@ impl Canvas<'_> {
 
     /// Noise between two frequencies that swells within `attack` and dies away.
     fn noise(&mut self, at: f32, attack: f32, decay: f32, band: [f32; 2], gain: f32) {
-        let noise = Random::from_text(&self.random.next().to_string());
+        let noise = Random::from_text(&self.random.fraction().to_string());
         self.burst(noise, at, attack, decay, band, gain);
     }
 
@@ -415,7 +414,7 @@ impl Canvas<'_> {
         // As loud for a narrow band as for a wide one.
         let gain = gain * 0.5 * (RATE_F / 2.0 / (high - low)).sqrt();
         self.add(at, attack + decay * 8.0, |time| {
-            let white = noise.next() * 2.0 - 1.0;
+            let white = noise.fraction() * 2.0 - 1.0;
             let swell = if time < attack {
                 0.5 - 0.5 * (PI * time / attack).cos()
             } else {
@@ -446,7 +445,7 @@ impl Canvas<'_> {
     /// Many tiny noises, close together at first and then ever fewer and softer.
     fn grains(&mut self, at: f32, over: f32, count: u32, band: [f32; 2], decay: f32, gain: f32) {
         for _ in 0..count {
-            let part = self.random.next().powf(1.6);
+            let part = self.random.fraction().powf(1.6);
             let middle = self.between(band);
             let decay = decay * self.between([0.5, 1.5]);
             let gain = gain * (1.0 - 0.8 * part) * self.between([0.3, 1.0]);
@@ -467,7 +466,7 @@ impl Canvas<'_> {
     }
 
     fn between(&mut self, [low, high]: [f32; 2]) -> f32 {
-        low + (high - low) * self.random.next()
+        low + (high - low) * self.random.fraction()
     }
 }
 
@@ -588,7 +587,7 @@ impl Demo {
     fn play(&mut self, at: f32, sound: Sound) {
         let sound = sound.make(&mut self.random);
         // Loudness varies by up to 1.5 dB each way.
-        let volume = 10_f32.powf((self.random.next() - 0.5) * 3.0 / 20.0);
+        let volume = 10_f32.powf((self.random.fraction() - 0.5) * 3.0 / 20.0);
         let start = (at * RATE_F) as usize;
         let end = start + sound.len();
         self.samples.resize(self.samples.len().max(end), 0.0);
@@ -611,7 +610,7 @@ impl Demo {
 fn actions(material: Material) -> [(&'static str, Vec<f32>); 3] {
     let mut walking = Demo::new("walking");
     for step in 0..10 {
-        let uneven = 0.02 * walking.random.next();
+        let uneven = 0.02 * walking.random.fraction();
         walking.play(step as f32 * STEP_TIME + uneven, Sound::Step(material));
     }
     let mut digging = Demo::new("digging");
@@ -790,7 +789,7 @@ pub mod tests {
             let pitches = (0..12).map(|number| {
                 let random = || Random::from_text(&format!("{number}"));
                 let mut same = random();
-                same.next();
+                same.fraction();
                 brightness(&sound.make(&mut random())) / brightness(&sound.make_at(0.0, &mut same))
             });
             let (low, high) = pitches.fold((1.0_f32, 1.0_f32), |(low, high), pitch| {

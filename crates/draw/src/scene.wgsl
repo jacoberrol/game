@@ -1,7 +1,7 @@
 // Draws blocks. Each has a pattern that is worked out here from its place in the world, so
 // there are no textures.
 
-// The same as `Material` in `world.rs`.
+// The same as `Material` in `looks.rs`.
 struct Material {
     // The three main colors, the color of lumps, three of flowers and three of autumn.
     colors: array<vec4f, 10>,
