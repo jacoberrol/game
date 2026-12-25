@@ -1,89 +1,210 @@
-//! The items that a player can choose from, in places that number keys and the wheel choose.
+//! The items that a player can place quickly, in places that number keys and the wheel choose.
+
+use std::collections::BTreeSet;
+use std::env::var_os;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use game_core::catalog::{Catalog, Item};
 use game_core::inventory::Inventory;
 
-/// How many places are shown at once, one for each number key.
-pub const PLACES: usize = 9;
+use crate::random;
 
-/// Items keep their place while the player has any, so that the keys for them stay the same.
-#[derive(Default)]
+/// How many places there are, one for each number key.
+pub const PLACES: usize = 10;
+
+/// The player decides what is in each place. An item stays there when it runs out.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bar {
-    /// Item IDs.
-    items: Vec<Option<String>>,
+    /// Item IDs, each at most once.
+    places: [Option<String>; PLACES],
+    /// Every item that the player had while using this bar. Only a new one gets a place by itself.
+    known: BTreeSet<String>,
     chosen: usize,
 }
 
-/// Whether the bar has a place for an item.
-fn belongs(item: &Item) -> bool {
+/// Whether an item can be in the bar.
+pub fn belongs(item: &Item) -> bool {
     item.block.is_some()
 }
 
 impl Bar {
-    /// Follows what the player carries. New items get the first free places.
+    /// Follows what the player carries. New kinds of items get the first free places.
     pub fn update(&mut self, catalog: &Catalog, inventory: &Inventory) {
-        let has = |id: &str| inventory.count(id) > 0;
-        for place in &mut self.items {
-            place.take_if(|id| !has(id));
+        for place in &mut self.places {
+            place.take_if(|id| !catalog.item(id).is_some_and(belongs));
         }
-        for item in catalog.items() {
-            let is_there = self.items.iter().flatten().any(|id| *id == item.id);
-            if is_there || !belongs(item) || !has(&item.id) {
-                continue;
-            }
-            let id = Some(item.id.clone());
-            match self.items.iter_mut().find(|place| place.is_none()) {
-                Some(place) => *place = id,
-                None => self.items.push(id),
+        let mut new: Vec<_> = (catalog.items().iter())
+            .filter(|item| belongs(item) && inventory.count(&item.id) > 0)
+            .filter(|item| !self.known.contains(&item.id))
+            .map(|item| &item.id)
+            .collect();
+        if inventory.is_endless() {
+            // There are too many for the bar, and players build with what is made for that.
+            let is_made =
+                |id: &str| (catalog.recipes().iter()).any(|recipe| recipe.output.item == id);
+            new.sort_by_key(|id| !is_made(id));
+        }
+        for id in new {
+            self.known.insert(id.clone());
+            if self.place_of(id).is_none()
+                && let Some(place) = self.places.iter_mut().find(|place| place.is_none())
+            {
+                *place = Some(id.clone());
             }
         }
+    }
+
+    /// The items in all places.
+    pub fn places(&self) -> impl Iterator<Item = Option<&str>> {
+        self.places.iter().map(Option::as_deref)
+    }
+
+    /// Which place is chosen.
+    pub fn chosen(&self) -> usize {
+        self.chosen
     }
 
     /// The chosen item, unless its place is empty.
     pub fn item(&self) -> Option<&str> {
-        self.items.get(self.chosen)?.as_deref()
+        self.places[self.chosen].as_deref()
     }
 
-    /// The items in the places that are shown, and which of them is chosen.
-    pub fn shown(&self) -> ([Option<&str>; PLACES], usize) {
-        let first = self.first();
-        let item = |place: usize| self.items.get(first + place)?.as_deref();
-        (std::array::from_fn(item), self.chosen - first)
+    /// Where an item is.
+    pub fn place_of(&self, item: &str) -> Option<usize> {
+        self.places().position(|id| id == Some(item))
     }
 
-    /// Chooses one of the places that are shown. Returns whether that is another one.
+    /// Chooses a place. Returns whether that is another one.
     pub fn choose(&mut self, place: usize) -> bool {
-        let before = self.chosen;
-        self.chosen = self.first() + place.min(PLACES - 1);
+        let before = std::mem::replace(&mut self.chosen, place.min(PLACES - 1));
         self.chosen != before
     }
 
-    /// Goes on by some places, and from the last to the first. With many items, this also
-    /// changes which are shown. Returns whether that is another place.
+    /// Goes on by some places, and from the last to the first. Returns whether that is another
+    /// place.
     pub fn go_on(&mut self, places: i32) -> bool {
-        let before = self.chosen;
-        let used = self.items.iter().rposition(Option::is_some);
-        let count = (used.map_or(1, |last| last + 1)).next_multiple_of(PLACES);
-        self.chosen = (self.chosen as i32 + places).rem_euclid(count as i32) as usize;
-        self.chosen != before
+        let place = (self.chosen as i32 + places).rem_euclid(PLACES as i32);
+        self.choose(place as usize)
     }
 
-    fn first(&self) -> usize {
-        self.chosen / PLACES * PLACES
+    /// Puts an item in a place. If it is in another one, the two are swapped.
+    pub fn put(&mut self, place: usize, item: String) {
+        match self.place_of(&item) {
+            Some(other) => self.swap(place, other),
+            None => self.places[place] = Some(item),
+        }
     }
+
+    pub fn swap(&mut self, place: usize, other: usize) {
+        self.places.swap(place, other);
+    }
+
+    pub fn empty(&mut self, place: usize) {
+        self.places[place] = None;
+    }
+
+    /// One line for each place, and then one for each known item.
+    fn text(&self) -> String {
+        let places = self.places().map(Option::unwrap_or_default);
+        let lines = places.chain(self.known.iter().map(String::as_str));
+        lines.map(|line| format!("{line}\n")).collect()
+    }
+
+    /// Reads [`text`](Self::text), or returns `None` if it is something else.
+    fn parse(text: &str) -> Option<Self> {
+        let mut bar = Self::default();
+        let mut lines = text.strip_suffix('\n')?.split('\n');
+        for place in 0..PLACES {
+            let id = lines.next()?;
+            if !id.is_empty() {
+                if bar.place_of(id).is_some() {
+                    return None;
+                }
+                bar.places[place] = Some(id.to_owned());
+            }
+        }
+        bar.known = lines.map(str::to_owned).collect();
+        Some(bar)
+    }
+}
+
+/// Keeps a bar in a file of the client, because it is only a convenience for this player.
+pub struct BarFile {
+    /// `None` if nothing is kept.
+    path: Option<PathBuf>,
+    /// What is in the file, as far as is known.
+    saved: Bar,
+}
+
+impl BarFile {
+    /// Reads the file. Without one, or if it is broken, the bar is new.
+    pub fn open(path: Option<PathBuf>) -> (Self, Bar) {
+        let text = path.as_ref().and_then(|path| fs::read_to_string(path).ok());
+        let bar = text.and_then(|text| Bar::parse(&text)).unwrap_or_default();
+        let saved = bar.clone();
+        (Self { path, saved }, bar)
+    }
+
+    /// Writes the bar if something was put in other places.
+    pub fn follow(&mut self, bar: &Bar) {
+        let is_same = bar.places == self.saved.places && bar.known == self.saved.known;
+        if is_same {
+            return;
+        }
+        // Also if it fails, so that it is not tried again and again.
+        self.saved = bar.clone();
+        if let Some(path) = &self.path
+            && let Err(error) = write(path, &bar.text())
+        {
+            eprintln!("cannot remember the bar: {error}");
+        }
+    }
+}
+
+/// Replaces the file at once, so that it is never half written.
+fn write(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let new = path.with_extension("new");
+    fs::write(&new, text)?;
+    fs::rename(new, path)
+}
+
+/// The file for the bar of a player in a world, which can be any text that names it. `None` if the
+/// system does not say where programs keep their data.
+pub fn path(world: &str, player: &str) -> Option<PathBuf> {
+    let home = || var_os("HOME").map(PathBuf::from);
+    let folder = if cfg!(target_os = "macos") {
+        home()?.join("Library/Application Support")
+    } else if cfg!(windows) {
+        var_os("APPDATA")?.into()
+    } else {
+        let folder = var_os("XDG_DATA_HOME").map(PathBuf::from);
+        folder.or_else(|| Some(home()?.join(".local/share")))?
+    };
+    let name = random::hash(&format!("{world}\n{player}"));
+    Some(
+        folder
+            .join("game-client/bars")
+            .join(format!("{name:016x}.txt")),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Blocks `b0` to `b11`, and a tool.
+    /// Blocks `b0` to `b11`, of which the last can be made, and a tool.
     fn catalog() -> Catalog {
         let item = |id: &str| {
             format!("[[item]]\nid = \"{id}\"\nname = \"{id}\"\ncategory = \"\"\ntexture = \"\"\n")
         };
         let blocks = (0..12).map(|n| item(&format!("b{n}")) + "block.solid = true\n");
-        Catalog::parse(&(item("tool") + &blocks.collect::<String>()), "recipe = []").unwrap()
+        let items = item("tool") + "raw = true\n" + &blocks.collect::<String>();
+        let recipe = "[[recipe]]\noutput = { item = \"b11\", count = 1 }\ninputs = { tool = 1 }\n";
+        Catalog::parse(&items, recipe).unwrap()
     }
 
     fn update(bar: &mut Bar, items: &[&str]) {
@@ -91,47 +212,125 @@ mod tests {
         bar.update(&catalog(), &Inventory::with_items(100, items).unwrap());
     }
 
-    #[test]
-    fn items_that_can_be_placed_keep_their_places() {
-        let mut bar = Bar::default();
-        assert_eq!(bar.item(), None);
-        update(&mut bar, &["b1", "tool", "b3"]);
-        assert_eq!(bar.shown().0[..3], [Some("b1"), Some("b3"), None]);
-
-        update(&mut bar, &["b3"]);
-        assert_eq!(bar.shown().0[..3], [None, Some("b3"), None]);
-        assert_eq!(bar.item(), None);
-
-        update(&mut bar, &["b0", "b2", "b3"]);
-        assert_eq!(bar.shown().0[..3], [Some("b0"), Some("b3"), Some("b2")]);
-        assert_eq!(bar.item(), Some("b0"));
+    /// The items in the places, with `-` for an empty one, up to the last that is not.
+    fn shown(bar: &Bar) -> String {
+        let places: Vec<_> = bar.places().map(|id| id.unwrap_or("-")).collect();
+        places.join(" ").trim_end_matches([' ', '-']).to_owned()
     }
 
     #[test]
-    fn keys_and_the_wheel_choose() {
+    fn new_items_get_a_free_place_and_everything_else_stays() {
         let mut bar = Bar::default();
-        assert!(bar.go_on(-1));
-        assert_eq!(bar.shown().1, 8);
-        // The same place again.
-        assert!(!bar.go_on(0));
-        assert!(!bar.choose(8));
+        update(&mut bar, &["b1", "tool", "b3"]);
+        assert_eq!(shown(&bar), "b1 b3");
+        assert_eq!(bar.item(), Some("b1"));
 
-        let ids: Vec<_> = (0..12).map(|n| format!("b{n}")).collect();
+        // What ran out keeps its place.
+        update(&mut bar, &["b3"]);
+        update(&mut bar, &["b0", "b3"]);
+        assert_eq!(shown(&bar), "b1 b3 b0");
+
+        // What the player took out does not come back, also not after it ran out.
+        bar.empty(1);
+        update(&mut bar, &["b3"]);
+        update(&mut bar, &[]);
+        update(&mut bar, &["b3"]);
+        assert_eq!(shown(&bar), "b1 - b0");
+        update(&mut bar, &["b2", "b3"]);
+        assert_eq!(shown(&bar), "b1 b2 b0");
+
+        let all: Vec<_> = (0..12).map(|n| format!("b{n}")).collect();
         update(
             &mut bar,
-            &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            &all.iter().map(String::as_str).collect::<Vec<_>>(),
         );
-        bar.go_on(1);
-        assert_eq!(bar.item(), Some("b9"));
-        assert_eq!(
-            bar.shown().0[..4],
-            [Some("b9"), Some("b10"), Some("b11"), None]
+        assert_eq!(shown(&bar), "b1 b2 b0 b4 b5 b6 b7 b8 b9 b10");
+        // There was no place for it at the time, and the player can still put it there.
+        bar.empty(4);
+        update(&mut bar, &["b11"]);
+        assert_eq!(shown(&bar), "b1 b2 b0 b4 - b6 b7 b8 b9 b10");
+    }
+
+    #[test]
+    fn with_everything_the_bar_starts_with_what_can_be_made() {
+        let mut bar = Bar::default();
+        bar.update(&catalog(), &Inventory::endless(&catalog()));
+        assert_eq!(shown(&bar), "b11 b0 b1 b2 b3 b4 b5 b6 b7 b8");
+    }
+
+    #[test]
+    fn an_item_is_put_swapped_and_taken_out() {
+        let mut bar = Bar::default();
+        update(&mut bar, &["b1", "b2", "b3"]);
+        bar.put(1, "b5".to_owned());
+        assert_eq!(shown(&bar), "b1 b5 b3");
+        // It is only in one place, and what was there is not lost.
+        bar.put(0, "b3".to_owned());
+        assert_eq!(shown(&bar), "b3 b5 b1");
+        bar.put(9, "b3".to_owned());
+        assert_eq!(shown(&bar), "- b5 b1 - - - - - - b3");
+        bar.swap(1, 2);
+        bar.put(2, "b5".to_owned());
+        assert_eq!(shown(&bar), "- b1 b5 - - - - - - b3");
+    }
+
+    #[test]
+    fn keys_and_the_wheel_choose_one_of_ten_places() {
+        let mut bar = Bar::default();
+        update(&mut bar, &["b1", "b2"]);
+        assert!(bar.go_on(-1));
+        assert_eq!((bar.chosen(), bar.item()), (9, None));
+        // The same place again.
+        assert!(!bar.go_on(0) && !bar.choose(9) && !bar.go_on(20));
+        assert!(bar.go_on(2));
+        assert_eq!(bar.item(), Some("b2"));
+    }
+
+    #[test]
+    fn the_bar_is_the_same_after_opening_it_again() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let path = folder.path().join("new folder/bar.txt");
+        let open = || BarFile::open(Some(path.clone()));
+        let (mut file, mut bar) = open();
+        assert_eq!(bar, Bar::default());
+        update(&mut bar, &["b1", "b2", "b3"]);
+        bar.swap(0, 7);
+        bar.empty(1);
+        file.follow(&bar);
+
+        let (_, mut again) = open();
+        assert_eq!(again, bar);
+        // It also knows what was taken out.
+        update(&mut again, &["b1", "b2", "b3"]);
+        assert_eq!(again, bar);
+
+        let text = fs::read_to_string(&path).unwrap();
+        let twice = text.replacen("\n\n", "\nb3\n", 1);
+        for broken in ["", "b1\n", &text[..8], &twice, "\u{0}\u{1}"] {
+            fs::write(&path, broken).unwrap();
+            assert_eq!(open().1, Bar::default(), "{broken:?}");
+        }
+        // Items that are gone or cannot be placed leave free places.
+        fs::write(
+            &path,
+            text.replacen("\n\n", "\ntool\n", 1)
+                .replacen("\n\n", "\ngone\n", 1),
+        )
+        .unwrap();
+        let (_, mut bar) = open();
+        assert_ne!(bar, Bar::default());
+        update(&mut bar, &["b4"]);
+        assert!(
+            bar.places()
+                .all(|id| id != Some("tool") && id != Some("gone"))
         );
-        assert!(bar.choose(2));
-        assert_eq!(bar.item(), Some("b11"));
-        bar.go_on(7);
-        assert_eq!(bar.item(), Some("b0"));
-        bar.go_on(-1);
-        assert_eq!((bar.shown().1, bar.item()), (8, None));
+        assert_eq!(bar.item(), Some("b4"));
+    }
+
+    #[test]
+    fn each_player_and_world_has_a_file() {
+        let paths = [("a", "b"), ("a", "c"), ("b", "b")].map(|(world, name)| path(world, name));
+        assert!(paths[0] != paths[1] && paths[0] != paths[2] && paths[1] != paths[2]);
+        assert_eq!(paths[0], path("a", "b"));
     }
 }

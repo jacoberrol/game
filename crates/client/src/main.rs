@@ -12,6 +12,7 @@ mod glow;
 mod hair;
 mod hud;
 mod icons;
+mod inventory;
 mod joinery;
 mod light;
 mod limiter;
@@ -127,10 +128,18 @@ fn play(args: Args) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let world = match (&args.world, everything) {
+        // The server has made the file by now.
+        (Some(path), _) => Some(format!("{everything} {}", path.canonicalize()?.display())),
+        (None, true) => Some("everything".to_owned()),
+        // Such a world is a new one each time.
+        (None, false) => (!args.solo).then(|| args.server.clone()),
+    };
+    let bar = world.and_then(|world| bar::path(&world, &args.name));
     let server = solo.as_ref().map_or(args.server, |solo| solo.url.clone());
     let session = Session::new(server.clone(), args.name.clone(), everything)?;
     if let Some(count) = args.people {
         strollers::start(server, session.position(), &args.name, count)?;
     }
-    window::run(session, solo)
+    window::run(session, solo, bar)
 }

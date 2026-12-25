@@ -759,6 +759,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message as Frame;
 
     use super::*;
+    use crate::bar::Bar;
     use crate::camera::Camera;
     use crate::icons::Icons;
     use crate::menu::Menu;
@@ -2265,7 +2266,13 @@ mod tests {
             let now = Instant::now();
             self.session.receive();
             if let Some(game) = self.session.game_mut() {
-                let change = page::follow(&mut self.page, game, &self.icons, &mut self.controls);
+                let change = page::follow(
+                    &mut self.page,
+                    game,
+                    &self.icons,
+                    &mut Bar::default(),
+                    &mut self.controls,
+                );
                 if change != Change::Nothing {
                     self.changes.push(change);
                 }

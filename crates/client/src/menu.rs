@@ -142,15 +142,16 @@ impl Menu {
     pub fn take_craft(&mut self) -> Option<Craft> {
         self.craft.take()
     }
+}
 
-    /// Whether keys write into the search field.
-    pub fn is_typing(context: &egui::Context) -> bool {
-        context.memory(|memory| memory.has_focus(Self::search_field()))
-    }
+/// Whether keys write into the search field.
+pub fn is_typing(context: &egui::Context) -> bool {
+    context.memory(|memory| memory.has_focus(search_field()))
+}
 
-    pub fn search_field() -> Id {
-        Id::unique("search recipes")
-    }
+/// The same in all pages.
+pub fn search_field() -> Id {
+    Id::unique("search")
 }
 
 /// How many times to offer a recipe, and whether only the room for it is missing.
@@ -177,7 +178,7 @@ pub fn draw(ui: &mut Ui, screen: Rect, menu: &mut Menu) {
     } else {
         inner
     };
-    let below = draw_header(ui, recipes, &mut menu.search);
+    let below = draw_header(ui, recipes, "Crafting", "", &mut menu.search);
     let list = recipes.with_min_y(below).with_max_y(list_end);
     let craft = scroll(ui, list, "recipes", |ui| {
         // What was searched for comes first, because there is not much room.
@@ -252,14 +253,29 @@ pub fn faint_line() -> Stroke {
     Stroke::new(1.5, INK.gamma_multiply(0.35))
 }
 
-/// Draws the title and the search field, and returns where the room below them starts.
-fn draw_header(ui: &mut Ui, area: Rect, search: &mut String) -> f32 {
-    let at = area.left_top() + vec2(0.0, 17.0);
-    write(ui.painter(), at, "Crafting", strong(22.0), area.width());
+/// Draws the title with a note and the search field, and returns where the room below them starts.
+pub fn draw_header(ui: &mut Ui, area: Rect, title: &str, note: &str, search: &mut String) -> f32 {
     let is_narrow = area.width() < 330.0;
     let size = vec2(if is_narrow { area.width() } else { 200.0 }, 32.0);
     let down = vec2(0.0, if is_narrow { 36.0 } else { 0.0 });
     let field = Align2::RIGHT_TOP.anchor_size(area.right_top() + down, size);
+    let mut at = area.left_top() + vec2(0.0, 17.0);
+    at.x = write(ui.painter(), at, title, strong(22.0), area.width()) + 14.0;
+    let end = if is_narrow {
+        area.right()
+    } else {
+        field.left() - 14.0
+    };
+    let style = plain(14.0).colored(PALE_INK);
+    if width(ui.painter(), note, style) <= end - at.x {
+        write(
+            ui.painter(),
+            at + vec2(0.0, 2.0),
+            note,
+            style,
+            f32::INFINITY,
+        );
+    }
     paper(ui.painter(), field, 12.0, WORN, 1.6, 7);
 
     let glass = field.left_center() + vec2(17.0, -1.5);
@@ -271,7 +287,7 @@ fn draw_header(ui: &mut Ui, area: Rect, search: &mut String) -> f32 {
     let text = Rect::from_min_max(field.min + vec2(33.0, 5.0), field.max - vec2(10.0, 4.0));
     let hint = egui::RichText::new("Search").color(PALE_INK);
     let edit = TextEdit::singleline(search)
-        .id(Menu::search_field())
+        .id(search_field())
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::ZERO)
         .font(FontId::proportional(16.0))
@@ -487,14 +503,18 @@ fn draw_recipes(ui: &mut Ui, menu: &Menu) -> Option<Craft> {
         }
     }
     if is_empty {
-        let (_, row) = ui.allocate_space(vec2(ui.available_width(), 60.0));
-        let at = row.left_center();
-        write(ui.painter(), at, "No matches", plain(16.0), row.width());
+        draw_no_matches(ui);
     }
     craft
 }
 
-fn draw_category(ui: &mut Ui, category: &str) {
+pub fn draw_no_matches(ui: &mut Ui) {
+    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 60.0));
+    let at = row.left_center();
+    write(ui.painter(), at, "No matches", plain(16.0), row.width());
+}
+
+pub fn draw_category(ui: &mut Ui, category: &str) {
     let mut letters = category.chars();
     let first = letters.next().into_iter().flat_map(char::to_uppercase);
     let name: String = first.chain(letters).collect();
@@ -716,7 +736,7 @@ pub mod tests {
 
     /// A page without a window.
     pub struct Page {
-        context: Context,
+        pub context: Context,
         pub size: Vec2,
         pub page: page::Page,
     }
@@ -739,12 +759,12 @@ pub mod tests {
         pub fn menu(&mut self) -> &mut Menu {
             match &mut self.page {
                 page::Page::Crafting(menu) => menu,
-                page::Page::Storage(_) => panic!("this is a storage"),
+                _ => panic!("this is no crafting menu"),
             }
         }
 
         /// Draws once and returns the texts that can be seen, and where.
-        fn draw(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
+        pub fn draw(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
             let screen = Rect::from_min_size(Pos2::ZERO, self.size);
             let input = RawInput {
                 screen_rect: Some(screen),
@@ -778,7 +798,7 @@ pub mod tests {
             self.draw(Vec::new())
         }
 
-        fn has(&mut self, text: &str) -> bool {
+        pub fn has(&mut self, text: &str) -> bool {
             self.texts().iter().any(|(shown, _)| shown == text)
         }
 
@@ -796,6 +816,14 @@ pub mod tests {
                 pressed,
                 modifiers: Modifiers::default(),
             }]);
+        }
+
+        pub fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.draw(vec![Event::PointerMoved(from)]);
+            self.button(from, true);
+            self.draw(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+            self.draw(vec![Event::PointerMoved(to)]);
+            self.button(to, false);
         }
 
         /// Clicks the first place with this text.
@@ -825,7 +853,7 @@ pub mod tests {
             }
         }
 
-        fn scroll(&mut self, down: f32) {
+        pub fn scroll(&mut self, down: f32) {
             let over = (self.size * vec2(0.6, 0.6)).to_pos2();
             self.draw(vec![
                 Event::PointerMoved(over),
@@ -909,9 +937,9 @@ pub mod tests {
     fn the_search_finds_names_categories_and_ingredients() {
         let catalog = catalog();
         let mut page = Page::new(&catalog, &bag(1000, &[]), "");
-        assert!(!Menu::is_typing(&page.context));
+        assert!(!is_typing(&page.context));
         page.click("Search");
-        assert!(Menu::is_typing(&page.context));
+        assert!(is_typing(&page.context));
         let mut names = |search: &str| {
             page.menu().search.clear();
             page.draw(vec![Event::Text(search.to_owned())]);

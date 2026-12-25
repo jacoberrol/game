@@ -126,6 +126,11 @@ Catalog changes take effect when the server restarts.
   from one to the other happens completely or not at all.
 - A storage block that holds something cannot be dug. If its item loses the `storage` behavior or
   leaves the catalog, the contents are kept, but nobody can open it.
+- **The client keeps the bar**, in a small text file for each server or solo world, player name, and
+  solo game with or without every item. The files are in `game-client/bars` in the folder where the
+  system keeps the data of programs, such as `~/Library/Application Support`. Without a file, or
+  with a broken one, the bar is new. The server knows nothing about it. A solo game with
+  `--normal` and no world file remembers nothing.
 - **A block value** is 16 bits: the item number in the lowest 13, the way the front faces in 2
   (0 south, 1 east, 2 north, 3 west), and whether a door is open in the highest. A plain item
   number is that block facing south and closed, so nothing changed for older worlds. Item numbers
@@ -450,9 +455,10 @@ only as a hash.
   a full bar. `--from x,y,z` and `--pitch` move the camera. `--scale 2` draws the overlay as on
   a screen with small pixels, or in a window of half the size.
 - With `--building`, `--menu` shows the crafting menu, and `--menu coal` searches in it.
-  `--recipes 200` adds made-up recipes, `--scroll 900` scrolls down and `--pointer 1005,220` puts
-  the pointer there. `--full` fills the inventory, and `--everything` gives every item without limit. Without the menu, `--pickups 3` and `--full`
-  show the messages over the bar.
+  `--recipes 200` adds made-up items with recipes, `--scroll 900` scrolls down and `--pointer 1005,220` puts
+  the pointer there, and `--drag 860,660` drags from there. `--inventory` shows the inventory and
+  takes the same options. `--full` fills the inventory, and `--everything` gives every item without
+  limit. Without a page, `--pickups 3` and `--full` show the messages over the bar.
 - With `--building`, `--storage storage` shows the page of the item with that ID, and
   `--stored 4988` says how much is in it.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60

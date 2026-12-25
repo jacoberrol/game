@@ -72,14 +72,6 @@ impl Hud {
         notices: &Notices,
         now: Instant,
     ) -> Self {
-        let (items, chosen) = bar.shown();
-        let slot = |id| {
-            Some(Slot {
-                name: catalog.item(id)?.name.clone(),
-                count: inventory.count(id),
-                picture: icons.part(id)?,
-            })
-        };
         let note = |(notice, strength)| {
             let (picture, text) = match notice {
                 Notice::Gained { item, count } => {
@@ -100,12 +92,29 @@ impl Hud {
         };
         Self {
             texture: icons.texture,
-            places: items.map(|id| id.and_then(slot)).into(),
-            chosen,
+            places: slots(bar, icons, catalog, inventory),
+            chosen: bar.chosen(),
             progress,
             notes: notices.shown(now).filter_map(note).collect(),
         }
     }
+}
+
+/// What to show in the places of the bar.
+pub fn slots(
+    bar: &Bar,
+    icons: &Icons,
+    catalog: &Catalog,
+    inventory: &Inventory,
+) -> Vec<Option<Slot>> {
+    let slot = |id| {
+        Some(Slot {
+            name: catalog.item(id)?.name.clone(),
+            count: inventory.count(id),
+            picture: icons.part(id)?,
+        })
+    };
+    bar.places().map(|id| id.and_then(slot)).collect()
 }
 
 pub fn draw(painter: &Painter, screen: Rect, hud: &Hud) {
@@ -134,7 +143,7 @@ fn draw_mark(painter: &Painter, center: Pos2, progress: Option<f32>) {
 }
 
 /// The size of the whole bar with this many places.
-fn bar_size(places: usize) -> Vec2 {
+pub fn bar_size(places: usize) -> Vec2 {
     let count = places as f32;
     vec2(count * (SLOT.x + GAP) - GAP, SLOT.y) + Vec2::splat(2.0 * MARGIN)
 }
@@ -153,52 +162,14 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
     let size = bar_size(hud.places.len()) * scale;
     let below = vec2(0.0, BELOW * scale);
     let bar = Align2::CENTER_BOTTOM.anchor_size(screen.center_bottom() - below, size);
-    // A soft shadow, and then a strip of paper.
-    painter.rect_filled(
-        bar.translate(vec2(0.0, 4.0 * scale)).expand(1.0),
-        17.0 * scale,
-        INK.gamma_multiply(0.35),
-    );
-    paper(painter, bar, 16.0 * scale, PAPER, 2.4 * scale.sqrt(), 1);
-
-    let place = |index: usize| {
-        let away = vec2(MARGIN + index as f32 * (SLOT.x + GAP), MARGIN);
-        Rect::from_min_size(bar.min + away * scale, SLOT * scale)
-    };
-    // The chosen one lies over those next to it.
-    let others = (0..hud.places.len()).filter(|index| *index != hud.chosen);
-    for index in others.chain([hud.chosen]) {
-        let is_chosen = index == hud.chosen;
-        let mut rect = place(index);
-        if is_chosen {
-            rect = rect.expand(LARGER * scale);
-            paper(painter, rect, 14.0 * scale, CHOSEN, 3.0 * scale.sqrt(), 40);
-        } else {
-            let line = Stroke::new(1.0, INK.gamma_multiply(0.35));
-            painter.rect(rect, 11.0 * scale, WORN, line, StrokeKind::Inside);
-        }
-        let larger = scale * if is_chosen { 1.1 } else { 1.0 };
-        if let Some(Some(slot)) = hud.places.get(index) {
-            let picture = Align2::CENTER_TOP.anchor_size(
-                rect.center_top() + vec2(0.0, 6.0) * larger,
-                Vec2::splat(PICTURE * larger),
-            );
-            painter.image(hud.texture, picture, slot.picture, Color32::WHITE);
-            let corner = rect.right_bottom() - vec2(6.0, 1.0) * larger;
-            let count = amount(slot.count);
-            bold(painter, corner, Align2::RIGHT_BOTTOM, &count, 16.0 * larger);
-        }
-        let corner = rect.min + vec2(6.0, 3.0) * larger;
-        let key = (index + 1).to_string();
-        bold(painter, corner, Align2::LEFT_TOP, &key, 13.0 * larger);
-    }
+    draw_places(painter, hud.texture, &hud.places, hud.chosen, bar, scale);
 
     if let Some(Some(slot)) = hud.places.get(hud.chosen) {
         // Not smaller with the bar, because there is always room for one name.
         let text = painter.layout_no_wrap(slot.name.clone(), FontId::proportional(17.0), INK);
         let above = 10.0;
-        let middle = pos2(place(hud.chosen).center().x, bar.top() - above);
-        let place = Align2::CENTER_BOTTOM.anchor_size(middle, text.size());
+        let middle = place_rect(bar, scale, hud.chosen).center().x;
+        let place = Align2::CENTER_BOTTOM.anchor_size(pos2(middle, bar.top() - above), text.size());
         paper(painter, place.expand2(vec2(10.0, 4.0)), 9.0, PAPER, 1.8, 80);
         painter.galley(place.min, text, INK);
     }
@@ -210,6 +181,87 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
         hud,
         scale,
     );
+}
+
+/// Where a place is in a bar that is drawn in `bar`.
+pub fn place_rect(bar: Rect, scale: f32, index: usize) -> Rect {
+    let away = vec2(MARGIN + index as f32 * (SLOT.x + GAP), MARGIN);
+    Rect::from_min_size(bar.min + away * scale, SLOT * scale)
+}
+
+/// Draws the bar itself.
+pub fn draw_places(
+    painter: &Painter,
+    texture: egui::TextureId,
+    places: &[Option<Slot>],
+    chosen: usize,
+    bar: Rect,
+    scale: f32,
+) {
+    // A soft shadow, and then a strip of paper.
+    painter.rect_filled(
+        bar.translate(vec2(0.0, 4.0 * scale)).expand(1.0),
+        17.0 * scale,
+        INK.gamma_multiply(0.35),
+    );
+    paper(painter, bar, 16.0 * scale, PAPER, 2.4 * scale.sqrt(), 1);
+
+    // The chosen one lies over those next to it.
+    let others = (0..places.len()).filter(|index| *index != chosen);
+    for index in others.chain([chosen]) {
+        let is_chosen = index == chosen;
+        let mut rect = place_rect(bar, scale, index);
+        if is_chosen {
+            rect = rect.expand(LARGER * scale);
+            paper(painter, rect, 14.0 * scale, CHOSEN, 3.0 * scale.sqrt(), 40);
+        } else {
+            let line = Stroke::new(1.0, INK.gamma_multiply(0.35));
+            painter.rect(rect, 11.0 * scale, WORN, line, StrokeKind::Inside);
+        }
+        let larger = scale * if is_chosen { 1.1 } else { 1.0 };
+        if let Some(Some(slot)) = places.get(index) {
+            // What ran out is only faint.
+            let (strength, color) = if slot.count > 0 {
+                (1.0, INK)
+            } else {
+                (0.45, INK.gamma_multiply(0.5))
+            };
+            let picture = Align2::CENTER_TOP.anchor_size(
+                rect.center_top() + vec2(0.0, 6.0) * larger,
+                Vec2::splat(PICTURE * larger),
+            );
+            let tint = Color32::WHITE.gamma_multiply(strength);
+            painter.image(texture, picture, slot.picture, tint);
+            let corner = rect.right_bottom() - vec2(6.0, 1.0) * larger;
+            let count = amount(slot.count);
+            let size = count_size(slot.count, 16.0) * larger;
+            bold(painter, corner, Align2::RIGHT_BOTTOM, &count, size, color);
+        }
+        let corner = rect.min + vec2(6.0, 3.0) * larger;
+        bold(
+            painter,
+            corner,
+            Align2::LEFT_TOP,
+            key(index),
+            13.0 * larger,
+            INK,
+        );
+    }
+}
+
+/// How large to write a count. The sign for no end is a small one.
+pub fn count_size(count: u32, size: f32) -> f32 {
+    let larger = if count == Inventory::ENDLESS {
+        1.4
+    } else {
+        1.0
+    };
+    size * larger
+}
+
+/// The key that chooses a place.
+pub fn key(place: usize) -> &'static str {
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"][place]
 }
 
 /// Draws the messages next to each other.
@@ -276,11 +328,11 @@ pub fn bold_width(painter: &Painter, size: f32) -> f32 {
     (0.04 * size * pixels).round().max(1.0) / pixels
 }
 
-/// Text in ink. It is drawn twice, a little apart, because the font has only thin letters.
-fn bold(painter: &Painter, at: Pos2, align: Align2, text: &str, size: f32) {
+/// Strong text. It is drawn twice, a little apart, because the font has only thin letters.
+fn bold(painter: &Painter, at: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
     for away in [0.0, bold_width(painter, size)] {
         let font = FontId::proportional(size);
-        painter.text(at + vec2(away, 0.0), align, text, font, INK);
+        painter.text(at + vec2(away, 0.0), align, text, font, color);
     }
 }
 

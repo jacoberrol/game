@@ -23,8 +23,9 @@ use crate::camera::Camera;
 use crate::figure::Figure;
 use crate::hud::Hud;
 use crate::icons::Icons;
+use crate::inventory::InventoryPage;
 use crate::light::Daylight;
-use crate::menu::Menu;
+use crate::menu::{self, Menu};
 use crate::notices::{Notices, Refusal};
 use crate::overlay::{self, Contents, Name};
 use crate::page::Page;
@@ -121,27 +122,45 @@ pub struct Options {
     #[arg(long, value_name = "SEARCH", requires = "building", num_args = 0..=1,
         default_missing_value = "")]
     menu: Option<String>,
-    /// Add this many made-up recipes to the menu
-    #[arg(long, value_name = "COUNT", requires = "menu", default_value_t = 0)]
+    /// Show the inventory, with this text in the search field
+    #[arg(long, value_name = "SEARCH", requires = "building", num_args = 0..=1,
+        default_missing_value = "", conflicts_with = "menu")]
+    inventory: Option<String>,
+    /// Add this many made-up items with recipes
+    #[arg(long, value_name = "COUNT", requires = "building", default_value_t = 0)]
     recipes: u32,
-    /// Scroll the recipes in the menu down by this many points
-    #[arg(long, value_name = "POINTS", requires = "menu", default_value_t = 0.0)]
+    /// Scroll the menu or the inventory down by this many points
+    #[arg(
+        long,
+        value_name = "POINTS",
+        requires = "building",
+        default_value_t = 0.0
+    )]
     scroll: f32,
     /// Put the pointer here, in points from the top left, such as 930,175
     #[arg(
         long,
         value_name = "X,Y",
-        requires = "menu",
+        requires = "building",
         value_delimiter = ',',
         num_args = 1
     )]
     pointer: Option<Vec<f32>>,
+    /// Drag what is under the pointer to here
+    #[arg(
+        long,
+        value_name = "X,Y",
+        requires = "pointer",
+        value_delimiter = ',',
+        num_args = 1
+    )]
+    drag: Option<Vec<f32>>,
     /// Show the page of a storage block, which is this item
     #[arg(
         long,
         value_name = "ITEM",
         requires = "building",
-        conflicts_with = "menu"
+        conflicts_with_all = ["menu", "inventory"]
     )]
     storage: Option<String>,
     /// How many made-up items are stored in it
@@ -241,7 +260,7 @@ enum Motion {
 
 pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let mut studio = Studio::new(options)?;
-    if let Some(search) = &options.menu {
+    if let Some(search) = options.menu.as_ref().or(options.inventory.as_ref()) {
         studio.use_menu(search, options)?;
     }
     if options.storage.is_some() {
@@ -447,14 +466,20 @@ impl Studio {
             if options.full {
                 notices.refused(Refusal::Full, now);
             }
-            hud = Some(sample_hud(&catalog, &icons, progress, &notices));
+            let inventory = sample_inventory(&catalog, limit, options);
+            let everything = options.everything.then_some(&inventory);
+            let bar;
+            (hud, bar) = sample_hud(&catalog, &icons, progress, &notices, everything);
             page = options.menu.as_ref().map(|search| {
-                let inventory = sample_inventory(&catalog, limit, options);
                 Page::Crafting(Menu::new(&icons, &catalog, &inventory, search.clone()))
             });
+            if let Some(search) = &options.inventory {
+                let mut open = InventoryPage::new(&icons, &catalog, &inventory, &bar);
+                open.search = search.clone();
+                page = Some(Page::Inventory(Box::new(open)));
+            }
             if let Some(item) = &options.storage {
                 let item = catalog.item(item).ok_or("there is no such item")?;
-                let inventory = sample_inventory(&catalog, limit, options);
                 let limit = item
                     .storage
                     .as_ref()
@@ -490,14 +515,14 @@ impl Studio {
     /// Brings the menu into the state to show.
     fn use_menu(&mut self, search: &str, options: &Options) -> Result<(), Box<dyn Error>> {
         if !search.is_empty() {
-            let field = Menu::search_field();
+            let field = menu::search_field();
             (self.context).memory_mut(|memory| memory.request_focus(field));
         }
         // How far there is to scroll is only known after drawing once.
         self.draw()?;
         if options.scroll != 0.0 {
             let size = egui::vec2(SIZE.width as f32, SIZE.height as f32) / self.scale;
-            let over_recipes = (size * egui::vec2(0.6, 0.7)).to_pos2();
+            let over_recipes = (size * egui::vec2(0.6, 0.6)).to_pos2();
             self.events = vec![
                 egui::Event::PointerMoved(over_recipes),
                 egui::Event::MouseWheel {
@@ -514,8 +539,20 @@ impl Studio {
             }
         }
         if let Some(&[x, y]) = options.pointer.as_deref() {
-            self.events = vec![egui::Event::PointerMoved(egui::pos2(x, y))];
+            let at = egui::pos2(x, y);
+            self.events = vec![egui::Event::PointerMoved(at)];
             self.draw()?;
+            if let Some(&[x, y]) = options.drag.as_deref() {
+                self.events = vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }];
+                self.draw()?;
+                self.events = vec![egui::Event::PointerMoved(egui::pos2(x, y))];
+                self.draw()?;
+            }
         }
         Ok(())
     }
@@ -601,20 +638,37 @@ impl Studio {
     }
 }
 
-/// A bar full of made-up counts of what can be placed and got back.
-fn sample_hud(catalog: &Catalog, icons: &Icons, progress: Option<f32>, notices: &Notices) -> Hud {
-    let counts = [64, 7, 120, 23, 5, 212, 48, 16, 999];
+/// A bar full of made-up counts of what can be placed and got back, one of which ran out, or with
+/// everything.
+fn sample_hud(
+    catalog: &Catalog,
+    icons: &Icons,
+    progress: Option<f32>,
+    notices: &Notices,
+    everything: Option<&Inventory>,
+) -> (Option<Hud>, Bar) {
+    let counts = [64, 7, 120, 23, 5, 212, 48, 16, 999, 3];
     let built = catalog.items().iter().filter(|item| {
         (item.block.as_ref().and_then(|block| block.dig.as_ref()))
             .is_some_and(|dig| dig.gives.contains_key(&item.id))
     });
     let items = built.map(|item| item.id.clone()).zip(counts);
-    let inventory = Inventory::with_items(u32::MAX, items).expect("the counts are small");
+    let mut inventory = Inventory::with_items(u32::MAX, items).expect("the counts are small");
+    if let Some(everything) = everything {
+        inventory = everything.clone();
+    }
     let mut bar = Bar::default();
     bar.update(catalog, &inventory);
     bar.choose(2);
+    let last = bar.places().nth(4).flatten().map(str::to_owned);
+    if let (Some(last), None) = (last, everything) {
+        let left = inventory.counts().filter(|(id, _)| *id != last);
+        let left: Vec<_> = left.map(|(id, count)| (id.to_owned(), count)).collect();
+        inventory = Inventory::with_items(u32::MAX, left).expect("the counts are small");
+    }
     let now = Instant::now();
-    Hud::new(&bar, icons, catalog, &inventory, progress, notices, now)
+    let hud = Hud::new(&bar, icons, catalog, &inventory, progress, notices, now);
+    (Some(hud), bar)
 }
 
 /// Enough to make some things and not others, or as the options say.
@@ -667,7 +721,13 @@ fn with_more_recipes(count: u32) -> (String, String) {
         let category = ["furniture", "garden", "building"][number as usize % 3];
         items += &format!(
             "[[item]]\nid = \"sample_{number}\"\nname = \"{kind} {number}\"\n\
-             category = \"{category}\"\ntexture = \"none\"\n"
+             category = \"{category}\"\ntexture = \"none\"\n{}",
+            // Some that cannot be placed.
+            if number % 4 == 0 {
+                ""
+            } else {
+                "block.solid = true\n"
+            }
         );
         recipes += &format!(
             "[[recipe]]\noutput = {{ item = \"sample_{number}\", count = {} }}\n\

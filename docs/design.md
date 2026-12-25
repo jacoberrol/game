@@ -91,6 +91,13 @@ are worth competing for.
   use nothing up, there is always room, and the best tool counts as carried. The blocks and what
   is put into a storage are real and stay in a saved world. Items taken out of a storage are gone.
   What the player carried before is kept, and there again with the normal rules (`--normal`).
+- The bar has 10 places for what a player wants to place quickly, with the keys 1 to 9 and 0
+  **(chosen by Jake)**. I opens the inventory, with everything carried by category, a search, and
+  the bar below. The player drags items into places, or points at one and presses a number, or
+  clicks it for the chosen place. Dragging also swaps two places and empties one.
+- Only blocks go in the bar. A new kind goes into the first free place by itself, once. An item
+  that ran out keeps its place, drawn faintly. With every item, a new bar starts with what can be
+  crafted.
 - Players dig and place up to 5 m from their eyes. They point at the first block that is solid
   or can be dug, such as a fiber plant. An open door and a ladder count with their whole block,
   except for someone inside.
