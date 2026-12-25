@@ -1,0 +1,570 @@
+//! Makes the sound effects in code: soft knocks, filtered noise and small grains, like things
+//! made of wood and paper.
+
+use std::error::Error;
+use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::path::Path;
+
+use crate::random::Random;
+
+/// Samples per second.
+pub const RATE: u32 = 48_000;
+const RATE_F: f32 = RATE as f32;
+/// The highest value of a finished sound. The rest is room for sounds at the same time.
+const PEAK: f32 = 0.7;
+/// The loudness of a sound at 0 dB, as the average level of its loudest tenth of a second.
+const LOUDNESS: f32 = 0.075;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Earth,
+    Stone,
+    Wood,
+    Metal,
+    Glass,
+    Cloth,
+    Leaves,
+}
+
+impl Material {
+    pub const ALL: [Self; 7] = [
+        Self::Earth,
+        Self::Stone,
+        Self::Wood,
+        Self::Metal,
+        Self::Glass,
+        Self::Cloth,
+        Self::Leaves,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    Hit(Material),
+    Break(Material),
+    Place(Material),
+    Step(Material),
+    PickUp,
+    Jump,
+    Land,
+    Choose,
+}
+
+impl Sound {
+    fn all() -> Vec<Self> {
+        let of_blocks = [Self::Hit, Self::Break, Self::Place, Self::Step];
+        let mut all: Vec<Self> = of_blocks
+            .iter()
+            .flat_map(|sound| Material::ALL.map(sound))
+            .collect();
+        all.extend([Self::PickUp, Self::Jump, Self::Land, Self::Choose]);
+        all
+    }
+
+    fn file_name(self) -> String {
+        match self {
+            Self::Hit(material) => format!("hit-{material:?}"),
+            Self::Break(material) => format!("break-{material:?}"),
+            Self::Place(material) => format!("place-{material:?}"),
+            Self::Step(material) => format!("step-{material:?}"),
+            Self::PickUp => "pick-up".into(),
+            other => format!("{other:?}"),
+        }
+        .to_lowercase()
+    }
+
+    /// How loud it is compared with a breaking block, in decibels.
+    fn level(self) -> f32 {
+        match self {
+            Self::Break(_) => 0.0,
+            Self::Place(_) => -1.0,
+            Self::Hit(_) | Self::Land => -3.0,
+            Self::PickUp => -4.0,
+            Self::Step(_) => -6.0,
+            Self::Jump | Self::Choose => -8.0,
+        }
+    }
+
+    /// Makes the sound. It differs a little each time.
+    pub fn make(self, random: &mut Random) -> Vec<f32> {
+        let tune = 2_f32.powf((random.next() - 0.5) * 0.2);
+        let mut canvas = Canvas {
+            samples: Vec::new(),
+            tune,
+            random,
+        };
+        match self {
+            Self::Hit(material) => canvas.touch(material, 0.0, 1.0, 1.0),
+            Self::Break(material) => canvas.shatter(material),
+            Self::Place(material) => {
+                // It touches, then settles.
+                canvas.touch(material, 0.0, 0.88, 1.0);
+                canvas.touch(material, 0.055, 0.97, 0.35);
+                canvas.thump(0.0, 170.0, 0.035, 0.25);
+            }
+            Self::Step(material) => canvas.step(material),
+            Self::PickUp => {
+                // Two small wooden bars, the second one higher, and a rustle of paper.
+                canvas.bar(0.0, 523.0, 0.04, 0.7);
+                canvas.bar(0.075, 784.0, 0.055, 0.8);
+                canvas.noise(0.0, 0.02, 0.04, [900.0, 3500.0], 0.25);
+            }
+            Self::Jump => {
+                canvas.noise(0.0, 0.035, 0.035, [250.0, 900.0], 0.8);
+                canvas.noise(0.03, 0.04, 0.04, [600.0, 2200.0], 0.45);
+            }
+            Self::Land => {
+                canvas.thump(0.0, 140.0, 0.045, 0.6);
+                canvas.noise(0.0, 0.006, 0.045, [220.0, 1100.0], 0.9);
+                canvas.noise(0.03, 0.02, 0.05, [500.0, 2000.0], 0.2);
+            }
+            Self::Choose => {
+                canvas.bar(0.0, 740.0, 0.016, 0.6);
+                canvas.noise(0.0, 0.002, 0.008, [1200.0, 4000.0], 0.25);
+            }
+        }
+        finish(canvas.samples, self.level())
+    }
+}
+
+/// A sound while it is made. Times are in seconds and frequencies in hertz.
+struct Canvas<'a> {
+    samples: Vec<f32>,
+    /// All frequencies are multiplied by this.
+    tune: f32,
+    random: &'a mut Random,
+}
+
+impl Canvas<'_> {
+    /// Something soft but firm touches the material.
+    fn touch(&mut self, material: Material, at: f32, pitch: f32, gain: f32) {
+        let tune = self.tune;
+        self.tune *= pitch;
+        match material {
+            Material::Earth => {
+                self.thump(at, 175.0, 0.026, 0.5 * gain);
+                self.noise(at, 0.004, 0.028, [260.0, 1300.0], gain);
+                self.grains(at + 0.01, 0.07, 10, [800.0, 2600.0], 0.005, 0.55 * gain);
+            }
+            Material::Stone => {
+                let modes = [
+                    (610.0, 0.020, 0.6),
+                    (1130.0, 0.016, 0.7),
+                    (1870.0, 0.010, 0.4),
+                ];
+                self.knock(at, 0.0008, &modes, gain);
+                self.noise(at, 0.001, 0.009, [900.0, 3800.0], 0.9 * gain);
+                self.grains(at + 0.012, 0.05, 5, [1500.0, 4500.0], 0.003, 0.25 * gain);
+            }
+            Material::Wood => {
+                let modes = [
+                    (310.0, 0.045, 0.6),
+                    (585.0, 0.038, 0.6),
+                    (1090.0, 0.022, 0.45),
+                    (1910.0, 0.012, 0.25),
+                ];
+                self.knock(at, 0.0015, &modes, gain);
+                self.noise(at, 0.002, 0.012, [500.0, 2600.0], 0.55 * gain);
+            }
+            Material::Metal => {
+                let modes = [
+                    (392.0, 0.13, 0.5),
+                    (397.0, 0.16, 0.3),
+                    (1015.0, 0.15, 0.45),
+                    (1022.0, 0.11, 0.25),
+                    (1790.0, 0.08, 0.25),
+                    (2870.0, 0.045, 0.14),
+                ];
+                self.knock(at, 0.002, &modes, gain);
+                self.noise(at, 0.002, 0.01, [500.0, 3000.0], 0.35 * gain);
+            }
+            Material::Glass => {
+                let modes = [
+                    (1720.0, 0.050, 0.5),
+                    (2890.0, 0.060, 0.45),
+                    (2908.0, 0.045, 0.25),
+                    (4430.0, 0.030, 0.2),
+                ];
+                self.knock(at, 0.0012, &modes, gain);
+                self.noise(at, 0.001, 0.006, [1500.0, 6000.0], 0.4 * gain);
+            }
+            Material::Cloth => {
+                self.thump(at, 140.0, 0.025, 0.2 * gain);
+                self.noise(at, 0.014, 0.035, [180.0, 800.0], gain);
+                self.noise(at + 0.01, 0.02, 0.03, [900.0, 2400.0], 0.3 * gain);
+            }
+            Material::Leaves => {
+                self.noise(at, 0.01, 0.03, [1400.0, 5000.0], 0.35 * gain);
+                self.grains(at, 0.11, 22, [1700.0, 5500.0], 0.004, 0.8 * gain);
+            }
+        }
+        self.tune = tune;
+    }
+
+    /// A block comes apart: a firm touch, then its pieces.
+    fn shatter(&mut self, material: Material) {
+        self.touch(material, 0.0, 0.85, 1.0);
+        match material {
+            Material::Earth => {
+                self.noise(0.02, 0.02, 0.06, [260.0, 1200.0], 0.5);
+                self.grains(0.03, 0.24, 40, [600.0, 2600.0], 0.006, 0.7);
+            }
+            Material::Stone => {
+                self.thump(0.0, 140.0, 0.04, 0.6);
+                self.noise(0.005, 0.01, 0.07, [350.0, 2200.0], 0.6);
+                self.tumble(material, 5, 0.26, [0.9, 1.6], 0.45);
+                self.grains(0.03, 0.26, 26, [900.0, 3800.0], 0.005, 0.4);
+            }
+            Material::Wood => {
+                // A short crack of fibres, then two pieces that fall.
+                self.grains(0.0, 0.05, 12, [700.0, 3200.0], 0.003, 0.7);
+                self.tumble(material, 3, 0.2, [1.1, 1.7], 0.5);
+            }
+            Material::Metal => {
+                self.thump(0.0, 150.0, 0.05, 0.5);
+                self.tumble(material, 3, 0.22, [1.1, 1.5], 0.4);
+            }
+            Material::Glass => {
+                self.noise(0.0, 0.003, 0.03, [1500.0, 5500.0], 0.4);
+                self.tumble(material, 11, 0.3, [0.8, 1.5], 0.42);
+            }
+            Material::Cloth => {
+                // It tears softly, then drops.
+                self.grains(0.01, 0.12, 40, [500.0, 2300.0], 0.004, 0.35);
+                self.noise(0.1, 0.03, 0.06, [130.0, 700.0], 0.8);
+            }
+            Material::Leaves => {
+                self.noise(0.02, 0.05, 0.09, [1300.0, 4500.0], 0.4);
+                self.grains(0.02, 0.32, 60, [1400.0, 5500.0], 0.005, 0.8);
+            }
+        }
+    }
+
+    /// A foot in a soft shoe: the heel, then the ball of the foot.
+    fn step(&mut self, material: Material) {
+        self.noise(0.0, 0.007, 0.018, [170.0, 650.0], 0.3);
+        self.touch(material, 0.0, 0.8, 0.55);
+        let ball = self.between([0.06, 0.075]);
+        self.touch(material, ball, 0.92, 0.2);
+        match material {
+            Material::Earth => self.grains(0.02, 0.11, 14, [600.0, 2600.0], 0.005, 0.35),
+            Material::Stone => self.noise(0.03, 0.02, 0.025, [900.0, 2800.0], 0.16),
+            Material::Leaves => self.grains(0.02, 0.15, 24, [1600.0, 5200.0], 0.004, 0.4),
+            _ => {}
+        }
+    }
+
+    /// Pieces that touch the ground, one after another and ever softer.
+    fn tumble(&mut self, material: Material, count: u32, over: f32, pitches: [f32; 2], gain: f32) {
+        for piece in 0..count {
+            let part = (piece as f32 + 0.3 + 0.7 * self.random.next()) / count as f32;
+            let pitch = self.between(pitches);
+            self.touch(
+                material,
+                0.03 + over * part,
+                pitch,
+                gain * (1.0 - 0.7 * part),
+            );
+        }
+    }
+
+    /// A small wooden bar, like on a xylophone.
+    fn bar(&mut self, at: f32, pitch: f32, decay: f32, gain: f32) {
+        let modes = [
+            (pitch, decay, 0.8),
+            (pitch * 2.02, decay * 0.4, 0.3),
+            (pitch * 3.93, decay * 0.2, 0.2),
+        ];
+        self.knock(at, 0.002, &modes, gain);
+        self.noise(at, 0.002, 0.007, [500.0, 2800.0], 0.6 * gain);
+    }
+
+    /// Tones that die away, each with its frequency, the time until it is down to a third, and
+    /// its share. They start softly within `attack`.
+    fn knock(&mut self, at: f32, attack: f32, modes: &[(f32, f32, f32)], gain: f32) {
+        for &(frequency, decay, share) in modes {
+            let frequency = frequency * self.tune * self.between([0.985, 1.015]);
+            let share = share * gain * self.between([0.75, 1.25]);
+            self.add(at, decay * 8.0, |time| {
+                let swell = 1.0 - (-time / attack).exp();
+                share * swell * (-time / decay).exp() * (TAU * frequency * time).sin()
+            });
+        }
+    }
+
+    /// A low, dull tone that falls a little, as if something heavy lands.
+    fn thump(&mut self, at: f32, frequency: f32, decay: f32, gain: f32) {
+        let frequency = frequency * self.tune;
+        self.add(at, decay * 8.0, |time| {
+            let swell = 1.0 - (-time / 0.004).exp();
+            let turns = frequency * (time + 0.012 * (1.0 - (-time / 0.02).exp()));
+            gain * swell * (-time / decay).exp() * (TAU * turns).sin()
+        });
+    }
+
+    /// Noise between two frequencies that swells within `attack` and dies away.
+    fn noise(&mut self, at: f32, attack: f32, decay: f32, band: [f32; 2], gain: f32) {
+        let [low, high] = band.map(|edge| edge * self.tune);
+        let mut filters = [
+            Filter::high_pass(low),
+            Filter::low_pass(high),
+            Filter::low_pass(high),
+        ];
+        // As loud for a narrow band as for a wide one.
+        let gain = gain * 0.5 * (RATE_F / 2.0 / (high - low)).sqrt();
+        let mut noise = Random::from_text(&self.random.next().to_string());
+        self.add(at, attack + decay * 8.0, |time| {
+            let white = noise.next() * 2.0 - 1.0;
+            let swell = if time < attack {
+                0.5 - 0.5 * (PI * time / attack).cos()
+            } else {
+                (-(time - attack) / decay).exp()
+            };
+            gain * swell
+                * filters
+                    .iter_mut()
+                    .fold(white, |value, filter| filter.next(value))
+        });
+    }
+
+    /// Many tiny noises, close together at first and then ever fewer and softer.
+    fn grains(&mut self, at: f32, over: f32, count: u32, band: [f32; 2], decay: f32, gain: f32) {
+        for _ in 0..count {
+            let part = self.random.next().powf(1.6);
+            let middle = self.between(band);
+            let decay = decay * self.between([0.5, 1.5]);
+            let gain = gain * (1.0 - 0.8 * part) * self.between([0.3, 1.0]);
+            let band = [middle * 0.75, middle * 1.35];
+            self.noise(at + over * part, decay * 0.4, decay, band, gain);
+        }
+    }
+
+    fn add(&mut self, at: f32, length: f32, mut wave: impl FnMut(f32) -> f32) {
+        let start = (at * RATE_F) as usize;
+        let length = (length * RATE_F) as usize;
+        if self.samples.len() < start + length {
+            self.samples.resize(start + length, 0.0);
+        }
+        for (index, sample) in self.samples[start..start + length].iter_mut().enumerate() {
+            *sample += wave(index as f32 / RATE_F);
+        }
+    }
+
+    fn between(&mut self, [low, high]: [f32; 2]) -> f32 {
+        low + (high - low) * self.random.next()
+    }
+}
+
+/// A second-order filter, from the well-known audio cookbook by Robert Bristow-Johnson.
+#[derive(Clone, Copy)]
+struct Filter {
+    /// For the last three inputs.
+    inputs: [f32; 3],
+    /// For the last two outputs.
+    outputs: [f32; 2],
+    before: [f32; 4],
+}
+
+impl Filter {
+    fn low_pass(frequency: f32) -> Self {
+        let (cos, alpha) = Self::angle(frequency);
+        let side = (1.0 - cos) / 2.0;
+        Self::new([side, 2.0 * side, side], cos, alpha)
+    }
+
+    fn high_pass(frequency: f32) -> Self {
+        let (cos, alpha) = Self::angle(frequency);
+        let side = (1.0 + cos) / 2.0;
+        Self::new([side, -2.0 * side, side], cos, alpha)
+    }
+
+    fn angle(frequency: f32) -> (f32, f32) {
+        let (sin, cos) = (TAU * frequency.min(RATE_F * 0.45) / RATE_F).sin_cos();
+        (cos, sin * FRAC_1_SQRT_2)
+    }
+
+    fn new(inputs: [f32; 3], cos: f32, alpha: f32) -> Self {
+        let scale = 1.0 / (1.0 + alpha);
+        Self {
+            inputs: inputs.map(|part| part * scale),
+            outputs: [-2.0 * cos * scale, (1.0 - alpha) * scale],
+            before: [0.0; 4],
+        }
+    }
+
+    fn next(&mut self, input: f32) -> f32 {
+        let [input1, input2, output1, output2] = self.before;
+        let output = self.inputs[0] * input + self.inputs[1] * input1 + self.inputs[2] * input2
+            - self.outputs[0] * output1
+            - self.outputs[1] * output2;
+        self.before = [input, input1, output, output1];
+        output
+    }
+}
+
+/// Sets the loudness, rounds off high peaks and gives the sound a clean end.
+fn finish(mut samples: Vec<f32>, level: f32) -> Vec<f32> {
+    let mut filter = Filter::high_pass(60.0);
+    for sample in &mut samples {
+        *sample = filter.next(*sample);
+    }
+    let gain = LOUDNESS * 10_f32.powf(level / 20.0) / loudness(&samples).max(1e-6);
+    for sample in &mut samples {
+        *sample = PEAK * (*sample * gain / PEAK).tanh();
+    }
+    let audible = samples.iter().rposition(|sample| sample.abs() > 0.0005);
+    let fade = RATE as usize / 100;
+    samples.truncate(audible.map_or(0, |last| last + fade));
+    let length = samples.len();
+    for (index, sample) in samples.iter_mut().rev().take(fade.min(length)).enumerate() {
+        *sample *= index as f32 / fade as f32;
+    }
+    samples
+}
+
+/// The average level of the loudest tenth of a second. Low tones count less, because ears and
+/// small loudspeakers hardly notice them.
+fn loudness(samples: &[f32]) -> f32 {
+    let window = RATE as usize / 10;
+    let share = 1.0 - (-TAU * 740.0 / RATE_F).exp();
+    let mut low = 0.0;
+    let heard: Vec<f32> = samples
+        .iter()
+        .map(|sample| {
+            low += share * (sample - low);
+            (sample - low).powi(2)
+        })
+        .collect();
+    let loudest = (0..heard.len())
+        .step_by(window / 20)
+        .map(|start| {
+            heard[start..heard.len().min(start + window)]
+                .iter()
+                .sum::<f32>()
+        })
+        .fold(0.0, f32::max);
+    (loudest / window as f32).sqrt()
+}
+
+/// Several sounds one after another, to hear how they work together.
+struct Demo {
+    samples: Vec<f32>,
+    random: Random,
+}
+
+impl Demo {
+    fn new(name: &str) -> Self {
+        Self {
+            samples: Vec::new(),
+            random: Random::from_text(name),
+        }
+    }
+
+    fn play(&mut self, at: f32, sound: Sound) {
+        let sound = sound.make(&mut self.random);
+        // Loudness varies by up to 1.5 dB each way.
+        let volume = 10_f32.powf((self.random.next() - 0.5) * 3.0 / 20.0);
+        let start = (at * RATE_F) as usize;
+        let end = start + sound.len();
+        self.samples.resize(self.samples.len().max(end), 0.0);
+        for (sample, value) in self.samples[start..end].iter_mut().zip(sound) {
+            *sample += value * volume;
+        }
+    }
+
+    /// Digs for some seconds, with four hits a second, until the block breaks.
+    fn dig(&mut self, at: f32, seconds: f32, material: Material) {
+        for hit in 0..(seconds * 4.0).ceil() as u32 {
+            self.play(at + hit as f32 * 0.25, Sound::Hit(material));
+        }
+        self.play(at + seconds, Sound::Break(material));
+        self.play(at + seconds + 0.12, Sound::PickUp);
+    }
+}
+
+fn demos() -> Vec<(&'static str, Vec<f32>)> {
+    let mut walking = Demo::new("walking");
+    for (part, material) in [Material::Earth, Material::Stone, Material::Wood]
+        .into_iter()
+        .enumerate()
+    {
+        for step in 0..8 {
+            let uneven = 0.02 * walking.random.next();
+            let at = part as f32 * 2.7 + step as f32 * STEP_TIME + uneven;
+            walking.play(at, Sound::Step(material));
+        }
+    }
+
+    let mut rock = Demo::new("rock");
+    rock.dig(0.0, 2.5, Material::Stone);
+
+    let mut dirt = Demo::new("dirt");
+    for block in 0..3 {
+        dirt.dig(block as f32 * 0.9, 0.5, Material::Earth);
+    }
+
+    let mut planks = Demo::new("planks");
+    for plank in 0..5 {
+        planks.play(plank as f32 * 0.4, Sound::Place(Material::Wood));
+    }
+
+    // Two steps, two hits, the break and the placing of each material.
+    let mut materials = Demo::new("materials");
+    for (part, material) in Material::ALL.into_iter().enumerate() {
+        let at = part as f32 * 3.4;
+        materials.play(at, Sound::Step(material));
+        materials.play(at + STEP_TIME, Sound::Step(material));
+        materials.play(at + 1.0, Sound::Hit(material));
+        materials.play(at + 1.25, Sound::Hit(material));
+        materials.play(at + 1.5, Sound::Break(material));
+        materials.play(at + 2.3, Sound::Place(material));
+    }
+
+    vec![
+        ("demo-a-walking", walking.samples),
+        ("demo-b-digging-rock", rock.samples),
+        ("demo-c-digging-dirt", dirt.samples),
+        ("demo-d-placing-planks", planks.samples),
+        ("demo-e-all-materials", materials.samples),
+    ]
+}
+
+/// Seconds from one step to the next at full speed.
+const STEP_TIME: f32 = 0.267;
+
+/// Saves all sounds and some demos as WAV files in a folder.
+pub fn save(folder: &Path) -> Result<(), Box<dyn Error>> {
+    std::fs::create_dir_all(folder)?;
+    for sound in Sound::all() {
+        let name = sound.file_name();
+        let samples = sound.make(&mut Random::from_text(&name));
+        std::fs::write(folder.join(name + ".wav"), wav(&samples))?;
+    }
+    for (name, samples) in demos() {
+        std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
+    }
+    Ok(())
+}
+
+/// A WAV file with one channel of 16-bit samples.
+fn wav(samples: &[f32]) -> Vec<u8> {
+    let size = samples.len() as u32 * 2;
+    let mut file = Vec::with_capacity(44 + size as usize);
+    file.extend(b"RIFF");
+    file.extend((36 + size).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16_u32.to_le_bytes());
+    file.extend(1_u16.to_le_bytes()); // PCM
+    file.extend(1_u16.to_le_bytes()); // Channels
+    file.extend(RATE.to_le_bytes());
+    file.extend((RATE * 2).to_le_bytes()); // Bytes per second
+    file.extend(2_u16.to_le_bytes()); // Bytes per sample
+    file.extend(16_u16.to_le_bytes()); // Bits per sample
+    file.extend(b"data");
+    file.extend(size.to_le_bytes());
+    for sample in samples {
+        let value = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+        file.extend(value.to_le_bytes());
+    }
+    file
+}
