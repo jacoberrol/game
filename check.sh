@@ -38,6 +38,7 @@ start test cargo test --workspace --locked
 start tools tools/test-secret.sh
 start commands tools/test-commands.sh
 start times tools/test-agent-times.sh
+start server tools/test-server.sh
 
 failed=0
 for i in "${!names[@]}"; do

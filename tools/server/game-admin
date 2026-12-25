@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Runs on the server: backs up and restores the world, and changes the version of the game.
+#
+#   sudo game-admin backup              make a backup now; it is never deleted
+#   sudo game-admin backups             list the backups
+#   sudo game-admin restore <backup>    go back to the world of a backup
+#   sudo game-admin release <version>   run another version; tools/server/deploy.sh does this
+set -euo pipefail
+
+releases=/opt/game/releases
+current=/opt/game/current
+units=/etc/systemd/system
+state=/var/lib/game
+world=$state/world.db
+backups=$state/backups
+log=/var/log/game-admin.log
+self=$(readlink -f "$0")
+
+fail() {
+  echo "$*" >&2
+  exit 1
+}
+
+# Runs a part of this script as the user of the game. SQLite then makes no files that the game
+# cannot write, and root never follows a link that the game could have made.
+as_game() {
+  runuser -u game -- "$self" "$@"
+}
+
+# Fails unless the file is a whole world.
+check() {
+  [ "$(sqlite3 -readonly "$1" 'PRAGMA integrity_check; SELECT count(*) FROM world')" = $'ok\n1' ] ||
+    fail "$1 is not a complete world"
+}
+
+# Copies the world, also while the game runs, and prints the name of the copy. A file with the
+# final name is always complete.
+back_up() {
+  local kind=$1 name partial
+  [ -f "$world" ] || fail "There is no world to back up"
+  find "$backups" -name '*.partial' -mmin +600 -delete
+  name=$(date -u +%Y%m%dT%H%M%SZ)-$kind.db
+  partial=$backups/$name.partial
+  sqlite3 -cmd '.timeout 10000' "$world" "VACUUM INTO '$partial'"
+  check "$partial"
+  sync "$partial"
+  mv "$partial" "$backups/$name"
+  sync "$backups"
+  prune
+  echo "$name"
+}
+
+# Keeps the 24 newest hourly backups, the last one of each of the 14 newest days, and the last
+# 10 from before a deploy.
+prune() {
+  local file name day last_day='' hours=0 days=0 deploys=0
+  while read -r file; do
+    name=${file##*/}
+    case $name in
+      *-hourly.db)
+        day=${name%%T*} hours=$((hours + 1))
+        if [ "$day" != "$last_day" ]; then
+          last_day=$day days=$((days + 1))
+          [ "$days" -gt 14 ] || continue
+        fi
+        [ "$hours" -le 24 ] || rm "$file"
+        ;;
+      *-deploy.db)
+        deploys=$((deploys + 1))
+        [ "$deploys" -le 10 ] || rm "$file"
+        ;;
+    esac
+  done < <(find "$backups" -name '*.db' | sort -r)
+}
+
+# Whether the game stays up and lets players connect.
+healthy() {
+  local process
+  . /etc/game.env
+  for _ in $(seq 60); do
+    # Not active: it ended, and systemd waits before it tries again.
+    systemctl is-active --quiet game || return 1
+    if answers; then
+      process=$(systemctl show --property MainPID --value game)
+      sleep 5
+      systemctl is-active --quiet game && answers &&
+        [ "$(systemctl show --property MainPID --value game)" = "$process" ]
+      return
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Asks for a WebSocket like a player, but does not join. curl then waits for more until its time
+# is over.
+answers() {
+  local status
+  status=$(curl --silent --output /dev/null --write-out '%{http_code}' --http1.1 --max-time 2 \
+    --header 'Connection: Upgrade' --header 'Upgrade: websocket' \
+    --header 'Sec-WebSocket-Version: 13' --header 'Sec-WebSocket-Key: Z2FtZS1oZWFsdGgtY2hrIQ==' \
+    "http://$GAME_LISTEN/play") || true
+  [ "$status" = 101 ]
+}
+
+# Copies a backup next to the world, which needs the space for it but changes nothing yet.
+prepare_world() {
+  [ -f "$backups/$1" ] || fail "There is no backup $1. See: sudo game-admin backups"
+  check "$backups/$1"
+  cp "$backups/$1" "$world.restored"
+  sync "$world.restored"
+}
+
+# Puts the prepared world in place, while the game is stopped. The world from before moves to
+# another folder. If the machine stops in between, the game does not start until a restore is
+# complete.
+replace_world() {
+  local old file
+  old=$state/replaced/$(date -u +%Y%m%dT%H%M%SZ)
+  mkdir -p "$old"
+  touch "$state/restoring"
+  sync "$state"
+  for file in "$world" "$world-wal" "$world-shm"; do
+    [ ! -e "$file" ] || mv "$file" "$old/"
+  done
+  mv "$world.restored" "$world"
+  sync "$old" "$state"
+  rm "$state/restoring"
+  echo "The world from before is in $old"
+}
+
+# Makes a version the one that runs, with its own service files.
+use() {
+  cp "$releases/$1"/game*.service "$releases/$1"/game*.timer "$units/" &&
+    ln -sfn "$releases/$1" "$current" &&
+    systemctl daemon-reload &&
+    systemctl enable --quiet game game-backup.timer
+}
+
+start() {
+  systemctl start game game-backup.timer
+}
+
+# Also ends a backup that is being made. SQLite must not have the world open when it is replaced.
+stop() {
+  systemctl stop game-backup.timer game-backup.service game
+}
+
+release() {
+  local version=$1 previous='' backup='' began name
+  "$releases/$version/game-server" --version || fail "This version cannot run here. Nothing was changed"
+  [ ! -e "$state/restoring" ] || fail "A restore did not finish. Do that first. Nothing was changed"
+  [ ! -L "$current" ] || previous=$(basename "$(readlink "$current")")
+
+  [ -z "$previous" ] || stop
+  if [ -f "$world" ]; then
+    if ! backup=$(as_game backup deploy); then
+      [ -z "$previous" ] || start
+      fail "NOT DEPLOYED: the backup failed. Nothing was changed"
+    fi
+    echo "Backup: $backup"
+  fi
+
+  began=$(date +%s)
+  if use "$version" && start && healthy; then
+    echo "Version $version runs"
+    # Five versions are enough to go back to.
+    find "$releases" -mindepth 1 -maxdepth 1 | sort -r | tail -n +6 | while read -r name; do
+      case ${name##*/} in "$version" | "$previous") ;; *) rm -r "$name" ;; esac
+    done
+    return
+  fi
+
+  echo "Version $version is not healthy. Its last messages:"
+  journalctl --unit game --since "@$began" --lines 20 --no-pager --output cat || true
+  stop
+  if [ -n "$previous" ]; then
+    use "$previous"
+  else
+    systemctl disable --quiet game game-backup.timer
+    rm "$current"
+  fi
+  if [ -n "$backup" ]; then
+    as_game prepare-world "$backup" && as_game replace-world ||
+      fail "NOT DEPLOYED, and the game is stopped: the world of $backup could not be put back"
+  fi
+  [ -n "$previous" ] || fail "NOT DEPLOYED: there is no version from before, so the game is stopped"
+  start
+  healthy || fail "NOT DEPLOYED, and version $previous is not healthy either. See: journalctl -u game"
+  fail "NOT DEPLOYED: version $previous runs again, with the world from before"
+}
+
+restore() {
+  [ -L "$current" ] || fail "There is no version of the game yet. Deploy first"
+  as_game prepare-world "$1"
+  stop
+  as_game replace-world
+  start
+  healthy || fail "The game is not healthy with this world. See: journalctl -u game"
+  echo "The world of $1 runs"
+}
+
+# Runs a command apart from this connection, so that it also ends well if the connection breaks,
+# and only one at a time. The log keeps what the last one printed.
+apart() {
+  local code=0
+  systemd-run --quiet --collect --wait --unit game-admin \
+    --property "StandardOutput=truncate:$log" --property "StandardError=append:$log" \
+    "$self" "$@" || code=$?
+  cat "$log"
+  return "$code"
+}
+
+[ "$(id -u)" = 0 ] || [ "$(id -un)" = game ] || fail "Use sudo"
+case "${1:-} $#" in
+  'backup 1') apart backup-now ;;
+  'backups 1') ls -lh "$backups" ;;
+  'restore 2') apart restore-now "$2" ;;
+  'release 2') apart release-now "$2" ;;
+  # Parts of the others, and the hourly backup.
+  'backup-now 1') as_game backup manual ;;
+  'backup 2') back_up "$2" ;;
+  'restore-now 2') restore "$2" ;;
+  'release-now 2') release "$2" ;;
+  'prepare-world 2') prepare_world "$2" ;;
+  'replace-world 1') replace_world ;;
+  *) sed -n '2,/^set/s/^# \{0,1\}//p' "$0" >&2 && exit 2 ;;
+esac

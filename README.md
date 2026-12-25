@@ -52,5 +52,6 @@ and closes them again. It also opens and closes doors. Hold space to climb a lad
 
 - [Game design](docs/design.md)
 - [Architecture](docs/architecture.md)
+- [Run the shared server](docs/deploy.md)
 - [Roadmap](docs/roadmap.md)
 - [How the agents work](docs/workflow.md)

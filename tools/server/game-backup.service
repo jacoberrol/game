@@ -1,0 +1,8 @@
+[Unit]
+Description=Backup of the game world
+ConditionPathExists=/var/lib/game/world.db
+
+[Service]
+Type=oneshot
+User=game
+ExecStart=/opt/game/current/game-admin backup hourly

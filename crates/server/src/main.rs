@@ -6,7 +6,7 @@ use clap::Parser;
 use game_server::{ClockOptions, Config, SavingError, WorldFile};
 use tokio::net::TcpListener;
 
-/// The game server. Control-C saves the world and stops it.
+/// The game server. Control-C or SIGTERM saves the world and stops it.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -46,10 +46,27 @@ async fn run(args: Args) -> Result<(), SavingError> {
         ..Config::default()
     };
     let stop = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("Control-C will not save the last second: {error}");
+        if let Err(error) = stop_signal().await {
+            eprintln!("Stopping will not save the last second: {error}");
             std::future::pending().await
         }
     };
     game_server::serve_until(listener, config, stop).await
+}
+
+/// Ends when the program should stop. Control-C asks for that in a terminal, and SIGTERM is how
+/// systemd and `kill` do it.
+#[cfg(unix)]
+async fn stop_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn stop_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
 }

@@ -28,6 +28,15 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
-      # For the sound of the client.
-      - run: sudo apt-get update && sudo apt-get install --yes libasound2-dev
+      # For the sound of the client, and for the tests of the server scripts.
+      - run: sudo apt-get update && sudo apt-get install --yes libasound2-dev sqlite3
       - run: ./check.sh
+
+  server:
+    # Not a required check. It runs beside the other one, so that it slows nothing down.
+    name: server in a container
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: tools/server/test-in-container.sh
