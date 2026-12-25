@@ -1,5 +1,6 @@
 //! The game client.
 
+mod audio;
 mod bar;
 mod body;
 mod camera;
@@ -13,6 +14,7 @@ mod icons;
 mod light;
 mod mesh;
 mod network;
+mod noise;
 mod overlay;
 mod people;
 mod players;

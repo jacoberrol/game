@@ -28,4 +28,6 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
+      # For the sound of the client.
+      - run: sudo apt-get update && sudo apt-get install --yes libasound2-dev
       - run: ./check.sh

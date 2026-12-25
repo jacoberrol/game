@@ -16,16 +16,19 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::audio::Audio;
 use crate::bar::Bar;
 use crate::camera::Camera;
 use crate::flight::Flight;
 use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::light::Daylight;
+use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::render::{Gpu, Highlight, Scene};
 use crate::session::{Hands, Session};
 use crate::solo::Solo;
+use crate::sound::Sound;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
 /// hidden.
@@ -121,13 +124,19 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } if game.controls.captured => {
                 let scale = game.window.scale_factor();
-                game.bar.go_on(game.controls.wheel(delta, scale));
+                if game.bar.go_on(game.controls.wheel(delta, scale)) {
+                    game.hear(vec![Noise::own(Sound::Choose)]);
+                }
             }
             // Repeats of a held key would press it again after switching the camera.
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == KeyCode::Escape {
                         game.release_mouse();
+                    } else if key == KeyCode::KeyM {
+                        if event.state.is_pressed() {
+                            game.audio.toggle();
+                        }
                     } else if key == KeyCode::KeyF
                         && event.state.is_pressed()
                         // Before that, the camera is not at the player's eyes yet.
@@ -138,8 +147,8 @@ impl ApplicationHandler for App {
                             game.session.move_to(place, Instant::now());
                         }
                     } else if let Some(place) = place_of(key).filter(|_| game.controls.captured) {
-                        if event.state.is_pressed() {
-                            game.bar.choose(place);
+                        if event.state.is_pressed() && game.bar.choose(place) {
+                            game.hear(vec![Noise::own(Sound::Choose)]);
                         }
                     } else {
                         game.controls.key(key, event.state.is_pressed());
@@ -178,6 +187,7 @@ struct GameWindow {
     controls: Controls,
     flight: Flight,
     bar: Bar,
+    audio: Audio,
     /// Of the items in the current game, once there is one.
     icons: Option<Icons>,
     /// When to try again to draw the window, if that failed.
@@ -237,6 +247,7 @@ impl GameWindow {
             controls: Controls::default(),
             flight: Flight::new(solo, Instant::now()),
             bar: Bar::default(),
+            audio: Audio::start(),
             icons: None,
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
@@ -322,11 +333,19 @@ impl GameWindow {
         if self.session.tick(now, input, hands) {
             self.controls.forget_taps();
         }
+        if let Some(game) = self.session.game_mut() {
+            let noises = game.take_noises();
+            self.hear(noises);
+        }
         if self.draw_at.is_some_and(|at| at <= now) {
             self.draw_at = None;
             self.window.request_redraw();
         }
         self.session.next_tick()
+    }
+
+    fn hear(&self, noises: Vec<Noise>) {
+        self.audio.play(noises, &self.camera);
     }
 
     /// Draws a frame. Returns false if the window cannot be drawn now, and true if the next
@@ -365,6 +384,7 @@ impl GameWindow {
             }
             status.extend(self.flight.notice(now));
         }
+        status.extend(self.audio.status());
         let digging = self.session.digging(now);
         let mut hud = None;
         self.scene.highlighted = None;

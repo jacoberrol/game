@@ -21,6 +21,11 @@ impl Random {
         ((bits ^ (bits >> 31)) >> 40) as f32 / (1 << 24) as f32
     }
 
+    /// From `low` to just below `high`.
+    pub fn between(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.next()
+    }
+
     /// One of the items, all equally likely. There must be at least one.
     pub fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[(self.next() * items.len() as f32) as usize]

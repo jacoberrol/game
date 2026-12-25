@@ -5,6 +5,8 @@ use std::error::Error;
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::path::Path;
 
+use game_core::catalog::Material;
+
 use crate::random::Random;
 
 /// Samples per second.
@@ -15,36 +17,13 @@ const PEAK: f32 = 0.7;
 /// The loudness of a sound at 0 dB, as the average level of its loudest tenth of a second.
 const LOUDNESS: f32 = 0.075;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Material {
-    Earth,
-    Stone,
-    Wood,
-    Metal,
-    Glass,
-    Cloth,
-    Leaves,
+/// Whether something rings when touched. Such a thing must keep its brightness from one sound to
+/// the next, because the ear hears a tune in every change.
+fn rings(material: Material) -> bool {
+    matches!(material, Material::Metal | Material::Glass)
 }
 
-impl Material {
-    pub const ALL: [Self; 7] = [
-        Self::Earth,
-        Self::Stone,
-        Self::Wood,
-        Self::Metal,
-        Self::Glass,
-        Self::Cloth,
-        Self::Leaves,
-    ];
-
-    /// Whether it rings when touched. Such a thing must keep its brightness from one sound to the
-    /// next, because the ear hears a tune in every change.
-    fn rings(self) -> bool {
-        matches!(self, Self::Metal | Self::Glass)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sound {
     Hit(Material),
     Break(Material),
@@ -57,7 +36,7 @@ pub enum Sound {
 }
 
 impl Sound {
-    fn all() -> Vec<Self> {
+    pub fn all() -> Vec<Self> {
         let of_blocks = [Self::Hit, Self::Break, Self::Place, Self::Step];
         let mut all: Vec<Self> = of_blocks
             .iter()
@@ -67,7 +46,7 @@ impl Sound {
         all
     }
 
-    fn file_name(self) -> String {
+    pub fn file_name(self) -> String {
         match self {
             Self::Hit(material) => format!("hit-{material:?}"),
             Self::Break(material) => format!("break-{material:?}"),
@@ -81,14 +60,20 @@ impl Sound {
 
     /// How loud it is compared with a breaking block, in decibels.
     fn level(self) -> f32 {
-        match self {
-            Self::Break(_) => 0.0,
-            Self::Place(_) => -1.0,
-            Self::Hit(_) | Self::Land => -3.0,
-            Self::PickUp => -4.0,
-            Self::Step(_) => -6.0,
-            Self::Jump | Self::Choose => -8.0,
-        }
+        // It has only low tones, which would need more strength than there is.
+        let muffled = match self.material() {
+            Some(Material::Cloth) => -5.0,
+            _ => 0.0,
+        };
+        muffled
+            + match self {
+                Self::Break(_) => 0.0,
+                Self::Place(_) => -1.0,
+                Self::Hit(_) | Self::Land => -3.0,
+                Self::PickUp => -4.0,
+                Self::Step(_) => -6.0,
+                Self::Jump | Self::Choose => -8.0,
+            }
     }
 
     fn material(self) -> Option<Material> {
@@ -101,16 +86,14 @@ impl Sound {
         }
     }
 
-    /// Makes the sound. It differs a little each time. `second` is another version to choose from:
-    /// stone that is still lower when dug, and metal that rings for longer.
-    pub fn make(self, random: &mut Random, second: bool) -> Vec<f32> {
+    /// Makes the sound. It differs a little each time.
+    pub fn make(self, random: &mut Random) -> Vec<f32> {
         let vary = random.next() - 0.5;
         let weight = match self {
-            Self::Hit(Material::Stone) | Self::Break(Material::Stone) if second => HEAVIER,
             Self::Hit(Material::Stone) | Self::Break(Material::Stone) => HEAVY,
             _ => 1.0,
         };
-        let tune = if self.material().is_some_and(Material::rings) {
+        let tune = if self.material().is_some_and(rings) {
             1.0 + 0.02 * vary
         } else {
             2_f32.powf(vary * 0.2) / weight
@@ -128,7 +111,9 @@ impl Sound {
             Self::Place(material) => {
                 // It touches, then settles.
                 canvas.touch(material, 0.0, 0.88, 1.0);
-                canvas.touch(material, 0.055, 0.97, 0.35);
+                if material != Material::Cloth {
+                    canvas.touch(material, 0.055, 0.97, 0.35);
+                }
                 if material == Material::Earth {
                     canvas.thump(0.0, 170.0, 0.035, 0.25);
                 } else {
@@ -161,7 +146,7 @@ impl Sound {
         | Self::Break(Material::Metal)
         | Self::Place(Material::Metal) = self
         {
-            canvas.resound(if second { LONG_RING } else { SHORT_RING });
+            canvas.resound(METAL_RING);
         }
         finish(canvas.samples, self.level())
     }
@@ -183,7 +168,7 @@ impl Canvas<'_> {
     /// Something soft but firm touches the material.
     fn touch(&mut self, material: Material, at: f32, pitch: f32, gain: f32) {
         let tune = self.tune;
-        if !material.rings() {
+        if !rings(material) {
             self.tune *= pitch;
         }
         match material {
@@ -239,9 +224,10 @@ impl Canvas<'_> {
                 self.grains(at + 0.003, 0.025, 4, [1800.0, 4400.0], 0.002, 0.25 * gain);
             }
             Material::Cloth => {
-                self.noise(at, 0.016, 0.03, [110.0, 480.0], gain);
-                self.noise(at + 0.02, 0.035, 0.03, [1000.0, 3200.0], 0.3 * gain);
-                self.grains(at + 0.02, 0.1, 5, [1000.0, 3000.0], 0.01, 0.2 * gain);
+                // Like a fist on a pillow: it starts softly, is dull and is over at once.
+                self.push(at, 0.006, [170.0, 390.0], 1.3 * gain);
+                self.noise(at, 0.014, 0.014, [150.0, 380.0], 0.5 * gain);
+                self.noise(at + 0.006, 0.014, 0.012, [400.0, 1000.0], 0.025 * gain);
             }
             Material::Leaves => {
                 self.noise(at, 0.012, 0.025, [1000.0, 3600.0], 0.13 * gain);
@@ -285,9 +271,9 @@ impl Canvas<'_> {
                 self.grains(0.02, 0.3, 26, [1500.0, 4600.0], 0.003, 0.45);
             }
             Material::Cloth => {
-                // It tears softly, then drops.
-                self.grains(0.01, 0.12, 40, [800.0, 2800.0], 0.005, 0.45);
-                self.noise(0.1, 0.03, 0.05, [110.0, 500.0], 0.8);
+                // It flops down.
+                self.push(0.075, 0.008, [150.0, 340.0], 0.6);
+                self.noise(0.07, 0.02, 0.016, [140.0, 330.0], 0.35);
             }
             Material::Leaves => {
                 self.noise(0.02, 0.05, 0.07, [900.0, 3400.0], 0.14);
@@ -424,11 +410,7 @@ impl Canvas<'_> {
         gain: f32,
     ) {
         let [low, high] = band.map(|edge| edge * self.tune);
-        let mut filters = [
-            Filter::high_pass(low),
-            Filter::low_pass(high),
-            Filter::low_pass(high),
-        ];
+        let mut filters = band_filters([low, high]);
         // As loud for a narrow band as for a wide one.
         let gain = gain * 0.5 * (RATE_F / 2.0 / (high - low)).sqrt();
         self.add(at, attack + decay * 8.0, |time| {
@@ -442,6 +424,21 @@ impl Canvas<'_> {
                 * filters
                     .iter_mut()
                     .fold(white, |value, filter| filter.next(value))
+        });
+    }
+
+    /// A single soft push, which is dull and has no tone at all.
+    fn push(&mut self, at: f32, length: f32, band: [f32; 2], gain: f32) {
+        let mut filters = band_filters(band.map(|edge| edge * self.tune));
+        self.add(at, length + 0.05, |time| {
+            let swell = if time < length {
+                0.5 - 0.5 * (TAU * time / length).cos()
+            } else {
+                0.0
+            };
+            gain * filters
+                .iter_mut()
+                .fold(swell, |value, filter| filter.next(value))
         });
     }
 
@@ -471,6 +468,15 @@ impl Canvas<'_> {
     fn between(&mut self, [low, high]: [f32; 2]) -> f32 {
         low + (high - low) * self.random.next()
     }
+}
+
+/// Lets through what is between two frequencies.
+fn band_filters([low, high]: [f32; 2]) -> [Filter; 3] {
+    [
+        Filter::high_pass(low),
+        Filter::low_pass(high),
+        Filter::low_pass(high),
+    ]
 }
 
 /// A second-order filter, from the well-known audio cookbook by Robert Bristow-Johnson.
@@ -567,21 +573,19 @@ fn loudness(samples: &[f32]) -> f32 {
 /// Several sounds one after another, to hear how they work together.
 struct Demo {
     samples: Vec<f32>,
-    second: bool,
     random: Random,
 }
 
 impl Demo {
-    fn new(name: &str, second: bool) -> Self {
+    fn new(name: &str) -> Self {
         Self {
             samples: Vec::new(),
-            second,
             random: Random::from_text(name),
         }
     }
 
     fn play(&mut self, at: f32, sound: Sound) {
-        let sound = sound.make(&mut self.random, self.second);
+        let sound = sound.make(&mut self.random);
         // Loudness varies by up to 1.5 dB each way.
         let volume = 10_f32.powf((self.random.next() - 0.5) * 3.0 / 20.0);
         let start = (at * RATE_F) as usize;
@@ -602,65 +606,18 @@ impl Demo {
     }
 }
 
-fn demos() -> Vec<(&'static str, Vec<f32>)> {
-    let mut walking = Demo::new("walking", false);
-    for (part, material) in [Material::Earth, Material::Stone, Material::Wood]
-        .into_iter()
-        .enumerate()
-    {
-        for step in 0..8 {
-            let uneven = 0.02 * walking.random.next();
-            let at = part as f32 * 2.7 + step as f32 * STEP_TIME + uneven;
-            walking.play(at, Sound::Step(material));
-        }
-    }
-
-    let mut rock = Demo::new("rock", false);
-    rock.dig(0.0, 2.5, Material::Stone);
-
-    let mut dirt = Demo::new("dirt", false);
-    for block in 0..3 {
-        dirt.dig(block as f32 * 0.9, 0.5, Material::Earth);
-    }
-
-    let mut planks = Demo::new("planks", false);
-    for plank in 0..5 {
-        planks.play(plank as f32 * 0.4, Sound::Place(Material::Wood));
-    }
-
-    // Two steps, two hits, the break and the placing of each material.
-    let mut materials = Demo::new("materials", false);
-    for (part, material) in Material::ALL.into_iter().enumerate() {
-        let at = part as f32 * 3.4;
-        materials.play(at, Sound::Step(material));
-        materials.play(at + STEP_TIME, Sound::Step(material));
-        materials.play(at + 1.0, Sound::Hit(material));
-        materials.play(at + 1.25, Sound::Hit(material));
-        materials.play(at + 1.5, Sound::Break(material));
-        materials.play(at + 2.3, Sound::Place(material));
-    }
-
-    vec![
-        ("demo-a-walking", walking.samples),
-        ("demo-b-digging-rock", rock.samples),
-        ("demo-c-digging-dirt", dirt.samples),
-        ("demo-d-placing-planks", planks.samples),
-        ("demo-e-all-materials", materials.samples),
-    ]
-}
-
 /// What a player does with one material, as it sounds in the game.
-fn actions(material: Material, second: bool) -> [(&'static str, Vec<f32>); 3] {
-    let mut walking = Demo::new("walking", second);
+fn actions(material: Material) -> [(&'static str, Vec<f32>); 3] {
+    let mut walking = Demo::new("walking");
     for step in 0..10 {
         let uneven = 0.02 * walking.random.next();
         walking.play(step as f32 * STEP_TIME + uneven, Sound::Step(material));
     }
-    let mut digging = Demo::new("digging", second);
+    let mut digging = Demo::new("digging");
     for block in 0..2 {
         digging.dig(block as f32 * 2.3, 1.5, material);
     }
-    let mut placing = Demo::new("placing", second);
+    let mut placing = Demo::new("placing");
     for block in 0..5 {
         placing.play(block as f32 * 0.5, Sound::Place(material));
     }
@@ -671,44 +628,28 @@ fn actions(material: Material, second: bool) -> [(&'static str, Vec<f32>); 3] {
     ]
 }
 
-/// How much lower and heavier stone is when dug than when walked on, in two versions.
+/// How much lower and heavier stone is when dug than when walked on.
 const HEAVY: f32 = 1.34;
-const HEAVIER: f32 = 1.72;
 
 /// How strong the ring of metal is, and the seconds until its lowest tone is down to a third.
 const RING_GAIN: f32 = 0.4;
-const SHORT_RING: f32 = 0.15;
-const LONG_RING: f32 = 0.33;
+const METAL_RING: f32 = 0.15;
 
 /// Seconds from one step to the next at full speed.
 const STEP_TIME: f32 = 0.267;
 
-/// Saves all sounds and some demos as WAV files in a folder.
+/// Saves all sounds as WAV files in a folder, and what they are like in use.
 pub fn save(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(folder)?;
     for sound in Sound::all() {
         let name = sound.file_name();
-        let samples = sound.make(&mut Random::from_text(&name), false);
+        let samples = sound.make(&mut Random::from_text(&name));
         std::fs::write(folder.join(name + ".wav"), wav(&samples))?;
     }
-    for (name, samples) in demos() {
-        std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
-    }
-    let second = [Material::Metal, Material::Stone].map(|material| (material, true));
-    for (material, second) in Material::ALL
-        .map(|material| (material, false))
-        .into_iter()
-        .chain(second)
-    {
-        let ending = match (material, second) {
-            (Material::Metal, false) => "-ring-short",
-            (Material::Metal, true) => "-ring-long",
-            (_, false) => "",
-            (_, true) => "-lower",
-        };
-        let folder = folder.join(format!("{material:?}{ending}").to_lowercase());
+    for material in Material::ALL {
+        let folder = folder.join(format!("{material:?}").to_lowercase());
         std::fs::create_dir_all(&folder)?;
-        for (name, samples) in actions(material, second) {
+        for (name, samples) in actions(material) {
             std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
         }
     }
@@ -736,4 +677,79 @@ fn wav(samples: &[f32]) -> Vec<u8> {
         file.extend(value.to_le_bytes());
     }
     file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Some variants of every sound.
+    fn made() -> Vec<(Sound, Vec<f32>)> {
+        let variants = |sound: Sound| {
+            (0..4).map(move |number| {
+                let mut random = Random::from_text(&format!("{} {number}", sound.file_name()));
+                (sound, sound.make(&mut random))
+            })
+        };
+        Sound::all().into_iter().flat_map(variants).collect()
+    }
+
+    #[test]
+    fn sounds_are_clean() {
+        for (sound, samples) in made() {
+            // Also false for what is not a number.
+            assert!(samples.iter().all(|s| s.abs() <= PEAK), "{sound:?}");
+            let seconds = samples.len() as f32 / RATE_F;
+            assert!((0.03..1.5).contains(&seconds), "{sound:?}: {seconds}");
+            // Otherwise there is a click.
+            assert!(samples[0].abs() < 0.0005, "{sound:?}: {}", samples[0]);
+            assert_eq!(samples.last(), Some(&0.0), "{sound:?}");
+            let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+            assert!(mean.abs() < 0.003, "{sound:?}: {mean}");
+        }
+    }
+
+    #[test]
+    fn all_materials_are_as_loud_as_meant() {
+        for (sound, samples) in made() {
+            let part = loudness(&samples) / (LOUDNESS * 10_f32.powf(sound.level() / 20.0));
+            // Rounding off the peaks takes a little away.
+            assert!((0.7..1.05).contains(&part), "{sound:?}: {part}");
+        }
+    }
+
+    #[test]
+    fn no_two_sounds_are_the_same() {
+        let all = made();
+        for (index, (sound, samples)) in all.iter().enumerate() {
+            for (other, others) in &all[..index] {
+                assert!(samples != others, "{sound:?} and {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn saves_every_sound_and_a_folder_for_each_material() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let folder = folder.path().join("new");
+        save(&folder).unwrap();
+
+        let single = |sound: Sound| format!("{}.wav", sound.file_name());
+        let mut names: Vec<_> = Sound::all().into_iter().map(single).collect();
+        for material in Material::ALL {
+            let material = format!("{material:?}").to_lowercase();
+            let of_material = |what| format!("{material}/{what}.wav");
+            names.extend(["walking", "digging", "placing"].map(of_material));
+        }
+        assert_eq!(names.len(), 32 + 21);
+        for name in names {
+            let file = std::fs::read(folder.join(&name)).unwrap();
+            let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+            assert_eq!(&file[..4], b"RIFF", "{name}");
+            assert_eq!(number(4) as usize, file.len() - 8, "{name}");
+            assert_eq!(number(24), RATE, "{name}");
+            assert_eq!(number(40) as usize, file.len() - 44, "{name}");
+            assert!(file[44..].iter().any(|byte| *byte != 0), "{name}");
+        }
+    }
 }

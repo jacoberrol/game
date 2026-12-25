@@ -51,17 +51,21 @@ impl Bar {
         (std::array::from_fn(item), self.chosen - first)
     }
 
-    /// Chooses one of the places that are shown.
-    pub fn choose(&mut self, place: usize) {
+    /// Chooses one of the places that are shown. Returns whether that is another one.
+    pub fn choose(&mut self, place: usize) -> bool {
+        let before = self.chosen;
         self.chosen = self.first() + place.min(PLACES - 1);
+        self.chosen != before
     }
 
     /// Goes on by some places, and from the last to the first. With many items, this also
-    /// changes which are shown.
-    pub fn go_on(&mut self, places: i32) {
+    /// changes which are shown. Returns whether that is another place.
+    pub fn go_on(&mut self, places: i32) -> bool {
+        let before = self.chosen;
         let used = self.items.iter().rposition(Option::is_some);
         let count = (used.map_or(1, |last| last + 1)).next_multiple_of(PLACES);
         self.chosen = (self.chosen as i32 + places).rem_euclid(count as i32) as usize;
+        self.chosen != before
     }
 
     fn first(&self) -> usize {
@@ -106,8 +110,11 @@ mod tests {
     #[test]
     fn keys_and_the_wheel_choose() {
         let mut bar = Bar::default();
-        bar.go_on(-1);
+        assert!(bar.go_on(-1));
         assert_eq!(bar.shown().1, 8);
+        // The same place again.
+        assert!(!bar.go_on(0));
+        assert!(!bar.choose(8));
 
         let ids: Vec<_> = (0..12).map(|n| format!("b{n}")).collect();
         update(
@@ -120,7 +127,7 @@ mod tests {
             bar.shown().0[..4],
             [Some("b9"), Some("b10"), Some("b11"), None]
         );
-        bar.choose(2);
+        assert!(bar.choose(2));
         assert_eq!(bar.item(), Some("b11"));
         bar.go_on(7);
         assert_eq!(bar.item(), Some("b0"));

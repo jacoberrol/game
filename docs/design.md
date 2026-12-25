@@ -22,9 +22,11 @@ proposed default. All numbers are first guesses, live in `data/*.toml`, and will
 | Offline | Estate keeps running; production stops when storage is full **(chosen by Jake)** |
 | Economy | Player market, with NPCs setting a price floor and ceiling **(chosen by Jake)** |
 | Resources | Wood, stone, ore, fiber, coal **(chosen by Jake)** |
+| Sound | Short, soft effects without a melody, made by code **(chosen by Jake)** |
 | Art | Storybook: softly rounded blocks, soft and leafy tree tops in several shapes, small 3D plants, and warm, uneven paint with pen lines **(chosen by Jake)**. The first 16 px pixel art set is kept as a saved option |
 
-Not in the first version: combat, monsters, hunger, death, farming, sound, mobile clients.
+Not in the first version: combat, monsters, hunger, death, farming, music, background sounds such
+as wind and birds, mobile clients.
 
 ## Day, night and seasons
 
@@ -88,6 +90,20 @@ are worth competing for.
 - Players dig and place up to 5 m from their eyes. They point at the first block that is solid
   or can be dug, such as a fiber plant.
 - A block goes in an empty place next to another block, and a solid one never inside a player.
+
+## Sounds
+
+- There are sounds for hitting a block while digging, a block breaking, placing, picking something
+  up, steps, jumping, landing, and choosing in the item bar.
+- Digging, placing and steps sound like the material: earth, stone, wood, metal, glass, cloth or
+  leaves. They are dull impacts with some grit, not notes. Only metal rings on after a hit, and
+  shoes dampen it **(all chosen by Jake)**.
+- Repeated sounds differ a little, so that digging does not sound like a machine.
+- The blocks that others dig and place, and their steps, are heard from their direction and fade
+  with distance: blocks up to 32 m away, and steps up to 20 m. The steps of others are quiet, so
+  that a crowd does not hide what you do yourself.
+- You hear others break a block, but not each hit before that.
+- M switches the sound off and on.
 
 ## Crafting
 

@@ -3,7 +3,8 @@
 A multiplayer voxel game about building an estate and keeping it: gather, build, automate
 and trade. Early development, macOS first.
 
-You need [Rust](https://rustup.rs). From anywhere in this folder:
+You need [Rust](https://rustup.rs), and on Linux also the ALSA headers (`libasound2-dev` on Debian
+and Ubuntu). From anywhere in this folder:
 
     cargo solo     # play alone, without a server
 
@@ -41,7 +42,7 @@ example `cargo play --name Ann` or `cargo play --help`. You can also
 
 Click the window to play. Look with the mouse, walk with W, A, S and D, and jump with space.
 Hold the left button to dig, and click the right one to place the chosen block. The number
-keys and the wheel choose it. Escape gives the mouse back.
+keys and the wheel choose it. Escape gives the mouse back. M switches the sound off and on.
 
 - [Game design](docs/design.md)
 - [Architecture](docs/architecture.md)
