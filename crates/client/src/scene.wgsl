@@ -29,6 +29,7 @@ const CHEST = 14u;
 // The numbers of `Side` in `mesh.rs`. Those before are the sides of a cube.
 const UP = 1u;
 const DOWN = 4u;
+const SOUTH = 2u;
 const BALL = 6u;
 const SPROUT = 7u;
 
@@ -39,6 +40,9 @@ const PETALS = 4u;
 const AUTUMN = 7u;
 const FLOWER_CENTER = 10u;
 const NOTCH = 11u;
+
+// The side of a chest with the lock, because blocks have no direction.
+const LOCK_SIDE = SOUTH;
 
 const FLOWER_CENTER_COLOR = vec3f(0.93, 0.62, 0.16);
 
@@ -431,30 +435,23 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
         }
         case PLATES: {
             seam_ink = 0.9;
-            let edge = min(min(to_edges.x, to_edges.y), min(to_edges.z, to_edges.w));
-            let tint = 1.0 + 0.08 * (hash3(input.block) - 0.5);
-            // Raised bars around the plate and across it, or it would look like a window.
-            let soft = 0.004 + 0.7 * pixel;
-            let across = min(abs(face.x - face.y), abs(face.x + face.y - 1.0)) * 0.707;
-            let bar = max(0.17 - edge, 0.055 - across);
-            let on_bar = soft_step(0.0, bar, soft);
-            let plate = mix(a, c, 0.7) * (1.0 + 1.2 * wash(p * 1.3, pixel * 1.3));
-            let worn = 0.6 * patches(0.6, p * 1.5 + 7.0, pixel * 1.5);
-            let metal = mix(a, b, worn) * (1.0 + wash(p * 1.4 + 7.0, pixel * 1.4));
-            color = mix(plate, metal, on_bar) * tint;
-            ink = pen_line(bar, p, 0.008, pixel) * 0.8;
-            // A rivet in each corner and halfway.
-            let corner = 0.5 - abs(face - 0.5);
+            // Each plate a little lighter or darker, with broad soft patches of sheen.
+            let tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
+            let sheen = noise_at(vec2f(q.x + q.y, (q.y - q.x) * 0.35) * 0.9 + 17.0, pixel);
+            color = mix(a, b, 0.45 * soft_step(0.58, sheen, 0.03 + pixel));
+            color = mix(color, c, 0.35 * soft_step(0.66, 1.0 - sheen, 0.03 + pixel));
+            color *= tint * (1.0 + wash(p * 1.1, pixel * 1.1));
+            // A rivet in each corner and halfway between them.
+            let from_corner = 0.5 - abs(face - 0.5);
             let rivet = min(
-                length(corner - 0.088),
-                min(length(corner - vec2f(0.088, 0.5)), length(corner - vec2f(0.5, 0.088))),
+                length(from_corner - 0.11),
+                min(length(from_corner - vec2f(0.11, 0.5)), length(from_corner - vec2f(0.5, 0.11))),
             );
-            color = mix(color, b * 1.1, smoothstep(0.045 + pixel, 0.040, rivet) * near);
-            ink = max(ink, smoothstep(0.009 + pixel, 0.005, abs(rivet - 0.045)) * 0.85);
+            color = mix(color, b, smoothstep(0.042 + pixel, 0.037, rivet) * near);
+            ink = smoothstep(0.009 + pixel, 0.005, abs(rivet - 0.042)) * 0.8;
         }
         case LAMP: {
             seam_ink = 0.9;
-            let edge = min(min(to_edges.x, to_edges.y), min(to_edges.z, to_edges.w));
             color = a * (1.0 + 1.2 * wash(p * 1.5, pixel * 1.5));
             if side == UP || side == DOWN {
                 // A lid with a ring to carry it by.
@@ -482,10 +479,9 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
         case CHEST: {
             seam_ink = 0.9;
             let edge = min(min(to_edges.x, to_edges.y), min(to_edges.z, to_edges.w));
-            let upright = side != UP && side != DOWN;
             // Boards, darker ones around them, and a lid.
             let board = floor(face.y * 4.0);
-            let random = hash2(vec2f(board, hash3(input.block) * 50.0) + 0.5);
+            let random = mix(hash2(vec2f(board, hash3(input.block) * 50.0) + 0.5), 0.5, smoothstep(0.1, 0.4, pixel));
             color = mix(a, b, random) * (1.0 + wash(p * vec2f(0.8, 2.2), pixel * 2.2));
             let gap = min(fract(face.y * 4.0), 1.0 - fract(face.y * 4.0)) / 4.0;
             ink = pen(gap, p, 0.009, pixel) * 0.8;
@@ -493,19 +489,18 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
             ink = max(ink, pen(grain * 0.09, p * vec2f(1.0, 9.0), 0.005, pixel * 0.5) * 0.3);
             let frame = 1.0 - soft_step(0.13, edge, 0.004 + 0.7 * pixel);
             color = mix(color, a * vec3f(0.66, 0.60, 0.58) * (1.0 + wash(p * 1.7 + 5.0, pixel * 1.7)), frame);
-            ink = mix(ink, 0.0, frame);
-            ink = max(ink, pen_line(edge - 0.13, p, 0.009, pixel) * 0.85);
-            if upright {
+            ink = max(ink * (1.0 - frame), pen_line(edge - 0.13, p, 0.009, pixel) * 0.85);
+            if side != UP && side != DOWN {
                 let lid = face.y - 0.64;
                 ink = max(ink, pen_line(lid, p, 0.015, pixel));
                 color *= 1.0 - 0.25 * smoothstep(-0.07, 0.0, lid) * step(lid, 0.0) * near;
-                // The lock.
+            }
+            if side == LOCK_SIDE {
                 let from_lock = abs(face - vec2f(0.5, 0.60)) - vec2f(0.075, 0.095);
                 let lock = 0.03 - length(max(from_lock, vec2f())) - min(max(from_lock.x, from_lock.y), 0.0);
                 let on_lock = soft_step(0.0, lock, 0.004 + 0.7 * pixel);
                 color = mix(color, c * (1.0 + wash(p * 2.0, pixel * 2.0)), on_lock);
-                ink = mix(ink, 0.0, on_lock);
-                ink = max(ink, pen_line(lock, p, 0.010, pixel) * 0.9);
+                ink = max(ink * (1.0 - on_lock), pen_line(lock, p, 0.010, pixel) * 0.9);
                 let hole = min(length(face - vec2f(0.5, 0.62)) - 0.022,
                     max(abs(face.x - 0.5) - 0.010, abs(face.y - 0.585) - 0.03));
                 ink = max(ink, smoothstep(pixel, -0.004, hole));

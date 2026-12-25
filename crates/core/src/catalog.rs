@@ -127,12 +127,11 @@ pub enum Pattern {
     Tiles = 10,
     /// Stripes in two colors, and the stitches along the outer edges.
     Cloth = 11,
-    /// A metal plate behind bars with rivets: the bars, their light parts and rivets, and the
-    /// plate.
+    /// A smooth metal plate with rivets: the plate, its sheen and rivets, and its dark parts.
     Plates = 12,
     /// A frame around panes that shine: the frame, the light, and the light at the edges.
     Lamp = 13,
-    /// Two colors of boards with a lid, and the lock.
+    /// Two colors of boards with a lid, and the lock on the south side.
     Chest = 14,
 }
 

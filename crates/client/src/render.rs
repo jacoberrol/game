@@ -878,6 +878,7 @@ fn next_upload(terrain: &mut Terrain) -> Option<Upload> {
 
 #[cfg(test)]
 mod tests {
+    use game_core::catalog::Pattern;
     use wgpu::naga;
 
     use super::*;
@@ -927,6 +928,29 @@ mod tests {
             if source.contains("struct Figure") {
                 assert_eq!(size("Figure"), Some(size_of::<Placed>() as u32));
             }
+        }
+    }
+
+    #[test]
+    fn the_shader_has_the_numbers_of_all_patterns() {
+        for (name, pattern) in [
+            ("GRASS", Pattern::Grass),
+            ("DIRT", Pattern::Dirt),
+            ("ROCK", Pattern::Rock),
+            ("LOG", Pattern::Log),
+            ("LEAVES", Pattern::Leaves),
+            ("PLANT", Pattern::Plant),
+            ("PLANKS", Pattern::Planks),
+            ("BRICK", Pattern::Brick),
+            ("GLASS", Pattern::Glass),
+            ("TILES", Pattern::Tiles),
+            ("CLOTH", Pattern::Cloth),
+            ("PLATES", Pattern::Plates),
+            ("LAMP", Pattern::Lamp),
+            ("CHEST", Pattern::Chest),
+        ] {
+            let constant = format!("const {name} = {}u;", pattern as u32);
+            assert!(BLOCK_SHADER.contains(&constant), "no {constant}");
         }
     }
 

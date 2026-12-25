@@ -53,6 +53,16 @@ fn game_data_is_valid() {
 }
 
 #[test]
+fn every_block_has_a_look() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let missing: Vec<_> = (catalog.items().iter())
+        .filter(|item| (item.block.as_ref()).is_some_and(|block| block.look.is_none()))
+        .map(|item| item.id.as_str())
+        .collect();
+    assert!(missing.is_empty(), "these blocks have no look: {missing:?}");
+}
+
+#[test]
 fn every_crafted_item_has_a_recipe() {
     let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
     // Terrain blocks, including deposits, are generated with the world.
