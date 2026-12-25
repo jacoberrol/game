@@ -14,7 +14,7 @@ use game_core::position::{BlockPos, ChunkPos};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 
-use crate::mesh::{self, Looks, MAX_DETAIL, Mesh};
+use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh};
 
 const CHUNK: f32 = CHUNK_SIZE as f32;
 /// How far to see sideways, in blocks.
@@ -30,6 +30,11 @@ const DETAIL_SLACK: f32 = 8.0;
 /// Jobs handed out per thread, including results that are not taken yet. Few, so that the
 /// nearest columns go first when the camera moves, but enough to keep the threads busy.
 const JOBS_PER_THREAD: usize = 4;
+
+/// Most bytes that the mesh of a column can have.
+const COLUMN_LIMIT: usize = CHUNK_LIMIT * (WORLD_HEIGHT / CHUNK_SIZE) as usize;
+/// Most bytes for all meshes that are being built or wait to be taken.
+const WAITING_LIMIT: usize = 8 * COLUMN_LIMIT;
 
 /// A column of the world, counted in chunks along x and z.
 pub type Column = IVec2;
@@ -67,6 +72,13 @@ pub struct ColumnMesh {
     pub pieces: Vec<(IVec3, Mesh)>,
 }
 
+impl ColumnMesh {
+    /// In bytes.
+    fn size(&self) -> usize {
+        self.pieces.iter().map(|(_, mesh)| mesh.size()).sum()
+    }
+}
+
 struct Job {
     column: Column,
     detail: u8,
@@ -91,6 +103,9 @@ pub struct Terrain {
     ready: VecDeque<ColumnMesh>,
     /// Jobs handed out that have not come back.
     running: usize,
+    /// Whether some jobs were held back because there are enough for now.
+    held_back: bool,
+    waiting_limit: usize,
     threads: Vec<JoinHandle<()>>,
     /// Only `None` while dropping.
     channels: Option<(Sender<Job>, Receiver<ColumnMesh>)>,
@@ -117,6 +132,8 @@ impl Terrain {
             meshed: HashMap::new(),
             ready: VecDeque::new(),
             running: 0,
+            held_back: false,
+            waiting_limit: WAITING_LIMIT,
             threads,
             channels: Some((jobs, results)),
         }
@@ -172,12 +189,14 @@ impl Terrain {
 
     /// Whether everything in view that could be built at the last update is built and taken.
     pub fn is_complete(&self) -> bool {
-        self.running == 0 && self.ready.is_empty()
+        self.running == 0 && self.ready.is_empty() && !self.held_back
     }
 
-    /// Waits until another job is done. There must be one running.
+    /// Waits until another job is done, if one is running.
     pub fn wait(&mut self) {
-        if let Some((_, results)) = &self.channels {
+        if self.running > 0
+            && let Some((_, results)) = &self.channels
+        {
             let done = results.recv().expect("the terrain threads have stopped");
             self.finish(done);
         }
@@ -197,10 +216,9 @@ impl Terrain {
 
     fn hand_out_jobs(&mut self, position: Vec3) {
         let limit = self.threads.len() * JOBS_PER_THREAD;
+        let waiting: usize = self.ready.iter().map(ColumnMesh::size).sum();
+        self.held_back = false;
         for column in columns_in_view(position, self.view_distance) {
-            if self.running + self.ready.len() >= limit {
-                return;
-            }
             // One at a time for each column, so that the newest mesh is the last to come.
             let meshed = self.meshed.get(&column);
             if meshed.is_some_and(|meshed| meshed.running) {
@@ -216,6 +234,12 @@ impl Terrain {
             let complete = (around.iter().zip(&chunks))
                 .all(|(column, chunks)| chunks.is_some() || !in_world(*column));
             if complete {
+                // Nobody knows the size of a mesh before it is built.
+                let most = waiting + (self.running + 1) * COLUMN_LIMIT;
+                if self.running + self.ready.len() >= limit || most > self.waiting_limit {
+                    self.held_back = true;
+                    return;
+                }
                 let running = true;
                 self.meshed.insert(column, Meshed { detail, running });
                 self.start(Job {
@@ -514,6 +538,27 @@ mod tests {
 
         let (meshes, _) = build(&mut terrain, Vec3::splat(-1000.0));
         assert!(meshes.is_empty());
+    }
+
+    #[test]
+    fn meshes_that_wait_have_a_limit() {
+        let mut terrain = terrain();
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, position);
+        // One job at a time, until the meshes that are not taken have a few bytes.
+        terrain.waiting_limit = COLUMN_LIMIT + 3000;
+        for _ in 0..100 {
+            terrain.update(position);
+            assert!(terrain.running <= 1);
+            terrain.wait();
+        }
+
+        let waiting: usize = terrain.ready.iter().map(ColumnMesh::size).sum();
+        assert!(waiting > 3000 && waiting < 10_000, "{waiting}");
+        assert!(!terrain.is_complete());
+        // The others follow once these are taken.
+        let (meshes, _) = build(&mut terrain, position);
+        assert_eq!(columns(&meshes), in_view(position));
     }
 
     #[test]

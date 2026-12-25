@@ -9,6 +9,8 @@ use game_core::CHUNK_SIZE;
 use game_core::catalog::AIR;
 use glam::{BVec3, IVec3, Vec3};
 
+use crate::decorations::Trees;
+
 const SIZE: i32 = CHUNK_SIZE as i32;
 /// How many blocks around a chunk have a say in its mesh. Leaves look this far for the shape
 /// of their tree top.
@@ -20,6 +22,8 @@ pub const MAX_DETAIL: u8 = 2;
 /// A mesh gets no more blocks once it has this many vertices. A single block has far fewer
 /// than the rest of what 16-bit indices can reach.
 const FULL_MESH: usize = 12_000;
+/// Most bytes for one chunk. A chunk that would need more gets a simpler [`Style`].
+pub const CHUNK_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
@@ -142,6 +146,24 @@ pub struct Mesh {
     pub indices: Vec<u16>,
 }
 
+impl Mesh {
+    /// In bytes.
+    pub fn size(&self) -> usize {
+        size_of_val(&self.vertices[..]) + size_of_val(&self.indices[..])
+    }
+}
+
+/// How much of a chunk is built. Each uses less memory than the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Full,
+    /// Without lumps, tufts and flowers.
+    Bare,
+    /// The same with sharp cubes and the simplest leaves and plants. No blocks at all can
+    /// make this larger than [`CHUNK_LIMIT`].
+    Plain,
+}
+
 /// Two directions along each side of a cube. The first cross the second points out of it.
 const CUBE: [(IVec3, IVec3); 6] = [
     (IVec3::Y, IVec3::Z),
@@ -152,8 +174,8 @@ const CUBE: [(IVec3, IVec3); 6] = [
     (IVec3::Y, IVec3::X),
 ];
 
-/// Everything to draw for the chunk whose lowest corner is at `origin`, in pieces of limited
-/// size.
+/// What to draw for the chunk whose lowest corner is at `origin`, in pieces of limited size.
+/// Together they are at most [`CHUNK_LIMIT`], so a chunk with too many details loses some.
 ///
 /// `block` is called with positions from `-REACH` to less than `CHUNK_SIZE + REACH`, where 0
 /// is the first block of the chunk. It returns `None` outside the world, where nothing can be
@@ -182,32 +204,26 @@ pub fn build(
         cells,
         origin,
         detail,
+        style: Style::Full,
         mesh: Mesh::default(),
     };
-    let mut meshes = Vec::new();
     let trees = builder.find_trees();
-    for y in 0..SIZE {
-        for z in 0..SIZE {
-            for x in 0..SIZE {
-                let pos = IVec3::new(x, y, z);
-                let Cell::Block(look, shape) = builder.cell(pos) else {
-                    continue;
-                };
-                if builder.mesh.vertices.len() >= FULL_MESH {
-                    meshes.push(std::mem::take(&mut builder.mesh));
-                }
-                match shape {
-                    Shape::Cube | Shape::Pane => builder.add_cube(pos, look),
-                    Shape::Clump => builder.add_clump(pos, look, &trees),
-                    Shape::Plant => builder.add_plant(pos, look),
-                }
-            }
+    // A little less detail is hard to see, so that goes first.
+    let less = detail.min(1);
+    for (style, detail) in [
+        (Style::Full, detail),
+        (Style::Full, less),
+        (Style::Bare, less),
+    ] {
+        builder.style = style;
+        builder.detail = detail;
+        if let Some(meshes) = builder.add_blocks(&trees, CHUNK_LIMIT) {
+            return meshes;
         }
     }
-    if !builder.mesh.indices.is_empty() {
-        meshes.push(builder.mesh);
-    }
-    meshes
+    builder.style = Style::Plain;
+    builder.detail = 0;
+    builder.add_blocks(&trees, usize::MAX).unwrap_or_default()
 }
 
 /// What is at a position.
@@ -225,10 +241,45 @@ pub struct Builder<'a> {
     cells: Vec<Cell>,
     pub origin: IVec3,
     pub detail: u8,
+    pub style: Style,
     pub mesh: Mesh,
 }
 
 impl Builder<'_> {
+    /// Builds the whole chunk, or gives up if it takes more than `limit` bytes.
+    fn add_blocks(&mut self, trees: &Trees, limit: usize) -> Option<Vec<Mesh>> {
+        self.mesh = Mesh::default();
+        let mut meshes = Vec::new();
+        let mut size = 0;
+        for y in 0..SIZE {
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    let pos = IVec3::new(x, y, z);
+                    let Cell::Block(look, shape) = self.cell(pos) else {
+                        continue;
+                    };
+                    if self.mesh.vertices.len() >= FULL_MESH {
+                        size += self.mesh.size();
+                        meshes.push(std::mem::take(&mut self.mesh));
+                    }
+                    if size + self.mesh.size() > limit {
+                        return None;
+                    }
+                    match shape {
+                        Shape::Cube | Shape::Pane => self.add_cube(pos, look),
+                        Shape::Clump => self.add_clump(pos, look, trees),
+                        Shape::Plant => self.add_plant(pos, look),
+                    }
+                }
+            }
+        }
+        if !self.mesh.indices.is_empty() {
+            size += self.mesh.size();
+            meshes.push(std::mem::take(&mut self.mesh));
+        }
+        (size <= limit).then_some(meshes)
+    }
+
     pub fn cell(&self, pos: IVec3) -> Cell {
         let pos = pos + REACH;
         self.cells[((pos.y * PADDED_SIZE + pos.z) * PADDED_SIZE + pos.x) as usize]
@@ -254,8 +305,12 @@ impl Builder<'_> {
     }
 
     fn rounding(&self, pos: IVec3) -> f32 {
+        // The next chunk may have another style, so its blocks keep their edges here.
+        let is_inside = (pos & (SIZE - 1)) == pos;
         match self.cell(pos) {
-            Cell::Block(look, _) => self.looks.0[usize::from(look)].rounding,
+            Cell::Block(look, _) if self.style != Style::Plain || !is_inside => {
+                self.looks.0[usize::from(look)].rounding
+            }
             _ => 0.0,
         }
     }
@@ -285,7 +340,7 @@ impl Builder<'_> {
         for side in 0..CUBE.len() {
             self.add_side(pos, look, side);
         }
-        if self.detail > 0 && self.cell(pos + IVec3::Y) == Cell::Air {
+        if self.detail > 0 && self.style == Style::Full && self.cell(pos + IVec3::Y) == Cell::Air {
             self.add_flora(pos, look);
         }
     }
@@ -294,8 +349,20 @@ impl Builder<'_> {
         let (u, v) = CUBE[side];
         let normal = u.cross(v);
         let front = pos + normal;
-        let is_hidden = self.is_opaque(front) || self.cell(front) == self.cell(pos);
-        if self.cell(front) == Cell::Outside || (is_hidden && !self.shows_at_edges(pos, side)) {
+        if self.cell(front) == Cell::Outside {
+            return;
+        }
+        // In the plain style, all glass hides glass.
+        let is_glass_on_glass = self.style == Style::Plain
+            && self.has_shape(pos, Shape::Pane)
+            && self.has_shape(front, Shape::Pane);
+        if self.is_opaque(front) || self.cell(front) == self.cell(pos) || is_glass_on_glass {
+            // A cube next to glass draws its own side there, notch or not.
+            if self.has_shape(pos, Shape::Cube) || !self.is_opaque(front) {
+                for (a, b) in [(u, v), (u, -v), (-u, v), (-u, -v)] {
+                    self.add_notch(pos, look, side, a, b);
+                }
+            }
             return;
         }
 
@@ -314,13 +381,9 @@ impl Builder<'_> {
                 let flat =
                     normal.as_vec3() * 0.5 + u.as_vec3() * (s - 0.5) + v.as_vec3() * (t - 0.5);
                 let (position, normal) = self.round(pos, normal, flat, radius);
-                let brightness = if is_hidden {
-                    1.0
-                } else {
-                    let [a, b, c, d] = shades;
-                    let (low, high) = (a + (b - a) * s, c + (d - c) * s);
-                    low + (high - low) * t
-                };
+                let [a, b, c, d] = shades;
+                let (low, high) = (a + (b - a) * s, c + (d - c) * s);
+                let brightness = low + (high - low) * t;
                 let position = pos.as_vec3() + 0.5 + position;
                 self.add_vertex(kind, position, normal, brightness, [s, t, random, 0.0]);
             }
@@ -342,27 +405,97 @@ impl Builder<'_> {
                 (self.mesh.indices).extend(corners.map(|corner: usize| quad[corner]));
             }
         }
-        if !is_hidden {
+        if self.style == Style::Full {
             self.add_lumps(pos, look, u, v);
         }
     }
 
-    /// Whether some of a side shows although there is a block in front of it, because that
-    /// one has rounder edges.
-    fn shows_at_edges(&self, pos: IVec3, side: usize) -> bool {
+    /// Fills the notch at a corner of a hidden side, if the block in front of it has a rounder
+    /// edge between `a` and `b`. The notch ends exactly where the blocks do, because anything
+    /// more would show through the sides next to it.
+    fn add_notch(&mut self, pos: IVec3, look: u16, side: usize, a: IVec3, b: IVec3) {
         let (u, v) = CUBE[side];
-        let front = pos + u.cross(v);
-        let radius = |pos, a, b| {
-            if self.is_rounded(pos, a, b) {
-                self.rounding(pos)
-            } else {
-                0.0
-            }
+        let normal = u.cross(v);
+        let front = pos + normal;
+        let radius_at = |pos| {
+            let is_rounded = self.is_rounded(pos, a, b);
+            if is_rounded { self.rounding(pos) } else { 0.0 }
         };
-        self.has_shape(pos, Shape::Cube)
-            && [(u, v), (u, -v), (-u, v), (-u, -v)]
-                .into_iter()
-                .any(|(a, b)| radius(front, a, b) > radius(pos, a, b))
+        let (own_radius, radius) = (radius_at(pos), radius_at(front));
+        if radius <= own_radius {
+            return;
+        }
+
+        // The outline of an edge from the side towards `b` to the side towards `a`.
+        let outline = |pos, normal: IVec3, radius: f32, curve: &[f32]| -> Vec<Vec3> {
+            let curve = curve.iter().rev();
+            let away = curve.map(|part| part * radius).filter(|away| *away > 0.0);
+            let away: Vec<_> = away.collect();
+            let flat = |from_a: f32, from_b: f32| {
+                normal.as_vec3() * 0.5 + a.as_vec3() * (0.5 - from_a) + b.as_vec3() * (0.5 - from_b)
+            };
+            let points = (away.iter().map(|away| flat(*away, 0.0)))
+                .chain([flat(0.0, 0.0)])
+                .chain(away.iter().rev().map(|away| flat(0.0, *away)));
+            points
+                .map(|flat| self.round(pos, normal, flat, radius).0)
+                .collect()
+        };
+        let own = outline(pos, normal, own_radius, self.curve(own_radius));
+        // The block in front may be in a chunk with less detail. In one with more, it hides
+        // what is too much.
+        let other = outline(front, -normal, radius, &[1.0]);
+
+        // The same light as on what is next to it: the sides of blocks that go on in the same
+        // plane, or else the rounded edge.
+        let filled = |pos| self.has_shape(pos, Shape::Cube);
+        let (facing, brightness) = if filled(pos + a) || filled(pos + b) {
+            (
+                normal.as_vec3(),
+                shade([true, false, filled(front + a + b)]),
+            )
+        } else {
+            let facing = (a + b).as_vec3().normalize();
+            (facing, shade([false, false, filled(pos + a + b)]))
+        };
+        // Rounded on all sides, so that the shader neither grows it nor draws a line there.
+        let kind = Kind::new(pos, look, Side::Cube(side), [true; 4], Paint::Own);
+        let random = hash(self.origin + pos, 0);
+        let other = other.into_iter().map(|point| point + normal.as_vec3());
+        let points: Vec<_> = other.chain(own.iter().copied()).collect();
+        let (own_start, end) = (points.len() - own.len(), points.len());
+        let first = self.mesh.vertices.len() as u16;
+        for &point in &points {
+            let [s, t] = [u, v].map(|along| point.dot(along.as_vec3()) + 0.5);
+            let position = pos.as_vec3() + 0.5 + point;
+            self.add_vertex(kind, position, facing, brightness, [s, t, random, 0.0]);
+        }
+
+        // Join the two outlines in the order of the angle around the middle of the curve.
+        let angle = |index: usize| {
+            let [x, y] = [a, b].map(|along| points[index].dot(along.as_vec3()) - 0.5 + radius);
+            x.atan2(y)
+        };
+        let (mut i, mut j) = (0, own_start);
+        while i + 1 < own_start || j + 1 < end {
+            let take_other = j + 1 == end || (i + 1 < own_start && angle(i + 1) < angle(j + 1));
+            let next = if take_other { i + 1 } else { j + 1 };
+            let [x, y, z] = [i, j, next].map(|index| points[index]);
+            let is_front = (y - x).cross(z - x).dot(normal.as_vec3()) > 0.0;
+            let corners = if is_front { [i, j, next] } else { [j, i, next] };
+            (self.mesh.indices).extend(corners.map(|corner| first + corner as u16));
+            if take_other { i = next } else { j = next }
+        }
+    }
+
+    /// Where a rounded edge has vertices, as parts of its radius.
+    fn curve(&self, radius: f32) -> &'static [f32] {
+        match self.detail {
+            0 => &[1.0],
+            1 => &[0.55, 1.0],
+            _ if radius > 0.15 => &[0.36, 0.7, 1.0],
+            _ => &[0.55, 1.0],
+        }
     }
 
     /// Where to put vertices along direction `u` of a side, from 0 to 1. More where the block
@@ -374,13 +507,7 @@ impl Builder<'_> {
                     .into_iter()
                     .any(|other| self.is_rounded(pos, end, other))
         };
-        // Parts of the radius.
-        let curve: &[f32] = match self.detail {
-            0 => &[1.0],
-            1 => &[0.55, 1.0],
-            _ if radius > 0.15 => &[0.36, 0.7, 1.0],
-            _ => &[0.55, 1.0],
-        };
+        let curve = self.curve(radius);
         let mut steps = vec![0.0];
         if bends(-u) {
             steps.extend(curve.iter().map(|part| part * radius));
@@ -423,17 +550,20 @@ impl Builder<'_> {
     }
 
     /// Brightness of the corners of a side: at the start of `u` and `v`, the end of `u`, the
-    /// end of `v`, and the end of both. A corner is darker the more of the three blocks
-    /// around it, in front of the side, are filled. Two filled sides hide the third block.
+    /// end of `v`, and the end of both.
     fn corner_shades(&self, front: IVec3, u: IVec3, v: IVec3) -> [f32; 4] {
         let filled = |offset: IVec3| self.has_shape(front + offset, Shape::Cube);
-        [(-u, -v), (u, -v), (-u, v), (u, v)].map(|(a, b)| match (filled(a), filled(b)) {
-            (true, true) => 0.0,
-            (a_filled, b_filled) => {
-                let count = [a_filled, b_filled, filled(a + b)];
-                1.0 - count.map(f32::from).iter().sum::<f32>() / 3.0
-            }
-        })
+        [(-u, -v), (u, -v), (-u, v), (u, v)]
+            .map(|(a, b)| shade([filled(a), filled(b), filled(a + b)]))
+    }
+}
+
+/// Brightness of a corner. It is darker the more of the three blocks around it, in front of
+/// the surface, are filled. If the first two are, they hide the third.
+fn shade(filled: [bool; 3]) -> f32 {
+    match filled {
+        [true, true, _] => 0.0,
+        _ => 1.0 - filled.map(f32::from).iter().sum::<f32>() / 3.0,
     }
 }
 
@@ -717,6 +847,91 @@ mod tests {
     }
 
     #[test]
+    fn only_the_notch_of_a_hidden_side_is_drawn() {
+        let mut notches = 0;
+        for seed in 0..12_u32 {
+            let block = |pos: IVec3| {
+                let is_inside = pos.min_element() >= 4 && pos.max_element() < 12;
+                let number = (hash(pos, seed) * 6.0) as usize;
+                if is_inside {
+                    [AIR, AIR, AIR, BRICK, STONE, LOG][number]
+                } else {
+                    AIR
+                }
+            };
+            let looks = looks();
+            let detail = (seed % 3) as u8;
+            let meshes = build(&looks, IVec3::ZERO, detail, |pos| Some(block(pos)));
+            for vertex in meshes.iter().flat_map(|mesh| &mesh.vertices) {
+                let (u, v) = CUBE[side(vertex)];
+                let normal = u.cross(v);
+                let front = self::block(vertex) + normal;
+                if block(front) == AIR {
+                    continue;
+                }
+                // The place on the block in front, away from its middle.
+                let away = position(vertex) - front.as_vec3() - 0.5;
+                let [x, y] = [u, v].map(|along| away.dot(along.as_vec3()).abs());
+                let radius = looks.0[usize::from(block(front))].rounding;
+                let corner = Vec3::new(x, y, 0.0) - (0.5 - radius);
+                // Only next to the rounded edge, and not inside of it.
+                assert!(corner.x > -0.01 && corner.y > -0.01, "{vertex:?}");
+                assert!(corner.truncate().length() > radius - 0.01, "{vertex:?}");
+                // Not past the block it is on, and the shader does not grow it.
+                assert!(x <= 0.5 && y <= 0.5);
+                let [a, b] = [u, v].map(|along| along * away.dot(along.as_vec3()).signum() as i32);
+                let own = self::block(vertex);
+                if [a, b, a + b].iter().all(|side| block(own + side) == AIR) {
+                    let radius = looks.0[usize::from(block(own))].rounding;
+                    let corner = (Vec3::new(x, y, 0.0) - (0.5 - radius)).truncate();
+                    assert!(corner.max(glam::Vec2::ZERO).length() < radius + 0.01);
+                }
+                assert_eq!(vertex.packed >> 18 & 15, 15);
+                assert_eq!(away.dot(normal.as_vec3()), -0.5);
+                notches += 1;
+            }
+        }
+        assert!(notches > 1000);
+    }
+
+    #[test]
+    fn a_notch_has_the_light_of_its_surroundings() {
+        // A log on the ground, next to a wall of one block.
+        let log = IVec3::new(4, 5, 4);
+        for wall in [AIR, STONE] {
+            let block = |pos: IVec3| match pos {
+                _ if pos.y < 5 => STONE,
+                _ if pos == log => LOG,
+                IVec3 { x: 5, y: 5, z: 5 } => wall,
+                _ => AIR,
+            };
+            let meshes = build(&looks(), IVec3::ZERO, MAX_DETAIL, |pos| Some(block(pos)));
+            let vertices = meshes.iter().flat_map(|mesh| &mesh.vertices);
+            let on_ground = vertices.filter(|v| position(v).y == 5.0 && self::block(v).y == 4);
+            let (notches, ground): (Vec<&Vertex>, Vec<&Vertex>) =
+                on_ground.partition(|v| self::block(v) == log - IVec3::Y);
+            let mut corners = 0;
+            for notch in notches {
+                for other in ground.iter().filter(|v| v.position == notch.position) {
+                    // Between two blocks, sides differ by which of them they are next to.
+                    if other.normal[3] > 0 {
+                        assert_eq!(notch.normal, other.normal);
+                        corners += 1;
+                    }
+                }
+            }
+            assert!(corners >= 8, "{corners}");
+        }
+
+        // Without anything beside it, it is as bright as the edge.
+        let mesh = build_blocks(&[([4, 5, 6], LOG), ([4, 5, 7], STONE)]);
+        let is_notch = |v: &&Vertex| block(v) == IVec3::new(4, 5, 7) && side(v) == 5;
+        assert!(mesh.vertices.iter().any(|v| is_notch(&v)));
+        let mut notches = mesh.vertices.iter().filter(is_notch);
+        assert!(notches.all(|v| v.normal[3] == FULL_BRIGHTNESS && v.normal[2] == 0));
+    }
+
+    #[test]
     fn leaves_stay_close_to_their_block_and_a_tree_has_one_color() {
         let mut colors = std::collections::HashSet::new();
         for tree in 0..20 {
@@ -811,8 +1026,160 @@ mod tests {
     }
 
     #[test]
+    fn no_chunk_is_larger_than_the_limit() {
+        // The most details that a look can have.
+        let mut looks = looks();
+        looks.0.push(BlockLook {
+            rounding: 0.4,
+            lumps: 8,
+            ..looks.0[usize::from(GRASS)].clone()
+        });
+        let worst = looks.0.len() as u16 - 1;
+        looks.0.push(BlockLook {
+            rounding: 0.4,
+            ..looks.0[usize::from(GLASS)].clone()
+        });
+        let other_glass = looks.0.len() as u16 - 1;
+
+        for [even, odd, outside] in [
+            [worst, AIR, AIR],
+            [worst, PLANT, AIR],
+            [AIR, worst, worst],
+            [PLANT, worst, worst],
+            [LEAVES, worst, worst],
+            [GLASS, other_glass, AIR],
+            [PLANT, PLANT, AIR],
+            [LEAVES, AIR, AIR],
+        ] {
+            let block = |pos: IVec3| {
+                let is_inside = (pos & (SIZE - 1)) == pos;
+                Some(match pos.element_sum() % 2 {
+                    // Those of the other chunks cover all sides, but not their corners.
+                    0 if !is_inside => outside,
+                    _ if !is_inside => AIR,
+                    0 => even,
+                    _ => odd,
+                })
+            };
+            for detail in 0..=MAX_DETAIL {
+                let meshes = build(&looks, IVec3::ZERO, detail, block);
+                let size: usize = meshes.iter().map(Mesh::size).sum();
+                assert!(size <= CHUNK_LIMIT, "{even} {odd} {detail}: {size}");
+                // Still there, on every side and in every layer.
+                let blocks = meshes
+                    .iter()
+                    .flat_map(|mesh| &mesh.vertices)
+                    .map(self::block);
+                let blocks: std::collections::HashSet<_> = blocks.collect();
+                let outer = |pos: &IVec3| pos.min_element() == 0 || pos.max_element() == SIZE - 1;
+                let count = blocks.iter().filter(|pos| outer(pos)).count();
+                assert!(count > 2500, "{even} {odd} {detail}: {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_building_keeps_its_details() {
+        // Floors and walls 4 apart, with windows. A part of the walls is ore, and plants are
+        // in a part of the free places.
+        let size = |ore: f32, plants: f32| {
+            let rooms = |pos: IVec3| {
+                let at = pos & 3;
+                let wall = match hash(pos, 1) {
+                    part if part < ore => ORE,
+                    _ => [BRICK, LOG, STONE][(hash(pos, 2) * 3.0) as usize],
+                };
+                Some(match (at.x == 0, at.y == 0, at.z == 0) {
+                    (true, false, false) | (false, false, true) if at.y == 2 => GLASS,
+                    (false, false, false) if at.y == 1 && hash(pos, 3) < plants => PLANT,
+                    (false, false, false) => AIR,
+                    _ => wall,
+                })
+            };
+            let meshes = build(&looks(), IVec3::ZERO, MAX_DETAIL, rooms);
+            let has_lumps = (meshes.iter().flat_map(|mesh| &mesh.vertices))
+                .any(|vertex| vertex.look == ORE && side(vertex) == 6);
+            assert_eq!(has_lumps, ore > 0.0);
+            meshes.iter().map(Mesh::size).sum::<usize>()
+        };
+        let empty = size(0.0, 0.0);
+        assert!(empty < CHUNK_LIMIT / 4, "{empty}");
+        let furnished = size(0.0, 0.05);
+        assert!(
+            furnished > 2 * empty && furnished < CHUNK_LIMIT * 2 / 3,
+            "{furnished}"
+        );
+        // This is too much for the highest detail, but nothing is left out.
+        size(0.1, 0.05);
+    }
+
+    #[test]
+    fn notches_are_covered_between_levels_of_detail() {
+        // A sharp block, and a round one in front of it in a chunk with another level.
+        let block = |pos: IVec3| match pos {
+            IVec3 { x: 31, y: 5, z: 5 } => STONE,
+            IVec3 { x: 32, y: 5, z: 5 } => LOG,
+            _ => AIR,
+        };
+        for (detail, other) in [(0, 2), (1, 0), (2, 0), (2, 1), (2, 2)] {
+            let mut all = Vec::new();
+            for (x, detail) in [(0, detail), (1, other)] {
+                let origin = IVec3::X * x * SIZE;
+                let meshes = build(&looks(), origin, detail, |pos| Some(block(origin + pos)));
+                all.extend(triangles(&meshes, origin));
+            }
+            for ray in 0..2000 {
+                let number = |salt| 0.4 * hash(IVec3::new(ray, 0, 0), salt);
+                let target = Vec3::new(32.0, 6.0 - number(1), 5.0 + number(2));
+                let from = Vec3::new(35.0, 7.0, 4.0);
+                let is_open = sees_a_back(&all, from, target - from);
+                assert!(!is_open, "{detail} {other} {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_chunks_fit_next_to_others() {
+        // Two chunks with a wall through both. The first has too many details for its limit.
+        let mut looks = looks();
+        looks.0.push(BlockLook {
+            rounding: 0.4,
+            lumps: 8,
+            ..looks.0[usize::from(STONE)].clone()
+        });
+        let worst = looks.0.len() as u16 - 1;
+        let block = |pos: IVec3| match pos {
+            _ if pos.y < 24 && pos.x < 32 && pos & 1 == IVec3::ZERO => worst,
+            IVec3 { z: 5, .. } if pos.y >= 28 && pos.y < 31 && pos.x >= 26 => LOG,
+            _ => AIR,
+        };
+        let mut all = Vec::new();
+        for x in 0..2 {
+            let origin = IVec3::X * x * SIZE;
+            let meshes = build(&looks, origin, MAX_DETAIL, |pos| Some(block(origin + pos)));
+            let wall = triangles(&meshes, origin).filter(|[a, ..]| a.y > 27.0);
+            all.extend(wall);
+        }
+        // Look at the upper edges of the wall, where the chunks meet.
+        for ray in 0..400 {
+            let number = |salt| 0.3 * hash(IVec3::new(ray, 0, 0), salt);
+            let (y, z) = (31.0 - number(1), number(2));
+            for x in [30.0, 34.0] {
+                for (from_z, to_z) in [(2.0, 5.0 + z), (9.0, 6.0 - z)] {
+                    let from = Vec3::new(x, 33.0, from_z);
+                    let target = Vec3::new(32.0, y, to_z);
+                    assert!(!sees_a_back(&all, from, target - from), "{from} {target}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn large_meshes_come_in_pieces_that_indices_can_reach() {
-        let checkered = |pos: IVec3| Some(if pos.element_sum() % 2 == 0 { ORE } else { AIR });
+        let checkered = |pos: IVec3| {
+            let is_ore = pos.y == 4 && pos.x < 16 && pos.element_sum() % 2 == 0;
+            Some(if is_ore { ORE } else { AIR })
+        };
         let count = |detail| {
             let meshes = build(&looks(), IVec3::ZERO, detail, checkered);
             assert!(meshes.len() > 1);

@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use game_core::CHUNK_SIZE;
 use glam::{IVec3, Mat3, Vec3};
 
-use crate::mesh::{Builder, Kind, Paint, REACH, Shape, Side, hash};
+use crate::mesh::{Builder, Kind, Paint, REACH, Shape, Side, Style, hash};
 
 const SIZE: i32 = CHUNK_SIZE as i32;
 const PADDED_SIZE: i32 = SIZE + 2 * REACH;
@@ -232,6 +232,10 @@ impl Builder<'_> {
     /// Adds leaves around heads on stalks.
     pub fn add_plant(&mut self, pos: IVec3, look: u16) {
         let detail = usize::from(self.detail);
+        if self.style == Style::Plain {
+            self.add_simple_plant(pos, look);
+            return;
+        }
         let place = self.origin + pos;
         let random = |salt| hash(place, salt);
         let paint = |paint| Kind::new(pos, look, Side::Sprout, [false; 4], paint);
@@ -265,6 +269,16 @@ impl Builder<'_> {
                 |point, facing| (facing, 0.8 + 0.2 * point.y, 0.5 + 0.5 * point.y),
             );
         }
+    }
+
+    /// Adds only the shape of a plant.
+    fn add_simple_plant(&mut self, pos: IVec3, look: u16) {
+        let kind = Kind::new(pos, look, Side::Sprout, [false; 4], Paint::Own);
+        let size = Mat3::from_diagonal(Vec3::new(0.2, 0.35, 0.2));
+        let middle = pos.as_vec3() + Vec3::new(0.5, 0.3, 0.5);
+        self.add_ball(kind, middle, size, 0, 0.0, |point, facing| {
+            (facing, 1.0, 0.5 + 0.5 * point.y)
+        });
     }
 
     /// Adds the small tuft or flower that some blocks have on top. They are only for looks.

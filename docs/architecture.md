@@ -181,6 +181,9 @@ only as a hash.
 - Columns have three levels of detail, by distance from the player: nearer than 24 m, nearer
   than 80 m, and beyond. They change 8 m later than that in either direction, so that a column
   does not switch back and forth. The old mesh is drawn until the new one is ready.
+- The mesh of a chunk is at most 16 MB, whatever players build. A chunk that would need more
+  gets less detail, then loses lumps, tufts and flowers, and at last has sharp cubes. New
+  meshes are only started while those being built or waiting stay below 512 MB.
 - Meshes come in pieces of limited size, and each frame uploads only about 512 KB of them, so
   new land does not make a frame late.
 - Players are boxes built in code.
