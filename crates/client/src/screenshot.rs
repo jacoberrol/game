@@ -1,8 +1,9 @@
 //! Draws a fixed scene to PNG files without a window: the terrain around spawn with a sample
-//! player, or a small house from close up. A series of files shows what flickers.
+//! player, a small house from close up, or a group of people. A series of files shows what flickers.
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,13 +12,15 @@ use game_core::clock::{self, Clock, Date};
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
-use glam::{IVec2, IVec3, Vec2, Vec3};
+use glam::{IVec2, IVec3, Vec3};
 use serde::Deserialize;
 
 use crate::camera::Camera;
 use crate::figure::Figure;
 use crate::light::Daylight;
 use crate::overlay::{self, Contents, Name};
+use crate::people::PEOPLE;
+use crate::pose::Walk;
 use crate::render::{Gpu, Scene};
 use crate::terrain::{Terrain, VIEW_DISTANCE, chunk_positions, columns_in_view};
 use crate::world::World;
@@ -29,6 +32,13 @@ const MOVEMENT: &str = include_str!("../../../data/movement.toml");
 const CLOCK: &str = include_str!("../../../data/clock.toml");
 const SEED: u64 = 1;
 const CLOSE_SCENE: &str = include_str!("close_scene.toml");
+const LINE_UP: &str = include_str!("line_up.toml");
+
+/// People who look unlike each other, for the pictures.
+const NAMES: [&str; 12] = [
+    "Thistle", "Ash", "Pine", "Merlin", "Vetch", "Aspen", "Basil", "Hazel", "Martin", "Mallow",
+    "Cypress", "Lark",
+];
 
 const SIZE: wgpu::Extent3d = wgpu::Extent3d {
     width: 1920,
@@ -58,6 +68,9 @@ pub struct Options {
     /// Draw what a player sees who stands on the ground
     #[arg(long, requires = "screenshot", conflicts_with = "close")]
     eye: bool,
+    /// Draw people instead of one sample player
+    #[arg(long, requires = "screenshot", conflicts_with_all = ["close", "eye"])]
+    people: Option<Group>,
     /// The month and day, such as 06-21
     #[arg(
         long,
@@ -81,6 +94,17 @@ pub struct Options {
     /// Draw a series of 60 files, with their number in the name
     #[arg(long, requires = "screenshot")]
     motion: Option<Motion>,
+}
+
+/// Which people to draw, and what they do.
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Group {
+    /// Twelve people from the front, the side and the back
+    LineUp,
+    /// The same twelve people while they walk
+    Walking,
+    /// A few people in the landscape
+    Landscape,
 }
 
 fn parse_look(text: &str) -> Result<f32, &'static str> {
@@ -161,7 +185,9 @@ struct Studio {
     overlay: egui_wgpu::Renderer,
     camera: Camera,
     clock: Clock,
-    player: Option<Figure>,
+    players: Vec<Figure>,
+    /// Shown above the players, if any.
+    name: Option<&'static str>,
 }
 
 impl Studio {
@@ -198,8 +224,12 @@ impl Studio {
 
         let spawn = generator.spawn();
         let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
-        let (mut camera, edits) = if options.close {
-            let scene = CloseScene::parse(CLOSE_SCENE)?;
+        let built = match options.people {
+            Some(Group::LineUp | Group::Walking) => Some(LINE_UP),
+            _ => options.close.then_some(CLOSE_SCENE),
+        };
+        let (mut camera, edits) = if let Some(built) = built {
+            let scene = BuiltScene::parse(built)?;
             (scene.camera(), scene.blocks(&numbers)?)
         } else {
             // A little above spawn, turned to show hills, trees and plants.
@@ -230,21 +260,25 @@ impl Studio {
             let ground = (0..WORLD_HEIGHT as i32).rev().find(is_ground);
             Vec3::new(x, ground.map_or(0, |y| y + 1) as f32, z)
         };
-        let size = Vec2::new(
-            world.movement.width() as f32,
-            world.movement.height() as f32,
-        );
-        let mut player = Some(Figure::new(
-            1,
-            on_ground(spawn.x + 9.0, spawn.z + 10.0),
-            0.5,
-            size,
-        ));
+        let mut name = None;
+        let players = match options.people {
+            Some(Group::Landscape) => {
+                camera.position = on_ground(spawn.x + 5.0, spawn.z + 5.0) + Vec3::Y * 1.7;
+                (camera.yaw, camera.pitch) = (2.2, -0.13);
+                people_in_landscape(on_ground, &camera)
+            }
+            Some(group) => line_up(&camera, group == Group::Walking),
+            None if options.close => Vec::new(),
+            None => {
+                name = Some("Player");
+                let feet = on_ground(spawn.x + 9.0, spawn.z + 10.0);
+                let look = PEOPLE.look_of("Player");
+                vec![Figure::new(look, feet, 0.5, &Walk::default())]
+            }
+        };
         if options.eye {
             camera.position = on_ground(spawn.x + 5.0, spawn.z + 5.0) + Vec3::Y * 1.7;
             (camera.yaw, camera.pitch) = (2.2, 0.0);
-        } else if options.close {
-            player = None;
         }
 
         if let Some(degrees) = options.look {
@@ -264,7 +298,8 @@ impl Studio {
             terrain,
             camera,
             clock,
-            player,
+            players,
+            name,
         })
     }
 
@@ -288,9 +323,10 @@ impl Studio {
         }
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        let players = self.player.as_slice();
-        let names =
-            (players.iter()).filter_map(|player| Name::above(player, "Player", camera, terrain));
+        let players = &self.players;
+        let names = (self.name.iter())
+            .flat_map(|name| (players.iter()).map(move |player| (player, name)))
+            .filter_map(|(player, name)| Name::above(player, name, camera, terrain));
         scene.draw(
             gpu,
             &mut encoder,
@@ -340,16 +376,69 @@ impl Studio {
     }
 }
 
-/// Where the camera is and which blocks are placed by hand, from `close_scene.toml`.
+/// Twelve people on three steps: from the front, the side and the back.
+fn line_up(camera: &Camera, walking: bool) -> Vec<Figure> {
+    let rows = [
+        (0.0, 60.0, 1072.0),
+        (1.0, 62.0, 1070.45),
+        (2.0, 64.0, 1069.45),
+    ];
+    let mut players = Vec::new();
+    for (row, height, z) in rows {
+        // Further away, so that everyone is above their own picture in front.
+        let spread = 0.92 * (camera.position.z - z) / (camera.position.z - rows[0].2);
+        for (index, name) in (0..).zip(NAMES) {
+            let x = (index as f32 - 5.5) * spread;
+            let yaw = PI - row * FRAC_PI_2;
+            let walk = if walking {
+                Walk::striding((index as f32 * 5.0 / 12.0).fract())
+            } else {
+                Walk::default()
+            };
+            let feet = Vec3::new(camera.position.x + x, height, z);
+            players.push(Figure::new(PEOPLE.look_of(name), feet, yaw, &walk));
+        }
+    }
+    players
+}
+
+/// Some people who talk, and some who walk by.
+fn people_in_landscape(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
+    // How far ahead of the camera and to its right, where they look, and how far through two
+    // steps those who walk are.
+    let people = [
+        (3.9, -1.25, 1.9, None),
+        (4.6, -0.35, 3.6, None),
+        (5.6, -1.55, 0.6, None),
+        (4.9, 1.75, 2.6, Some(0.12)),
+        (8.2, 4.1, 2.2, Some(0.55)),
+        (9.0, 0.5, 0.2, Some(0.95)),
+        (8.4, -3.9, 5.0, None),
+    ];
+    let ahead = camera.direction().with_y(0.0).normalize();
+    let place = |(away, right, turn, phase): (f32, f32, f32, Option<f32>), name| {
+        let at = camera.position + ahead * away + camera.right() * right;
+        let walk = phase.map_or(Walk::default(), Walk::striding);
+        let look = PEOPLE.look_of(name);
+        Figure::new(look, on_ground(at.x, at.z), camera.yaw + turn, &walk)
+    };
+    (people.into_iter().zip(NAMES))
+        .map(|(person, name)| place(person, name))
+        .collect()
+}
+
+/// Where the camera is and which blocks are placed by hand, from a file like
+/// `close_scene.toml`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CloseScene {
+struct BuiltScene {
     position: Vec3,
     yaw: f32,
     pitch: f32,
     /// The item ID for each letter.
     blocks: HashMap<char, String>,
     fill: Vec<Fill>,
+    #[serde(default)]
     build: Vec<Build>,
 }
 
@@ -370,7 +459,7 @@ struct Build {
     layers: Vec<String>,
 }
 
-impl CloseScene {
+impl BuiltScene {
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
     }
@@ -430,13 +519,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_close_scene_uses_blocks_that_exist() {
+    fn the_built_scenes_use_blocks_that_exist() {
         let mut numbers = ItemNumbers::default();
         let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
         numbers.extend(&catalog).unwrap();
 
-        let blocks = CloseScene::parse(CLOSE_SCENE).unwrap().blocks(&numbers);
-
-        assert!(blocks.unwrap().values().any(|block| *block != AIR));
+        for scene in [CLOSE_SCENE, LINE_UP] {
+            let blocks = BuiltScene::parse(scene).unwrap().blocks(&numbers);
+            assert!(blocks.unwrap().values().any(|block| *block != AIR));
+        }
     }
 }

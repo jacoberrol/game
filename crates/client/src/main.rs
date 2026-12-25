@@ -1,15 +1,20 @@
 //! The game client.
 
+mod body;
 mod camera;
 mod decorations;
 mod figure;
 mod flight;
+mod hair;
 mod light;
 mod mesh;
 mod network;
 mod overlay;
+mod people;
 mod players;
+mod pose;
 mod prediction;
+mod random;
 mod render;
 mod screenshot;
 mod server_clock;

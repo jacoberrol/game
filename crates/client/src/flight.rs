@@ -3,12 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use game_core::movement::{Input, Settings};
-use glam::{Vec2, Vec3};
+use game_core::movement::Input;
+use glam::Vec3;
 use winit::keyboard::KeyCode;
 
 use crate::camera::Camera;
 use crate::figure::Figure;
+use crate::people::Look;
+use crate::pose::Walk;
 use crate::window::Controls;
 
 /// Blocks per second.
@@ -22,6 +24,8 @@ pub struct Flight {
     allowed: bool,
     /// The view of the player while the camera is away, or `None` when not flying.
     player: Option<Camera>,
+    /// How the player's body moves while the camera is away.
+    walk: Walk,
     moved_at: Instant,
 }
 
@@ -30,6 +34,7 @@ impl Flight {
         Self {
             allowed,
             player: None,
+            walk: Walk::default(),
             moved_at: now,
         }
     }
@@ -46,7 +51,10 @@ impl Flight {
         controls.release_keys();
         match self.player.take() {
             Some(player) => *camera = player,
-            None => self.player = Some(*camera),
+            None => {
+                self.player = Some(*camera);
+                self.walk = Walk::default();
+            }
         }
     }
 
@@ -59,12 +67,10 @@ impl Flight {
     }
 
     /// The player's own body, which only the flying camera sees.
-    pub fn body(&self, id: u32, eyes: Vec3, movement: &Settings) -> Option<Figure> {
-        self.player.map(|player| {
-            let feet = eyes - Vec3::Y * movement.eye_height() as f32;
-            let size = Vec2::new(movement.width() as f32, movement.height() as f32);
-            Figure::new(id, feet, player.yaw, size)
-        })
+    pub fn body(&mut self, look: Look, feet: Vec3, in_air: bool, now: Instant) -> Option<Figure> {
+        let yaw = self.player?.yaw;
+        self.walk.advance(now, feet, yaw, in_air);
+        Some(Figure::new(look, feet, yaw, &self.walk))
     }
 
     /// Moves the camera for a new frame: to the player's eyes, or through the air.
@@ -100,6 +106,7 @@ impl Flight {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::people::PEOPLE;
 
     const EYES: Vec3 = Vec3::new(5.0, 6.0, 7.0);
 
@@ -158,16 +165,18 @@ mod tests {
 
     #[test]
     fn only_the_flying_camera_sees_the_player() {
-        let movement = Settings::parse(crate::world::tests::MOVEMENT).unwrap();
         let mut game = Game::new(true);
-        let body = |game: &Game| game.flight.body(1, EYES, &movement);
+        let body = |game: &mut Game| {
+            let look = PEOPLE.look_of("Fern");
+            let feet = Vec3::new(5.0, 4.4, 7.0);
+            game.flight.body(look, feet, false, game.now)
+        };
 
-        assert!(body(&game).is_none());
+        assert!(body(&mut game).is_none());
         game.toggle();
-        let feet = body(&game).unwrap().feet;
-        assert!((EYES.y - feet.y - movement.eye_height() as f32).abs() < 1e-3);
+        assert!(body(&mut game).is_some());
         game.toggle();
-        assert!(body(&game).is_none());
+        assert!(body(&mut game).is_none());
     }
 
     #[test]

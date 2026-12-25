@@ -1,0 +1,178 @@
+# How people look. Each player gets one of everything here, chosen by their name.
+# Colors are in sRGB. The client has these built in, so a change needs a new client.
+# The order matters: adding or moving a line changes how existing players look.
+
+# Every tone is equally likely, whatever the hair and clothes.
+skin = [
+  "#f4d6bf",
+  "#edc6a6",
+  "#e6b992",
+  "#d6a279",
+  "#c08a60",
+  "#a6714a",
+  "#8a5a3b",
+  "#6f452e",
+  "#583626",
+  "#462b20",
+]
+
+boots = ["#6b4630", "#3b3432", "#8a6242", "#54413a", "#7a3f2f", "#4a4d50"]
+trousers = ["#46536b", "#a58f6d", "#5d5a58", "#6b5342", "#7c8791", "#3a3f4b"]
+
+# The part of the people who wear one of the extras below.
+extra_chance = 0.6
+
+# Every style can have every color. The styles are shapes in `crates/client/src/hair.rs`.
+[hair]
+styles = [
+  "crop",
+  "side_part",
+  "tousled",
+  "bob",
+  "long",
+  "ponytail",
+  "bun",
+  "braid",
+  "curls",
+  "round",
+  "locs",
+]
+colors = [
+  "#2a2224",
+  "#46302a",
+  "#6e4a33",
+  "#97683f",
+  "#c49a58",
+  "#e8cf96",
+  "#b2582f",
+  "#8f8d8a",
+  "#d3cdc4",
+]
+
+# `kind` is sweater, striped_sweater, roll_neck, shirt, rain_jacket or coat. The accent is for stripes, lining,
+# buttons and what shows at the neck.
+[[top]]
+kind = "sweater"
+color = "#dccaa8"
+accent = "#b79f78"
+
+[[top]]
+kind = "sweater"
+color = "#637d92"
+accent = "#e9dfca"
+
+[[top]]
+kind = "sweater"
+color = "#ae6a4b"
+accent = "#e2b48a"
+
+[[top]]
+kind = "striped_sweater"
+color = "#ece3d0"
+accent = "#3f5474"
+
+[[top]]
+kind = "striped_sweater"
+color = "#97454a"
+accent = "#ead9c3"
+
+[[top]]
+kind = "roll_neck"
+color = "#35405a"
+accent = "#8693ad"
+
+[[top]]
+kind = "roll_neck"
+color = "#7d8f6a"
+accent = "#d5d6b8"
+
+[[top]]
+kind = "roll_neck"
+color = "#7f5f70"
+accent = "#cdb5bd"
+
+[[top]]
+kind = "shirt"
+color = "#a9c0cc"
+accent = "#f3ecdd"
+
+[[top]]
+kind = "shirt"
+color = "#cd9684"
+accent = "#f3ecdd"
+
+[[top]]
+kind = "rain_jacket"
+color = "#d3a649"
+accent = "#6a5233"
+
+[[top]]
+kind = "rain_jacket"
+color = "#4a7a7b"
+accent = "#d8cfae"
+
+[[top]]
+kind = "rain_jacket"
+color = "#ab5346"
+accent = "#3c3a40"
+
+[[top]]
+kind = "coat"
+color = "#c09765"
+accent = "#f0e6d2"
+
+[[top]]
+kind = "coat"
+color = "#5a5c66"
+accent = "#c9b48e"
+
+[[top]]
+kind = "coat"
+color = "#4b6455"
+accent = "#e6d6b4"
+
+# `kind` is scarf, knit_hat or flat_cap.
+[[extra]]
+kind = "scarf"
+color = "#a95349"
+accent = "#eadcc0"
+
+[[extra]]
+kind = "scarf"
+color = "#e3d3ae"
+accent = "#8a6a4a"
+
+[[extra]]
+kind = "scarf"
+color = "#52708a"
+accent = "#dfe0d6"
+
+[[extra]]
+kind = "scarf"
+color = "#6f8557"
+accent = "#e4d9ac"
+
+[[extra]]
+kind = "knit_hat"
+color = "#d39a3c"
+accent = "#d39a3c"
+
+[[extra]]
+kind = "knit_hat"
+color = "#8d4148"
+accent = "#d9c3a8"
+
+[[extra]]
+kind = "knit_hat"
+color = "#4c6a7d"
+accent = "#4c6a7d"
+
+[[extra]]
+kind = "flat_cap"
+color = "#77705f"
+accent = "#4d483e"
+
+[[extra]]
+kind = "flat_cap"
+color = "#4a5566"
+accent = "#2f3744"
