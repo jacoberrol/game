@@ -83,9 +83,16 @@ pub fn start(
                 async move {
                     sleep(JOIN_DELAY * number).await;
                     let mut stroller = Stroller::new(name);
+                    let mut join_name = name.to_owned();
+                    let mut traps = 0;
                     loop {
                         // Whatever the problem is, the game goes on without this person.
-                        let _ = stroll(url, name, player, &mut stroller).await;
+                        let end = stroll(url, &join_name, player, &mut stroller).await;
+                        if end.is_ok() {
+                            // The server would put the same name back into the trap.
+                            traps += 1;
+                            join_name = format!("{name} {}", traps + 1);
+                        }
                         sleep(RETRY_DELAY).await;
                     }
                 }

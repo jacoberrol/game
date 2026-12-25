@@ -1,0 +1,771 @@
+//! Keeps a world in one SQLite file. `docs/architecture.md` describes the format.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::hash::Hash;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use game_core::catalog::{Catalog, ItemNumbers};
+use game_core::chunk::Chunk;
+use game_core::position::ChunkPos;
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+
+use crate::world::GENERATOR_THREADS;
+use crate::{log, simulation};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The step at position `n` turns version `n` of the format into version `n + 1`, and version 0
+/// is an empty file. Never change a step that was released; add a new one.
+const MIGRATIONS: &[&str] = &["
+    CREATE TABLE world (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        seed INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE items (
+        number INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE
+    ) STRICT;
+    CREATE TABLE chunks (
+        x INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        blocks BLOB NOT NULL,
+        PRIMARY KEY (x, z, y)
+    ) STRICT;
+    CREATE TABLE players (
+        name TEXT NOT NULL PRIMARY KEY,
+        x REAL NOT NULL,
+        y REAL NOT NULL,
+        z REAL NOT NULL,
+        yaw REAL NOT NULL,
+        pitch REAL NOT NULL
+    ) STRICT;
+"];
+
+/// Marks the file as a world of this game. Spells "game".
+const APPLICATION_ID: i32 = 0x6761_6d65;
+
+/// The seed of a new world, unless another is given.
+pub(crate) const DEFAULT_SEED: u64 = 1;
+
+/// A failed write is tried again every second, but only every so many failures are logged.
+const FAILURES_PER_LOG: u32 = 60;
+
+/// What is saved about a player, apart from the name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlayerState {
+    /// The middle of the feet.
+    pub position: [f64; 3],
+    pub yaw: f64,
+    pub pitch: f64,
+}
+
+/// Everything that changed since the last write, as it was at the end of one simulation step.
+/// It is written in one transaction, so anything that has to stay consistent with the blocks
+/// and players belongs in here too.
+#[derive(Debug, Default)]
+pub(crate) struct Changes {
+    pub chunks: Vec<(ChunkPos, Chunk)>,
+    pub players: Vec<(String, PlayerState)>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty() && self.players.is_empty()
+    }
+}
+
+/// Which things still have to be written.
+#[derive(Debug)]
+pub(crate) struct Unsaved<K> {
+    /// Changed since the last write started.
+    changed: HashSet<K>,
+    /// Part of the write in progress.
+    writing: HashSet<K>,
+}
+
+impl<K> Default for Unsaved<K> {
+    fn default() -> Self {
+        Self {
+            changed: HashSet::new(),
+            writing: HashSet::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> Unsaved<K> {
+    pub fn add(&mut self, key: K) {
+        self.changed.insert(key);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &K> {
+        self.changed.iter().chain(&self.writing)
+    }
+
+    /// Returns what to write. Call [`finish_writing`](Self::finish_writing) before the next.
+    pub fn start_writing(&mut self) -> impl Iterator<Item = &K> {
+        debug_assert!(self.writing.is_empty());
+        self.writing = std::mem::take(&mut self.changed);
+        self.writing.iter()
+    }
+
+    pub fn finish_writing(&mut self, written: bool) {
+        let writing = std::mem::take(&mut self.writing);
+        if !written {
+            self.changed.extend(writing);
+        }
+    }
+}
+
+/// An open world file. No other server can use it until this and everything made from it is
+/// dropped.
+pub struct WorldFile {
+    pub(crate) seed: u64,
+    pub(crate) numbers: ItemNumbers,
+    pub(crate) players: HashMap<String, PlayerState>,
+    /// One for each generator thread.
+    pub(crate) readers: Vec<Connection>,
+    pub(crate) writer: Writer,
+}
+
+/// The only connection that changes the file.
+pub(crate) struct Writer {
+    path: PathBuf,
+    connection: Connection,
+    /// Last, so that it is held until the connection is closed.
+    _lock: File,
+}
+
+impl Writer {
+    /// Writes everything or nothing.
+    fn write(&mut self, changes: &Changes) -> rusqlite::Result<()> {
+        // Rolls back if anything fails before the commit.
+        let transaction = self.connection.transaction()?;
+        for (pos, chunk) in &changes.chunks {
+            transaction
+                .prepare_cached("REPLACE INTO chunks (x, y, z, blocks) VALUES (?, ?, ?, ?)")?
+                .execute(params![pos.x(), pos.y(), pos.z(), chunk.encode()])?;
+        }
+        for (name, player) in &changes.players {
+            let [x, y, z] = player.position;
+            transaction
+                .prepare_cached(
+                    "REPLACE INTO players (name, x, y, z, yaw, pitch) VALUES (?, ?, ?, ?, ?, ?)",
+                )?
+                .execute(params![name, x, y, z, player.yaw, player.pitch])?;
+        }
+        transaction.commit()
+    }
+}
+
+impl WorldFile {
+    /// Opens the world at `path`, or creates it with `seed`. It is an error if an existing world
+    /// has another seed.
+    pub fn open(path: &Path, seed: Option<u64>) -> Result<Self, Error> {
+        Self::open_with(path, seed, &simulation::catalog(), MIGRATIONS)
+            .map_err(|error| format!("cannot open the world {}: {error}", path.display()).into())
+    }
+
+    fn open_with(
+        path: &Path,
+        seed: Option<u64>,
+        catalog: &Catalog,
+        migrations: &[&str],
+    ) -> Result<Self, Error> {
+        if !path.try_exists()? {
+            // SQLite takes an empty file for a new database.
+            OpenOptions::new().append(true).create(true).open(path)?;
+        }
+        // Everyone has to find the same lock, whatever path they use.
+        let path = path.canonicalize()?;
+        let lock = lock(&path)?;
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut connection = Connection::open_with_flags(&path, flags)?;
+        // Closing must not change a file that turns out to be no world or a newer one.
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        let version = version(&connection, migrations.len())?;
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+
+        let mode: String =
+            connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+        if mode != "wal" {
+            return Err("SQLite cannot use its write-ahead log here".into());
+        }
+        // A commit is on the disk when it returns, even if the power fails. On a Mac, that takes
+        // the second and third setting.
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "fullfsync", true)?;
+        connection.pragma_update(None, "checkpoint_fullfsync", true)?;
+
+        if (1..migrations.len()).contains(&version) {
+            back_up(&connection, &path, version)?;
+        }
+        // All or nothing, so that a new world is never left without its seed.
+        let transaction = connection.transaction()?;
+        for step in &migrations[version..] {
+            transaction.execute_batch(step)?;
+        }
+        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+        transaction.pragma_update(None, "user_version", migrations.len() as i64)?;
+        let seed = load_seed(&transaction, version == 0, seed)?;
+        let numbers = load_numbers(&transaction, catalog)?;
+        let players = load_players(&transaction)?;
+        transaction.commit()?;
+
+        let readers = (0..GENERATOR_THREADS)
+            .map(|_| open_reader(&path))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            seed,
+            numbers,
+            players,
+            readers,
+            writer: Writer {
+                path,
+                connection,
+                _lock: lock,
+            },
+        })
+    }
+}
+
+/// `path` with more at the end of the file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    name.into()
+}
+
+/// Makes sure that this is the only server using the file. The system releases the lock when the
+/// program ends for any reason.
+///
+/// This is a file of its own, because SQLite has its own locks on the others, and other programs
+/// may read the world while the server runs.
+fn lock(path: &Path) -> Result<File, Error> {
+    let file = (OpenOptions::new().append(true).create(true)).open(with_suffix(path, ".lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err("another server or solo game is using it".into()),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// The version of the format, which is 0 for an empty file. Fails if this program cannot use the
+/// file.
+fn version(connection: &Connection, newest: usize) -> Result<usize, Error> {
+    let number = |name| connection.pragma_query_value(None, name, |row| row.get::<_, i32>(0));
+    let (application, version) = (number("application_id")?, number("user_version")?);
+    let sql = "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)";
+    let empty: bool = connection.query_row(sql, [], |row| row.get(0))?;
+    if empty && application == 0 && version == 0 {
+        return Ok(0);
+    }
+    if application != APPLICATION_ID || version < 1 {
+        return Err("it is not a world of this game".into());
+    }
+    let version = version as usize;
+    if version > newest {
+        return Err(format!(
+            "a newer version of the game saved it, in format {version}, and this one knows \
+             formats up to {newest}. Nothing was changed. Update the game to use it"
+        )
+        .into());
+    }
+    Ok(version)
+}
+
+/// Copies the whole database to a new file next to it.
+fn back_up(connection: &Connection, path: &Path, version: usize) -> Result<(), Error> {
+    // The lock keeps other servers from taking the name in between.
+    let mut backup = with_suffix(path, &format!(".v{version}-backup"));
+    let mut count = 1;
+    while backup.try_exists()? {
+        count += 1;
+        backup = with_suffix(path, &format!(".v{version}-backup-{count}"));
+    }
+    // A file with the final name is always complete.
+    let partial = with_suffix(path, &format!(".v{version}-backup.partial"));
+    if partial.try_exists()? {
+        fs::remove_file(&partial)?;
+    }
+    let name = partial.to_str().ok_or("its path is not valid Unicode")?;
+    connection.execute("VACUUM INTO ?", [name])?;
+    OpenOptions::new().append(true).open(&partial)?.sync_all()?;
+    fs::rename(&partial, &backup)?;
+    #[cfg(unix)]
+    if let Some(folder) = backup.parent() {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn load_seed(transaction: &Transaction, new: bool, wanted: Option<u64>) -> Result<u64, Error> {
+    if new {
+        let seed = wanted.unwrap_or(DEFAULT_SEED);
+        // SQLite has only signed numbers. The bits stay the same.
+        let sql = "INSERT INTO world (id, seed) VALUES (1, ?)";
+        transaction.execute(sql, [seed.cast_signed()])?;
+        return Ok(seed);
+    }
+    let saved =
+        (transaction.query_row("SELECT seed FROM world", [], |row| row.get(0))).optional()?;
+    let seed = i64::cast_unsigned(saved.ok_or("it is damaged: it has no seed")?);
+    match wanted {
+        Some(wanted) if wanted != seed => Err(format!(
+            "it was made with seed {seed}, not {wanted}. Leave out the seed or choose another file"
+        )
+        .into()),
+        _ => Ok(seed),
+    }
+}
+
+/// Reads the item numbers and adds new ones for items that have none.
+fn load_numbers(transaction: &Transaction, catalog: &Catalog) -> Result<ItemNumbers, Error> {
+    let entries = (transaction.prepare("SELECT number, id FROM items")?)
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let saved = entries.len();
+    let mut numbers = ItemNumbers::from_entries(entries)?;
+    numbers.extend(catalog)?;
+    for (number, id) in numbers.entries().skip(saved) {
+        let sql = "INSERT INTO items (number, id) VALUES (?, ?)";
+        transaction.execute(sql, params![number, id])?;
+    }
+    Ok(numbers)
+}
+
+fn load_players(transaction: &Transaction) -> rusqlite::Result<HashMap<String, PlayerState>> {
+    (transaction.prepare("SELECT name, x, y, z, yaw, pitch FROM players")?)
+        .query_map([], |row| {
+            let player = PlayerState {
+                position: [row.get(1)?, row.get(2)?, row.get(3)?],
+                yaw: row.get(4)?,
+                pitch: row.get(5)?,
+            };
+            Ok((row.get(0)?, player))
+        })?
+        .collect()
+}
+
+fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let reader = Connection::open_with_flags(path, flags)?;
+    // Opens all files now, because later the server may have too many open.
+    reader.query_row("SELECT seed FROM world", [], |_| Ok(()))?;
+    Ok(reader)
+}
+
+/// The saved chunks of the column at `x`, `z`, counted in chunks.
+pub(crate) fn read_column(
+    reader: &Connection,
+    x: i32,
+    z: i32,
+) -> Result<HashMap<ChunkPos, Chunk>, Error> {
+    let mut statement =
+        reader.prepare_cached("SELECT y, blocks FROM chunks WHERE x = ? AND z = ?")?;
+    let mut rows = statement.query([x, z])?;
+    let mut chunks = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let pos = ChunkPos::new(x, row.get(0)?, z).ok_or("a chunk is outside the world")?;
+        chunks.insert(pos, Chunk::decode(row.get_ref(1)?.as_blob()?)?);
+    }
+    Ok(chunks)
+}
+
+/// Writes changes on a thread of its own, one set at a time.
+pub(crate) struct Saver {
+    path: PathBuf,
+    changes: Sender<Changes>,
+    results: Receiver<rusqlite::Result<()>>,
+    thread: JoinHandle<()>,
+    writing: bool,
+    /// Failed writes since the last one that worked.
+    failures: u32,
+}
+
+impl Saver {
+    pub fn start(mut writer: Writer) -> Self {
+        let path = writer.path.clone();
+        let (changes, queue) = mpsc::channel::<Changes>();
+        let (finished, results) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            for changes in queue {
+                // This must use the whole writer. A closure takes only the fields it names, and the
+                // lock would be released here.
+                if finished.send(writer.write(&changes)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            path,
+            changes,
+            results,
+            thread,
+            writing: false,
+            failures: 0,
+        }
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.writing
+    }
+
+    /// How many writes failed since the last one that worked.
+    #[cfg(test)]
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// Starts to write. Only once the last write has finished.
+    pub fn write(&mut self, changes: Changes) {
+        debug_assert!(!self.writing);
+        self.writing = true;
+        (self.changes.send(changes)).expect("the thread that saves is running");
+    }
+
+    /// Whether a write that finished since the last call worked, or `None` if none finished.
+    pub fn finished(&mut self) -> Option<bool> {
+        let result = match self.results.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the thread that saves stopped"),
+        };
+        self.writing = false;
+        match &result {
+            Ok(()) => {
+                if self.failures > 0 {
+                    log("the world is saved again");
+                }
+                self.failures = 0;
+            }
+            Err(error) => {
+                if self.failures.is_multiple_of(FAILURES_PER_LOG) {
+                    log(format!(
+                        "NOT SAVED: cannot write to {}: {error}. What changed since the last \
+                         save is lost if the server stops now. Trying again every second",
+                        self.path.display()
+                    ));
+                }
+                self.failures += 1;
+            }
+        }
+        Some(result.is_ok())
+    }
+
+    /// Waits for the write in progress, if there is one.
+    pub fn wait(&mut self) -> Result<(), Error> {
+        if !self.writing {
+            return Ok(());
+        }
+        self.writing = false;
+        let result = self
+            .results
+            .recv()
+            .expect("the thread that saves is running");
+        result.map_err(|error| {
+            let path = self.path.display();
+            format!("the last changes to the world {path} are NOT SAVED: {error}").into()
+        })
+    }
+
+    /// Closes the file. Its readers have to be closed before, so that SQLite can tidy up.
+    pub fn close(self) {
+        drop(self.changes);
+        self.thread
+            .join()
+            .expect("the thread that saves ended well");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use game_core::position::LocalPos;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A world as version 1 of the format saved it. Never change it, so that later versions are
+    /// tested with it.
+    const VERSION_1: &str = include_str!("../tests/worlds/version-1.sql");
+
+    fn catalog(ids: &[&str]) -> Catalog {
+        let item = |id| {
+            format!("[[item]]\nid = \"{id}\"\nname = \"{id}\"\ncategory = \"c\"\ntexture = \"t\"\n")
+        };
+        let items: String = ids.iter().map(item).collect();
+        Catalog::parse(&items, "recipe = []").unwrap()
+    }
+
+    /// A folder with a file made from SQL.
+    fn world_from(sql: &str) -> (TempDir, PathBuf) {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        (Connection::open(&path).unwrap())
+            .execute_batch(sql)
+            .unwrap();
+        (folder, path)
+    }
+
+    fn error(result: Result<WorldFile, Error>) -> String {
+        match result {
+            Ok(_) => panic!("the world was opened"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn files(folder: &TempDir) -> Vec<String> {
+        let names = fs::read_dir(folder.path()).unwrap();
+        let mut names: Vec<_> = names
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn items_keep_their_numbers_when_the_catalog_changes() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let open = |ids| WorldFile::open_with(&path, None, &catalog(ids), MIGRATIONS).unwrap();
+        let entries = |world: &WorldFile| -> Vec<_> {
+            let entries = world.numbers.entries();
+            entries
+                .map(|(number, id)| (number, id.to_owned()))
+                .collect()
+        };
+        let own = |entries: &[(u16, &str)]| -> Vec<_> {
+            entries
+                .iter()
+                .map(|&(number, id)| (number, id.to_owned()))
+                .collect()
+        };
+
+        assert_eq!(
+            entries(&open(&["wood", "stone"])),
+            own(&[(1, "wood"), (2, "stone")])
+        );
+        let changed = own(&[(1, "wood"), (2, "stone"), (3, "lamp"), (4, "door")]);
+        assert_eq!(entries(&open(&["lamp", "stone", "door", "wood"])), changed);
+        assert_eq!(entries(&open(&["door", "wood", "lamp", "stone"])), changed);
+    }
+
+    #[test]
+    fn a_world_keeps_its_seed() {
+        for (wanted, seed) in [(None, DEFAULT_SEED), (Some(u64::MAX), u64::MAX)] {
+            let folder = TempDir::new().unwrap();
+            let path = folder.path().join("world.db");
+            assert_eq!(WorldFile::open(&path, wanted).unwrap().seed, seed);
+            assert_eq!(WorldFile::open(&path, None).unwrap().seed, seed);
+            assert_eq!(WorldFile::open(&path, Some(seed)).unwrap().seed, seed);
+            let error = error(WorldFile::open(&path, Some(5)));
+            assert!(
+                error.contains(&format!("made with seed {seed}, not 5")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_world_of_version_1_opens() {
+        let (_folder, path) = world_from(VERSION_1);
+
+        let world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(world.seed, 42);
+        assert_eq!(world.numbers.id(1), Some("stone"));
+        assert_eq!(world.numbers.id(2), Some("wood"));
+        let ann = PlayerState {
+            position: [1000.5, 40.0, 1010.25],
+            yaw: 1.5,
+            pitch: -0.25,
+        };
+        assert_eq!(world.players, HashMap::from([("Ann".to_owned(), ann)]));
+        let chunks = read_column(&world.readers[0], 31, 32).unwrap();
+        let mut chunk = Chunk::default();
+        chunk.set(LocalPos::new(1, 0, 0).unwrap(), 2);
+        assert_eq!(
+            chunks,
+            HashMap::from([(ChunkPos::new(31, 1, 32).unwrap(), chunk)])
+        );
+    }
+
+    #[test]
+    fn an_older_world_is_backed_up_and_migrated() {
+        let (folder, path) = world_from(VERSION_1);
+        let taken = folder.path().join("world.db.v1-backup");
+        fs::write(&taken, "an older backup").unwrap();
+        let newer = [
+            MIGRATIONS[0],
+            "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
+        ];
+        let open = |seed| WorldFile::open_with(&path, seed, &catalog(&["stone"]), &newer);
+
+        assert_eq!(open(None).unwrap().players.len(), 1);
+
+        assert_eq!(fs::read_to_string(taken).unwrap(), "an older backup");
+        let coins = |path: &Path| {
+            let sql = "SELECT coins FROM players";
+            (Connection::open(path).unwrap()).query_row(sql, [], |row| row.get::<_, i64>(0))
+        };
+        assert_eq!(coins(&path).unwrap(), 5);
+        let backup = folder.path().join("world.db.v1-backup-2");
+        assert!(coins(&backup).is_err());
+        assert_eq!(WorldFile::open(&backup, None).unwrap().players.len(), 1);
+
+        // Only once.
+        open(None).unwrap();
+        assert!(!files(&folder).contains(&"world.db.v1-backup-3".to_owned()));
+    }
+
+    #[test]
+    fn a_failed_migration_changes_nothing() {
+        let (_folder, path) = world_from(VERSION_1);
+        let broken = [MIGRATIONS[0], "DROP TABLE players; DROP TABLE missing"];
+
+        error(WorldFile::open_with(
+            &path,
+            None,
+            &catalog(&["stone"]),
+            &broken,
+        ));
+
+        assert_eq!(WorldFile::open(&path, None).unwrap().players.len(), 1);
+    }
+
+    #[test]
+    fn files_that_this_version_does_not_know_are_refused_and_not_changed() {
+        let newer = format!("{VERSION_1}; PRAGMA journal_mode = WAL; PRAGMA user_version = 99;");
+        let foreign = "CREATE TABLE notes (text)";
+        for (sql, reason) in [(&*newer, "format 99"), (foreign, "not a world")] {
+            let (_folder, path) = world_from(sql);
+            let before = fs::read(&path).unwrap();
+            let error = error(WorldFile::open(&path, None));
+            assert!(error.contains(reason), "{error}");
+            assert!(fs::read(&path).unwrap() == before, "{reason}");
+        }
+
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("notes.txt");
+        fs::write(&path, "These are my notes and not a world.".repeat(100)).unwrap();
+        let before = fs::read(&path).unwrap();
+        error(WorldFile::open(&path, None));
+        assert!(fs::read(&path).unwrap() == before);
+    }
+
+    #[test]
+    fn only_one_server_can_use_a_world() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let world = WorldFile::open(&path, None).unwrap();
+        let other_path = folder
+            .path()
+            .join("..")
+            .join(folder.path().file_name().unwrap());
+
+        let error = error(WorldFile::open(&other_path.join("world.db"), None));
+        assert!(
+            error.contains("another server or solo game is using it"),
+            "{error}"
+        );
+
+        drop(world);
+        WorldFile::open(&path, None).unwrap();
+    }
+
+    const KILL_TEST_WORLD: &str = "KILL_TEST_WORLD";
+
+    /// Does nothing in a normal run. The test below runs it in a program of its own and kills
+    /// that. It saves chunks and players that all hold the same count, and tells which counts
+    /// are saved.
+    #[test]
+    fn save_until_killed() {
+        let Some(path) = std::env::var_os(KILL_TEST_WORLD) else {
+            return;
+        };
+        let file = WorldFile::open(Path::new(&path), None).unwrap();
+        let first = saved_count(&file).map_or(1, |count| count + 1);
+        let mut saver = Saver::start(file.writer);
+        for count in first..=u16::MAX {
+            let mut chunk = Chunk::default();
+            chunk.set(LocalPos::new(0, 0, 0).unwrap(), count);
+            let player = PlayerState {
+                position: [count.into(); 3],
+                yaw: 0.0,
+                pitch: 0.0,
+            };
+            saver.write(Changes {
+                chunks: (0..4)
+                    .map(|y| (ChunkPos::new(3, y, 3).unwrap(), chunk.clone()))
+                    .collect(),
+                players: ["Ann", "Ben"].map(|name| (name.to_owned(), player)).into(),
+            });
+            saver.wait().unwrap();
+            println!("\n{count}");
+        }
+    }
+
+    /// The one count that everything in the file holds, or `None` if nothing was saved.
+    fn saved_count(file: &WorldFile) -> Option<u16> {
+        let chunks = read_column(&file.readers[0], 3, 3).unwrap();
+        let mut counts: Vec<_> = (chunks.values())
+            .map(|chunk| chunk.get(LocalPos::new(0, 0, 0).unwrap()))
+            .collect();
+        counts.extend(
+            file.players
+                .values()
+                .map(|player| player.position[0] as u16),
+        );
+        if counts.is_empty() {
+            return None;
+        }
+        assert_eq!(counts, [counts[0]; 6]);
+        Some(counts[0])
+    }
+
+    #[test]
+    fn after_a_kill_the_file_holds_one_moment_and_everything_reported_as_saved() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut last = 0;
+        for round in 0..12 {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "saving::tests::save_until_killed", "--nocapture"])
+                .env(KILL_TEST_WORLD, &path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            // The first rounds also end while the program starts and makes the file.
+            thread::sleep(Duration::from_millis(round * 17));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let mut output = String::new();
+            (child.stdout.take().unwrap())
+                .read_to_string(&mut output)
+                .unwrap();
+            let mut reported = output.lines().filter_map(|line| line.parse::<u16>().ok());
+            let reported = reported.next_back().unwrap_or(last);
+
+            let file = WorldFile::open(&path, None).unwrap();
+            let saved = saved_count(&file).unwrap_or(0);
+            // The kill can come between the save and the report.
+            assert!(
+                (reported..=reported + 1).contains(&saved),
+                "{reported} {saved}"
+            );
+            last = saved;
+        }
+        assert!(last > 0, "nothing was ever saved");
+    }
+}

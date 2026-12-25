@@ -20,6 +20,7 @@ use crate::light::Daylight;
 use crate::overlay::{self, Contents, Name};
 use crate::render::{Gpu, Scene};
 use crate::session::Session;
+use crate::solo::Solo;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
 /// hidden.
@@ -29,8 +30,8 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 const UPLOAD_LIMIT: u64 = 512 * 1024;
 
 /// Opens the window and runs the game until the window is closed. Only a solo game has
-/// the flying camera.
-pub fn run(session: Session, solo: bool) -> Result<(), Box<dyn Error>> {
+/// the flying camera, and its world is saved at the end.
+pub fn run(session: Session, solo: Option<Solo>) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
         Box::new(event_loop.owned_display_handle()),
@@ -50,7 +51,7 @@ struct App {
     instance: wgpu::Instance,
     /// Moves to the game window once that opens.
     session: Option<Session>,
-    solo: bool,
+    solo: Option<Solo>,
     /// Set once the event loop has started.
     game: Option<GameWindow>,
     /// Why the event loop was stopped.
@@ -67,10 +68,18 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(session) = self.session.take() {
-            match GameWindow::open(&self.instance, event_loop, session, self.solo) {
+            match GameWindow::open(&self.instance, event_loop, session, self.solo.is_some()) {
                 Ok(game) => self.game = Some(game),
                 Err(error) => self.fail(event_loop, error),
             }
+        }
+    }
+
+    /// Runs however the game is closed. After Command-Q on a Mac, it is the last thing that runs,
+    /// because `run_app` does not return.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(Err(error)) = self.solo.take().map(Solo::stop) {
+            eprintln!("{error}");
         }
     }
 

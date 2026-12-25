@@ -20,10 +20,17 @@ run faster. The date, time and hours of daylight are then on screen:
 
 `--start-date 06-21` starts in midsummer. `cargo serve` takes the same options.
 
+A solo game is not saved. To keep the world, name a file for it:
+
+    cargo solo --world my-world.db
+
 Or play with others on a server:
 
     cargo serve    # start a server
     cargo play     # start the game, in another terminal
+
+The server keeps the world in `world.db`. Stop it with Control-C. The architecture document says
+how to [copy or delete a world](docs/architecture.md#copy-or-delete-a-world).
 
 The first run compiles everything and takes a few minutes. Add options at the end, for
 example `cargo play --name Ann` or `cargo play --help`. You can also

@@ -1,9 +1,9 @@
-//! The loaded part of the world, and the threads that generate the rest.
+//! The loaded part of the world, and the threads that load the rest.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use game_core::chunk::Chunk;
 use game_core::position::{BlockPos, ChunkPos};
@@ -11,11 +11,13 @@ use game_core::worldgen::WorldGenerator;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{ChunkColumn, server_message};
 use prost::bytes::Bytes;
+use rusqlite::Connection;
 
-use crate::encode;
+use crate::saving::{self, Unsaved};
+use crate::{encode, log};
 
 /// Few, to leave the simulation a processor on a small host.
-const GENERATOR_THREADS: usize = 2;
+pub const GENERATOR_THREADS: usize = 2;
 
 /// All chunks at one place, counted in chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +33,14 @@ impl ColumnPos {
         Self {
             x: chunk(x),
             z: chunk(z),
+        }
+    }
+
+    /// The column that holds a chunk.
+    fn of(chunk: ChunkPos) -> Self {
+        Self {
+            x: chunk.x() as i32,
+            z: chunk.z() as i32,
         }
     }
 
@@ -58,68 +68,119 @@ impl ColumnPos {
 struct Column {
     /// From the bottom up.
     chunks: Vec<Chunk>,
-    /// The encoded message that sends this column, shared by all players.
-    message: Bytes,
+    /// The encoded message that sends this column, shared by all players. `None` after a
+    /// change, until someone needs it.
+    message: Option<Bytes>,
 }
 
 impl Column {
-    fn generate(generator: &WorldGenerator, pos: ColumnPos) -> Self {
-        let chunks: Vec<_> = pos.chunks().map(|pos| generator.chunk(pos)).collect();
-        let message = encode(server_message::Message::ChunkColumn(ChunkColumn {
-            x: pos.x,
-            z: pos.z,
-            chunks: chunks.iter().map(Chunk::encode).collect(),
-        }));
-        Self { chunks, message }
+    /// Reads the chunks that were saved and generates the others.
+    fn load(
+        generator: &WorldGenerator,
+        reader: Option<&Connection>,
+        pos: ColumnPos,
+    ) -> Result<Self, saving::Error> {
+        let mut saved = match reader {
+            Some(reader) => saving::read_column(reader, pos.x, pos.z)?,
+            None => HashMap::new(),
+        };
+        let chunk = |pos| saved.remove(&pos).unwrap_or_else(|| generator.chunk(pos));
+        let mut column = Self {
+            chunks: pos.chunks().map(chunk).collect(),
+            message: None,
+        };
+        column.message(pos);
+        Ok(column)
+    }
+
+    fn message(&mut self, pos: ColumnPos) -> Bytes {
+        let encoded = || {
+            encode(server_message::Message::ChunkColumn(ChunkColumn {
+                x: pos.x,
+                z: pos.z,
+                chunks: self.chunks.iter().map(Chunk::encode).collect(),
+            }))
+        };
+        self.message.get_or_insert_with(encoded).clone()
     }
 }
 
 pub struct World {
     columns: HashMap<ColumnPos, Column>,
-    /// Columns being generated.
+    /// Chunks that differ from the file. Their columns stay loaded, so whoever needs one again
+    /// gets it with its changes, and what the generator threads read is never out of date.
+    /// Without a file, that is every chunk that was ever changed.
+    pub unsaved: Unsaved<ChunkPos>,
+    /// Columns being loaded, and those that failed to load.
     requested: HashSet<ColumnPos>,
     requests: Sender<ColumnPos>,
-    generated: Receiver<(ColumnPos, Column)>,
+    loaded: Receiver<(ColumnPos, Result<Column, saving::Error>)>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl World {
-    /// Starts the generator threads. They end when the world is dropped.
-    pub fn new(generator: WorldGenerator) -> Self {
+    /// Starts the generator threads. They end when the world is dropped. Each takes one of the
+    /// readers of the world's file, if it has one.
+    pub fn new(generator: WorldGenerator, mut readers: Vec<Connection>) -> Self {
         let generator = Arc::new(generator);
         let (requests, queue) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
-        let (results, generated) = mpsc::channel();
-        for _ in 0..GENERATOR_THREADS {
+        let (results, loaded) = mpsc::channel();
+        let start_thread = |_| {
             let (generator, queue, results) = (generator.clone(), queue.clone(), results.clone());
+            let reader = readers.pop();
             thread::spawn(move || {
                 while let Some(pos) = next_request(&queue) {
-                    let column = Column::generate(&generator, pos);
+                    let column = Column::load(&generator, reader.as_ref(), pos);
                     if results.send((pos, column)).is_err() {
                         break;
                     }
                 }
-            });
-        }
+            })
+        };
+        let threads = (0..GENERATOR_THREADS).map(start_thread).collect();
         Self {
             columns: HashMap::new(),
+            unsaved: Unsaved::default(),
             requested: HashSet::new(),
             requests,
-            generated,
+            loaded,
+            threads,
         }
     }
 
-    /// Takes in the columns generated since the last call.
+    /// Ends the generator threads and waits until they have closed their readers.
+    pub fn close(self) {
+        drop((self.requests, self.loaded));
+        for thread in self.threads {
+            // A thread that panicked has closed its reader too.
+            let _ = thread.join();
+        }
+    }
+
+    /// Takes in the columns loaded since the last call.
     pub fn receive(&mut self) {
-        for (pos, column) in self.generated.try_iter() {
-            self.requested.remove(&pos);
-            self.columns.insert(pos, column);
+        for (pos, column) in self.loaded.try_iter() {
+            match column {
+                Ok(column) => {
+                    self.requested.remove(&pos);
+                    self.columns.insert(pos, column);
+                }
+                // Stays requested and therefore missing, which stops players like something
+                // solid. Generating it again would later replace what was built there.
+                Err(error) => log(format!(
+                    "cannot load the land at chunk {}, {} from the world file: {error}. It is \
+                     missing until the server starts again",
+                    pos.x, pos.z
+                )),
+            }
         }
     }
 
-    /// The message that sends a column. If it is not loaded, starts generating it.
+    /// The message that sends a column. If it is not loaded, starts loading it.
     pub fn message(&mut self, pos: ColumnPos) -> Option<Bytes> {
-        if let Some(column) = self.columns.get(&pos) {
-            return Some(column.message.clone());
+        if let Some(column) = self.columns.get_mut(&pos) {
+            return Some(column.message(pos));
         }
         if self.requested.insert(pos) {
             self.requests
@@ -132,21 +193,51 @@ impl World {
     /// The block at a position, or `None` if it is not loaded.
     pub fn block(&self, pos: BlockPos) -> Option<u16> {
         let chunk = pos.chunk();
-        let column = ColumnPos {
-            x: chunk.x() as i32,
-            z: chunk.z() as i32,
-        };
-        let chunks = &self.columns.get(&column)?.chunks;
+        let chunks = &self.columns.get(&ColumnPos::of(chunk))?.chunks;
         Some(chunks[chunk.y() as usize].get(pos.local()))
     }
 
-    /// Unloads the columns for which `keep` is false.
+    /// Changes a block, to be saved with the next write. Returns false if it is not loaded.
+    #[cfg_attr(not(test), expect(dead_code, reason = "players cannot build yet"))]
+    pub fn set_block(&mut self, pos: BlockPos, block: u16) -> bool {
+        let chunk = pos.chunk();
+        let Some(column) = self.columns.get_mut(&ColumnPos::of(chunk)) else {
+            return false;
+        };
+        let blocks = &mut column.chunks[chunk.y() as usize];
+        if blocks.get(pos.local()) != block {
+            blocks.set(pos.local(), block);
+            column.message = None;
+            self.unsaved.add(chunk);
+        }
+        true
+    }
+
+    pub fn is_loaded(&self, pos: ColumnPos) -> bool {
+        self.columns.contains_key(&pos)
+    }
+
+    /// Copies all unsaved chunks for a write. `unsaved` has to be told how that ends.
+    pub fn start_writing(&mut self) -> Vec<(ChunkPos, Chunk)> {
+        let columns = &self.columns;
+        (self.unsaved.start_writing())
+            .map(|&pos| {
+                (
+                    pos,
+                    columns[&ColumnPos::of(pos)].chunks[pos.y() as usize].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Unloads the columns for which `keep` is false and that have nothing left to save.
     pub fn retain(&mut self, keep: impl Fn(ColumnPos) -> bool) {
-        self.columns.retain(|&pos, _| keep(pos));
+        let unsaved: HashSet<_> = self.unsaved.iter().copied().map(ColumnPos::of).collect();
+        (self.columns).retain(|&pos, _| keep(pos) || unsaved.contains(&pos));
     }
 }
 
-/// Waits for the next column to generate. `None` once the world is dropped.
+/// Waits for the next column to load. `None` once the world is dropped.
 fn next_request(queue: &Mutex<Receiver<ColumnPos>>) -> Option<ColumnPos> {
     queue.lock().ok()?.recv().ok()
 }

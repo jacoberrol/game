@@ -257,6 +257,24 @@ pub fn step(
     }
 }
 
+/// Moves a player who is inside something solid straight up to the first height with enough room.
+/// All chunks at that place must be loaded.
+pub fn raise(settings: &Settings, player: Player, is_solid: impl Fn(BlockPos) -> bool) -> Player {
+    let mut body = Body {
+        settings,
+        position: player.position,
+        is_solid,
+    };
+    // Ends above the world at the latest, where nothing is solid.
+    while body.is_stuck() && body.position[Y] < f64::from(WORLD_HEIGHT) {
+        body.position[Y] = body.position[Y].floor() + 1.0;
+    }
+    Player {
+        position: body.position,
+        ..player
+    }
+}
+
 /// The box a player fills.
 struct Body<'a, F> {
     settings: &'a Settings,

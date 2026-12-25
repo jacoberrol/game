@@ -1,9 +1,12 @@
 //! The game server. This file is the network side; one thread in [`simulation`] owns the game.
 
 mod clock;
+mod saving;
 mod simulation;
 mod world;
 
+use std::fmt::Display;
+use std::io::Write;
 use std::pin::pin;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -11,8 +14,8 @@ use std::time::Duration;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use game_proto::{
-    ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Pong,
-    ServerMessage, client_message, server_message,
+    ClientMessage, Hello, Input, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE,
+    PROTOCOL_VERSION, Pong, ServerMessage, client_message, server_message,
 };
 use prost::Message as _;
 use prost::bytes::Bytes;
@@ -28,7 +31,8 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
 pub use crate::clock::ClockOptions;
-use crate::simulation::Join;
+pub use crate::saving::{Error as SavingError, WorldFile};
+use crate::simulation::{Accepted, Join};
 
 /// Messages waiting for one player before the server stops reading from them. Few, so that
 /// positions are recent when they are sent.
@@ -46,7 +50,9 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 type Socket = WebSocketStream<TcpStream>;
 
 pub struct Config {
-    /// What the world is generated from.
+    /// Where the world is saved. Without a file, it ends with the server.
+    pub world: Option<WorldFile>,
+    /// What a world without a file is generated from.
     pub seed: u64,
     pub clock: ClockOptions,
     /// How long a new connection has to complete the WebSocket handshake and send a valid
@@ -61,7 +67,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            seed: 1,
+            world: None,
+            seed: saving::DEFAULT_SEED,
             clock: ClockOptions::default(),
             join_limit: Duration::from_secs(10),
             send_limit: Duration::from_secs(10),
@@ -70,23 +77,49 @@ impl Default for Config {
     }
 }
 
-/// Serves players on `listener` forever.
+/// Serves players on `listener` until the returned future is dropped, which is like a stop, but
+/// does not wait until the world is saved.
 ///
 /// # Panics
 ///
 /// If the simulation thread fails, because nobody can play without it.
-pub async fn serve(listener: TcpListener, config: Config) -> ! {
+pub async fn serve(listener: TcpListener, config: Config) -> Result<(), SavingError> {
+    serve_until(listener, config, std::future::pending()).await
+}
+
+/// Serves players on `listener` until `stop`, and then saves the world. Fails if that is not
+/// possible.
+///
+/// # Panics
+///
+/// If the simulation thread fails, because nobody can play without it.
+pub async fn serve_until(
+    listener: TcpListener,
+    config: Config,
+    stop: impl Future<Output = ()>,
+) -> Result<(), SavingError> {
     let (joins, new_players) = std::sync::mpsc::channel();
-    let (running, stopped) = oneshot::channel::<()>();
+    let (running, stopping) = std::sync::mpsc::channel();
+    let (ended, mut end) = oneshot::channel();
+    let (join_limit, send_limit) = (config.join_limit, config.send_limit);
     std::thread::spawn(move || {
-        // Dropped when this thread ends for any reason.
-        let _running = running;
-        simulation::run(config.seed, config.clock, new_players, config.step_times);
+        // Nobody waits for the result if the server was dropped.
+        let _ = ended.send(simulation::run(config, new_players, &stopping));
     });
     tokio::select! {
-        _ = stopped => panic!("the simulation stopped"),
-        never = accept(listener, joins, config.join_limit, config.send_limit) => never,
+        _ = &mut end => panic!("the simulation stopped"),
+        never = accept(listener, joins, join_limit, send_limit) => never,
+        () = stop => {}
     }
+    // Tells the simulation to stop.
+    drop::<std::sync::mpsc::Sender<()>>(running);
+    end.await.expect("the simulation stops without a panic")
+}
+
+/// Writes a line to the terminal or log. Unlike `eprintln`, it does not panic if that fails, for
+/// example because the disk is full, so that the game goes on.
+fn log(message: impl Display) {
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 async fn accept(
@@ -103,7 +136,7 @@ async fn accept(
             }
             // For example, too many open files. Players who already joined can keep playing.
             Err(error) => {
-                eprintln!("cannot accept a connection: {error}");
+                log(format!("cannot accept a connection: {error}"));
                 sleep(ACCEPT_RETRY_DELAY).await;
             }
         }
@@ -212,7 +245,7 @@ async fn run_player(
     };
     let name = check_hello(&hello)?;
 
-    let (accepted, inputs) = oneshot::channel();
+    let (accepted, accept) = oneshot::channel();
     let join = Join {
         name,
         outbound: outbound.clone(),
@@ -223,9 +256,28 @@ async fn run_player(
     }
     // The simulation queues the welcome before it accepts, so no pong can come first.
     // Dropping `inputs` tells it that the player left.
-    let Ok(inputs) = inputs.await else {
+    let Ok(Accepted { inputs, replaced }) = accept.await else {
         return Ok(());
     };
+    tokio::select! {
+        biased;
+        // Also closes when the simulation stops.
+        replaced = replaced => match replaced {
+            Ok(()) => Err(broken_rule("someone joined with the same name from another connection")),
+            Err(_) => Ok(()),
+        },
+        result = pass_on_messages(inbound, outbound, inputs) => result,
+    }
+}
+
+/// Handles a joined player's messages until the player leaves, or returns why to refuse them.
+async fn pass_on_messages(
+    inbound: &mut SplitStream<Socket>,
+    outbound: mpsc::Sender<Bytes>,
+    inputs: mpsc::Sender<Input>,
+) -> Result<(), CloseFrame> {
+    use client_message::Message;
+
     while let Some(next) = next_message(inbound).await? {
         let delivered = match next.message {
             Some(Message::Input(input)) => inputs.send(input).await.is_ok(),
@@ -237,7 +289,9 @@ async fn run_player(
             None => return Err(broken_rule("empty or unknown message")),
         };
         if !delivered {
-            break;
+            // The simulation dropped the player, or the connection failed. The callers notice
+            // both and know what to do.
+            std::future::pending::<()>().await;
         }
     }
     Ok(())

@@ -2,7 +2,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use game_proto::server_message::Message as Received;
-use game_proto::{ClientMessage, Hello, PROTOCOL_VERSION, ServerMessage, client_message};
+use game_proto::{ClientMessage, Hello, PROTOCOL_VERSION, ServerMessage, Vector, client_message};
 use prost::Message as _;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -23,11 +23,17 @@ impl Player {
 
     /// Connects and gets welcomed.
     pub async fn join(address: &str, name: &str) -> Self {
+        Self::join_at(address, name).await.0
+    }
+
+    /// Like [`join`](Self::join), and returns where the player starts.
+    pub async fn join_at(address: &str, name: &str) -> (Self, Vector) {
         let mut player = Self::connect(address).await;
         player.send(hello(PROTOCOL_VERSION, name)).await;
-        let answer = player.receive_any().await;
-        assert!(matches!(answer, Ok(Received::Welcome(_))), "{answer:?}");
-        player
+        match player.receive_any().await {
+            Ok(Received::Welcome(welcome)) => (player, welcome.spawn.unwrap()),
+            answer => panic!("expected the welcome, got {answer:?}"),
+        }
     }
 
     pub async fn send(&mut self, frame: Message) {
