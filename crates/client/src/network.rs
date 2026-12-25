@@ -1,0 +1,493 @@
+//! The connection to the server, on its own thread.
+//!
+//! It connects, checks everything the server sends, and connects again when that fails. The
+//! window gets [`Event`]s from a queue and never waits for the network.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use game_core::chunk::Chunk;
+use game_core::movement;
+use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+use game_proto::{
+    ChunkColumn, ClientMessage, Hello, Input, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions,
+    ServerMessage, Vector, Welcome, client_message, server_message,
+};
+use glam::{IVec2, Vec3};
+use prost::Message as _;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::{sleep, timeout, timeout_at};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::Uri;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+
+use crate::terrain::{Column, in_world};
+use crate::world::World;
+
+/// Time to connect and get the welcome.
+const JOIN_LIMIT: Duration = Duration::from_secs(10);
+/// The connection counts as lost after this long without a position update.
+const SILENCE_LIMIT: Duration = Duration::from_secs(5);
+/// Waits before connecting again. The last one repeats.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+/// Longest player name to show, in characters. The server allows no more.
+const MAX_NAME_LENGTH: usize = 24;
+/// Farthest from 0 that a position can be, in blocks. More than the size of the world.
+const MAX_POSITION: f64 = 10_000.0;
+/// Fastest possible movement, in blocks per second. More than the movement settings allow.
+const MAX_SPEED: f64 = 1_000.0;
+
+/// What happened, in order.
+pub enum Event {
+    /// A new game starts. Everything from an earlier connection is outdated.
+    Joined(Box<Joined>),
+    /// The name of every player by ID.
+    PlayerList(HashMap<u32, String>),
+    Positions(Update),
+    Column(Column, Vec<Chunk>),
+    DropColumns(Vec<Column>),
+    Disconnected {
+        problem: Problem,
+        /// How long until the next attempt, or `None` if there is none.
+        retry_in: Option<Duration>,
+    },
+}
+
+pub struct Joined {
+    pub world: World,
+    pub spawn: movement::Player,
+    /// Where to send the inputs of this connection.
+    pub inputs: UnboundedSender<Input>,
+}
+
+/// Where everyone is.
+#[derive(Debug, Clone)]
+pub struct Update {
+    pub received: Instant,
+    /// The last input that the server handled.
+    pub last_input: u64,
+    /// The player's own state after that input.
+    pub body: movement::Player,
+    pub others: Vec<OtherPlayer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OtherPlayer {
+    pub id: u32,
+    /// The middle of the feet.
+    pub position: Vec3,
+    /// Radians, growing to the right.
+    pub yaw: f32,
+}
+
+/// Why there is no connection. Each holds the details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// Nothing that speaks our protocol answers at the address.
+    NoServer(String),
+    Lost(String),
+    /// The server does not let this client in, so trying again is pointless.
+    Refused(String),
+}
+
+/// Checks the address of a server.
+pub fn check_url(text: &str) -> Result<String, String> {
+    let uri: Uri = text.parse().map_err(|error| format!("{error}"))?;
+    if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none_or(str::is_empty) {
+        return Err("it must look like ws://127.0.0.1:7000/play".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+/// Starts connecting. The thread ends soon after the returned queue is dropped.
+pub fn start(url: String, name: String) -> std::io::Result<Receiver<Event>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (events, queue) = channel();
+    std::thread::Builder::new()
+        .name("network".to_owned())
+        .spawn(move || {
+            // Fails when the window is gone.
+            let _ = runtime.block_on(run(&url, &name, &events));
+        })?;
+    Ok(queue)
+}
+
+/// The window no longer takes events.
+struct Gone;
+
+fn report(events: &Sender<Event>, event: Event) -> Result<(), Gone> {
+    events.send(event).map_err(|_| Gone)
+}
+
+/// Stays connected until the server refuses the client.
+async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> {
+    let mut failures = 0;
+    loop {
+        let problem = match timeout(JOIN_LIMIT, join(url, name)).await {
+            Ok(Ok((connection, joined, inputs))) => {
+                failures = 0;
+                report(events, Event::Joined(joined))?;
+                play(connection, inputs, events).await?
+            }
+            Ok(Err(problem)) => problem,
+            Err(_) => Problem::NoServer(format!("no welcome within {JOIN_LIMIT:?}")),
+        };
+        let retry_in = match problem {
+            Problem::Refused(_) => None,
+            _ => Some(RETRY_DELAYS[failures.min(RETRY_DELAYS.len() - 1)]),
+        };
+        report(events, Event::Disconnected { problem, retry_in })?;
+        let Some(delay) = retry_in else {
+            return Ok(());
+        };
+        failures += 1;
+        sleep(delay).await;
+    }
+}
+
+type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Connects, says hello and waits for the welcome.
+async fn join(
+    url: &str,
+    name: &str,
+) -> Result<(Connection, Box<Joined>, UnboundedReceiver<Input>), Problem> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
+        .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE));
+    let disable_nagle = true;
+    // Another program can use the port. On a Mac, AirPlay answers on 7000 with status 403.
+    let (mut connection, _) = connect_async_with_config(url, Some(config), disable_nagle)
+        .await
+        .map_err(|error| Problem::NoServer(error.to_string()))?;
+    let hello = client_message::Message::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        name: name.to_owned(),
+    });
+    // If this fails, reading tells why.
+    let _ = send(&mut connection, hello).await;
+    let server_message::Message::Welcome(welcome) = next_message(&mut connection).await? else {
+        return Err(bad_data("the first message is not a welcome"));
+    };
+    let (inputs, queue) = unbounded_channel();
+    let joined = read_welcome(welcome, inputs).map_err(bad_data)?;
+    Ok((connection, Box::new(joined), queue))
+}
+
+/// Passes on inputs and events until the connection fails, and returns why.
+async fn play(
+    mut connection: Connection,
+    mut inputs: UnboundedReceiver<Input>,
+    events: &Sender<Event>,
+) -> Result<Problem, Gone> {
+    let mut last_sent = 0;
+    let mut last_update = Instant::now();
+    loop {
+        let deadline = (last_update + SILENCE_LIMIT).into();
+        let silent = || Problem::Lost(format!("nothing from the server for {SILENCE_LIMIT:?}"));
+        tokio::select! {
+            message = timeout_at(deadline, next_message(&mut connection)) => {
+                let event = match message {
+                    Ok(Ok(message)) => read_message(message, last_sent),
+                    Ok(Err(problem)) => return Ok(problem),
+                    Err(_) => return Ok(silent()),
+                };
+                match event {
+                    Ok(event) => {
+                        if let Event::Positions(update) = &event {
+                            last_update = update.received;
+                        }
+                        report(events, event)?;
+                    }
+                    Err(reason) => return Ok(bad_data(reason)),
+                }
+            }
+            input = inputs.recv() => {
+                let input = input.ok_or(Gone)?;
+                last_sent = input.number;
+                let message = client_message::Message::Input(input);
+                match timeout_at(deadline, send(&mut connection, message)).await {
+                    // If sending fails, reading tells why.
+                    Ok(_) => {}
+                    Err(_) => return Ok(silent()),
+                }
+            }
+        }
+    }
+}
+
+async fn send(
+    connection: &mut Connection,
+    message: client_message::Message,
+) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+    let message = ClientMessage {
+        message: Some(message),
+    };
+    let bytes = message.encode_to_vec();
+    connection.send(Message::Binary(bytes.into())).await
+}
+
+async fn next_message(connection: &mut Connection) -> Result<server_message::Message, Problem> {
+    while let Some(frame) = connection.next().await {
+        match frame.map_err(|error| Problem::Lost(error.to_string()))? {
+            Message::Binary(bytes) => {
+                let message = ServerMessage::decode(bytes).map_err(bad_data)?.message;
+                return message.ok_or_else(|| bad_data("empty or unknown message"));
+            }
+            Message::Text(_) => return Err(bad_data("text instead of a binary message")),
+            Message::Close(Some(close)) if close.code == CloseCode::Policy => {
+                return Err(Problem::Refused(close.reason.to_string()));
+            }
+            Message::Close(Some(close)) => {
+                let code = u16::from(close.code);
+                return Err(Problem::Lost(format!(
+                    "the server closed the connection: {code} {}",
+                    close.reason
+                )));
+            }
+            Message::Close(None) => break,
+            // The library answers these while reading on.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+        }
+    }
+    Err(Problem::Lost("the server closed the connection".to_owned()))
+}
+
+fn bad_data(reason: impl ToString) -> Problem {
+    Problem::Lost(format!(
+        "the server sent something this game does not understand: {}",
+        reason.to_string()
+    ))
+}
+
+fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Joined, String> {
+    let numbers = (welcome.item_numbers.into_iter())
+        .map(|(number, id)| Ok((u16::try_from(number).map_err(|_| "a block number")?, id)))
+        .collect::<Result<BTreeMap<_, _>, &str>>()?;
+    let world = World::parse(&welcome.items, &welcome.recipes, &welcome.movement, numbers)
+        .map_err(|error| error.to_string())?;
+    Ok(Joined {
+        world,
+        spawn: movement::Player {
+            position: vector(welcome.spawn, MAX_POSITION)?,
+            velocity: [0.0; 3],
+            on_ground: true,
+        },
+        inputs,
+    })
+}
+
+/// Checks a message that came after the welcome. `last_sent` is the number of the last input
+/// that was sent.
+fn read_message(message: server_message::Message, last_sent: u64) -> Result<Event, String> {
+    use server_message::Message;
+    match message {
+        Message::PlayerList(list) => {
+            let names = list.players.into_iter().map(|player| {
+                let name = player.name.chars().filter(|c| !c.is_control());
+                (player.id, name.take(MAX_NAME_LENGTH).collect())
+            });
+            Ok(Event::PlayerList(names.collect()))
+        }
+        Message::Positions(positions) => read_positions(positions, last_sent),
+        Message::ChunkColumn(column) => read_column(&column),
+        Message::DropColumns(dropped) => Ok(Event::DropColumns(
+            (dropped.columns.iter())
+                .map(|column| IVec2::new(column.x, column.z))
+                .collect(),
+        )),
+        Message::Welcome(_) => Err("a second welcome".to_owned()),
+        Message::Pong(_) => Err("a pong without a ping".to_owned()),
+    }
+}
+
+fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String> {
+    if positions.last_input > last_sent {
+        return Err("an input that was never sent".to_owned());
+    }
+    let others = (positions.others.iter())
+        .map(|other| {
+            let position = Vec3::new(other.x, other.y, other.z);
+            if !position.is_finite()
+                || position.abs().max_element() > MAX_POSITION as f32
+                || !other.yaw.is_finite()
+            {
+                return Err("a position out of range");
+            }
+            Ok(OtherPlayer {
+                id: other.id,
+                position,
+                yaw: other.yaw,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Event::Positions(Update {
+        received: Instant::now(),
+        last_input: positions.last_input,
+        body: movement::Player {
+            position: vector(positions.position, MAX_POSITION)?,
+            velocity: vector(positions.velocity, MAX_SPEED)?,
+            on_ground: positions.on_ground,
+        },
+        others,
+    }))
+}
+
+fn read_column(message: &ChunkColumn) -> Result<Event, String> {
+    let column = IVec2::new(message.x, message.z);
+    if !in_world(column) || message.chunks.len() != (WORLD_HEIGHT / CHUNK_SIZE) as usize {
+        return Err("land outside the world".to_owned());
+    }
+    let chunks = (message.chunks.iter())
+        .map(|chunk| Chunk::decode(chunk))
+        .collect::<Result<_, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok(Event::Column(column, chunks))
+}
+
+/// The numbers of a vector, if they are all there and no larger than `limit`.
+fn vector(vector: Option<Vector>, limit: f64) -> Result<[f64; 3], &'static str> {
+    let Vector { x, y, z } = vector.ok_or("a missing position")?;
+    let numbers = [x, y, z];
+    // Not true for NaN.
+    if numbers.iter().all(|number| number.abs() <= limit) {
+        Ok(numbers)
+    } else {
+        Err("a position out of range")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use game_proto::{ColumnPosition, DropColumns, ListedPlayer, Pong};
+    use server_message::Message;
+
+    use super::*;
+    use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
+
+    const ORIGIN: Option<Vector> = Some(Vector {
+        x: 1.0,
+        y: 2.0,
+        z: 3.0,
+    });
+
+    fn welcome() -> Welcome {
+        Welcome {
+            player_id: 1,
+            spawn: ORIGIN,
+            items: ITEMS.to_owned(),
+            recipes: RECIPES.to_owned(),
+            movement: MOVEMENT.to_owned(),
+            item_numbers: [(1, "something new".to_owned())].into(),
+        }
+    }
+
+    fn positions() -> Positions {
+        Positions {
+            last_input: 5,
+            position: ORIGIN,
+            velocity: ORIGIN,
+            ..Default::default()
+        }
+    }
+
+    fn column() -> ChunkColumn {
+        ChunkColumn {
+            x: 0,
+            z: 63,
+            chunks: vec![Chunk::default().encode(); 4],
+        }
+    }
+
+    #[test]
+    fn bad_welcomes_are_errors() {
+        let read = |welcome| read_welcome(welcome, unbounded_channel().0);
+        assert!(read(welcome()).is_ok());
+
+        let invalid = |change: fn(&mut Welcome)| {
+            let mut welcome = welcome();
+            change(&mut welcome);
+            assert!(read(welcome).is_err());
+        };
+        invalid(|welcome| *welcome = Welcome::default());
+        invalid(|welcome| welcome.spawn = None);
+        invalid(|welcome| welcome.spawn.as_mut().unwrap().y = f64::NAN);
+        invalid(|welcome| welcome.items = "[[item]]".to_owned());
+        invalid(|welcome| welcome.movement = String::new());
+        invalid(|welcome| drop(welcome.item_numbers.insert(70_000, "large".to_owned())));
+        invalid(|welcome| drop(welcome.item_numbers.insert(3, "after a gap".to_owned())));
+    }
+
+    #[test]
+    fn bad_messages_are_errors() {
+        let read = |message| read_message(message, 5);
+        assert!(read(Message::Positions(positions())).is_ok());
+        assert!(read(Message::ChunkColumn(column())).is_ok());
+        // Columns that the client does not have are nothing to worry about.
+        let columns = vec![ColumnPosition { x: -1, z: i32::MAX }];
+        assert!(read(Message::DropColumns(DropColumns { columns })).is_ok());
+
+        assert!(read(Message::Welcome(welcome())).is_err());
+        assert!(read(Message::Pong(Pong { id: 0 })).is_err());
+        let invalid = |change: fn(&mut Positions)| {
+            let mut positions = positions();
+            change(&mut positions);
+            assert!(read(Message::Positions(positions)).is_err());
+        };
+        invalid(|positions| positions.last_input = 6);
+        invalid(|positions| positions.position = None);
+        invalid(|positions| positions.velocity = None);
+        invalid(|positions| positions.position.as_mut().unwrap().x = f64::INFINITY);
+        invalid(|positions| positions.velocity.as_mut().unwrap().y = 1e300);
+        invalid(|positions| {
+            positions.others.push(game_proto::OtherPlayer {
+                yaw: f32::NAN,
+                ..Default::default()
+            });
+        });
+        let invalid = |change: fn(&mut ChunkColumn)| {
+            let mut column = column();
+            change(&mut column);
+            assert!(read(Message::ChunkColumn(column)).is_err());
+        };
+        invalid(|column| column.x = -1);
+        invalid(|column| column.z = 64);
+        invalid(|column| drop(column.chunks.pop()));
+        invalid(|column| column.chunks[1].truncate(3));
+    }
+
+    #[test]
+    fn names_are_made_short_and_printable() {
+        let players = vec![ListedPlayer {
+            id: 7,
+            name: format!("two\nlines{}", "!".repeat(1000)),
+        }];
+        let list = Message::PlayerList(game_proto::PlayerList { players });
+
+        let Ok(Event::PlayerList(names)) = read_message(list, 0) else {
+            panic!("the list is valid");
+        };
+        assert_eq!(names[&7], format!("twolines{}", "!".repeat(16)));
+    }
+
+    #[test]
+    fn addresses_need_a_websocket_scheme_and_a_host() {
+        assert!(check_url("ws://127.0.0.1:7000/play").is_ok());
+        assert!(check_url("wss://example.com/play").is_ok());
+        for wrong in ["", "localhost:7000", "http://example.com/play", "/play"] {
+            assert!(check_url(wrong).is_err(), "{wrong}");
+        }
+    }
+}

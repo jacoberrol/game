@@ -5,11 +5,15 @@ and trade. Early development, macOS first.
 
 You need [Rust](https://rustup.rs). From anywhere in this folder:
 
-    cargo play     # start the game
     cargo serve    # start a server
+    cargo play     # start the game, in another terminal
 
 The first run compiles everything and takes a few minutes. Add options at the end, for
-example `cargo play --help`.
+example `cargo play --name Ann` or `cargo play --help`. You can also
+[play with two players on one Mac](docs/architecture.md#playing-on-one-mac).
+
+Click the window to play. Look with the mouse, walk with W, A, S and D, and jump with space.
+Escape gives the mouse back.
 
 - [Game design](docs/design.md)
 - [Architecture](docs/architecture.md)

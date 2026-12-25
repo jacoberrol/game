@@ -2,8 +2,13 @@
 
 mod camera;
 mod mesh;
+mod network;
+mod overlay;
+mod players;
+mod prediction;
 mod render;
 mod screenshot;
+mod session;
 mod terrain;
 mod textures;
 mod window;
@@ -14,10 +19,21 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-/// The game client. Opens a window, unless asked for a screenshot.
+/// The game client. Joins a server and opens a window, unless asked for a screenshot.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    /// Server to join; use wss:// for TLS
+    #[arg(
+        long,
+        value_name = "URL",
+        default_value = "ws://127.0.0.1:7000/play",
+        value_parser = network::check_url
+    )]
+    server: String,
+    /// Name that other players see, up to 24 characters
+    #[arg(long, default_value = "Player")]
+    name: String,
     /// Draw a fixed scene to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
@@ -27,7 +43,7 @@ fn main() -> ExitCode {
     let args = Args::parse();
     let result = match &args.screenshot {
         Some(path) => screenshot::save(path),
-        None => window::run(),
+        None => window::run(args.server, args.name),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

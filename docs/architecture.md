@@ -155,10 +155,39 @@ only as a hash.
   world is loaded in whole columns, nearest first, up to 8 chunks away.
 - Textures are one array, read from `assets/textures/`. A missing one gets a generated
   placeholder. There are no model files. Players are simple textured boxes built in code.
-- Your own movement is immediate, using the same movement code as the server, and is
-  corrected if the server disagrees.
-- `--screenshot` renders a fixed scene to a PNG without opening a window, so agents can
+- The network has its own thread, which checks everything the server sends. The window takes
+  the results from a queue and never waits for them.
+- Your own movement is immediate, using the same movement code as the server. Each position
+  update starts again from the server's state and repeats the inputs it has not handled yet.
+  If the result differs, the view moves there within 100 ms, or at once beyond 4 blocks.
+- Other players are shown 150 ms in the past, moving between the last positions received.
+  Each is a box in a color that depends on the ID, with the name above it within 32 blocks.
+- Without a position update for 5 seconds, the connection counts as lost. The client then
+  shows why and joins again after 1, 2, and then every 5 seconds. A player who comes back
+  starts at spawn. If the server refuses the client (close code 1008), it does not try again.
+- `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
   look at graphics changes.
+
+### Playing on one Mac
+
+Run each of these in its own terminal, and stop the server with Control-C:
+
+```
+cargo serve
+cargo play --name Ann
+cargo play --name Ben
+```
+
+Both players start at the same place, so walk away and look back to see the other one. More
+players can walk around on their own: `cargo run -p game-bot -- --bots 5 --duration 60`.
+
+The server uses port 7000. AirPlay on a Mac uses the same port, so without a server, the
+client may say that something answered with status 403. To use another port:
+
+```
+cargo serve --listen 127.0.0.1:7100
+cargo play --server ws://127.0.0.1:7100/play
+```
 
 ## Assets
 

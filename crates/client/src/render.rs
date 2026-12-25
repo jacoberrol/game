@@ -1,11 +1,11 @@
-//! Draws the terrain. Used by both the window and `--screenshot`.
+//! Draws the terrain and players. Used by both the window and `--screenshot`.
 
 use std::collections::HashMap;
 use std::error::Error;
 
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::{BufferInitDescriptor, DeviceExt, TextureDataOrder};
 
 use crate::camera::{Camera, sees_box};
@@ -60,6 +60,42 @@ struct View {
     sky: Vec4,
 }
 
+/// A player to draw.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PlayerBox {
+    /// The middle of the feet.
+    pub feet: Vec3,
+    /// Radians, growing to the right.
+    yaw: f32,
+    /// Linear.
+    color: Vec3,
+    /// Width and height.
+    pub size: Vec2,
+}
+
+impl PlayerBox {
+    /// Everyone sees the same color for a player.
+    pub fn new(id: u32, feet: Vec3, yaw: f32, size: Vec2) -> Self {
+        // Steps of the golden ratio keep the hues of players who join one after another far
+        // apart.
+        let hue = (f64::from(id) * 0.618_034).fract() as f32 * 6.0;
+        let color = Vec3::new(0.0, 4.0, 2.0).map(|offset| {
+            let strength = ((hue + offset) % 6.0 - 3.0).abs() - 1.0;
+            0.1 + 0.8 * strength.clamp(0.0, 1.0)
+        });
+        Self {
+            feet,
+            yaw,
+            color,
+            size,
+        }
+    }
+}
+
+/// Two triangles for each side of a box.
+const BOX_VERTICES: u32 = 36;
+
 /// The parts of a chunk's buffer: its position as 4 numbers, and then its vertices.
 const ORIGIN_SIZE: u64 = size_of::<Vec4>() as u64;
 
@@ -70,11 +106,13 @@ struct ChunkBuffer {
     index_count: u32,
 }
 
-/// The terrain's graphics resources, for one color format.
+/// The graphics resources of the terrain and players, for one color format.
 pub struct Scene {
     pipeline: wgpu::RenderPipeline,
     view: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    player_pipeline: wgpu::RenderPipeline,
+    player_bind_group: wgpu::BindGroup,
     depth: wgpu::Texture,
     columns: HashMap<Column, Vec<ChunkBuffer>>,
     /// The triangles of every quad in a chunk. The same for all chunks, so it is as long as
@@ -87,48 +125,35 @@ impl Scene {
     /// the layers that the meshes refer to.
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat, textures: &[Texture]) -> Self {
         let device = &gpu.device;
-        let shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: None,
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: ORIGIN_SIZE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![1 => Uint32, 2 => Uint32],
-                    }),
+        let pipeline = create_pipeline(
+            device,
+            format,
+            wgpu::include_wgsl!("scene.wgsl"),
+            &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: ORIGIN_SIZE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![1 => Uint32, 2 => Uint32],
+                }),
+            ],
+        );
+        let player_pipeline = create_pipeline(
+            device,
+            format,
+            wgpu::include_wgsl!("player.wgsl"),
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<PlayerBox>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32x2
                 ],
-            },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: None,
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+            })],
+        );
 
         let view = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("view"),
@@ -168,6 +193,14 @@ impl Scene {
                 },
             ],
         });
+        let player_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("players"),
+            layout: &player_pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: view.as_entire_binding(),
+            }],
+        });
         Self {
             // Replaced by the first draw.
             depth: create_depth(device, wgpu::Extent3d::default()),
@@ -176,10 +209,12 @@ impl Scene {
             pipeline,
             view,
             bind_group,
+            player_pipeline,
+            player_bind_group,
         }
     }
 
-    /// Loads the terrain around the camera and forgets what is far away. Stops taking new
+    /// Builds the terrain around the camera and forgets what is far away. Stops taking new
     /// meshes after `upload_limit` bytes, so that one frame does not take too long.
     pub fn update(
         &mut self,
@@ -226,13 +261,14 @@ impl Scene {
         self.columns.insert(mesh.column, chunks);
     }
 
-    /// Replaces everything in `target` with the terrain as seen by `camera`.
+    /// Replaces everything in `target` with the terrain and players as seen by `camera`.
     pub fn draw(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::Texture,
         camera: &Camera,
+        players: &[PlayerBox],
     ) {
         if self.depth.size() != target.size() {
             self.depth = create_depth(&gpu.device, target.size());
@@ -289,7 +325,58 @@ impl Scene {
                 }
             }
         }
+        if !players.is_empty() {
+            let buffer = gpu.device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("players"),
+                contents: bytemuck::cast_slice(players),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            pass.set_pipeline(&self.player_pipeline);
+            pass.set_bind_group(0, &self.player_bind_group, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..BOX_VERTICES, 0..players.len() as u32);
+        }
     }
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    shader: wgpu::ShaderModuleDescriptor,
+    buffers: &[Option<wgpu::VertexBufferLayout>],
+) -> wgpu::RenderPipeline {
+    let label = shader.label;
+    let shader = device.create_shader_module(shader);
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label,
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: Default::default(),
+            buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn create_depth(device: &wgpu::Device, size: wgpu::Extent3d) -> wgpu::Texture {

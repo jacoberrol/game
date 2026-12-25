@@ -1,40 +1,41 @@
-//! The game window: input, the overlay and presenting frames.
+//! The game window: input, timing and presenting frames.
 
 use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::Vec3;
+use game_core::movement::Input;
+use glam::{Vec2, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::Camera;
-use crate::render::{Gpu, Scene};
-use crate::terrain::{Terrain, VIEW_DISTANCE};
-use crate::world::World;
+use crate::overlay::{self, Contents, Name};
+use crate::render::{Gpu, PlayerBox, Scene};
+use crate::session::Session;
+use crate::world::unknown_texture;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
 /// hidden.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Height of the camera above the ground at the start, in blocks.
-const EYE_HEIGHT: f32 = 1.6;
 /// Bytes of new terrain to accept in one frame. More could make the frame late.
 const UPLOAD_LIMIT: usize = 512 * 1024;
 
-/// Opens the window and runs until it is closed.
-pub fn run() -> Result<(), Box<dyn Error>> {
+/// Opens the window, joins the server and runs until the window is closed.
+pub fn run(server: String, name: String) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
         Box::new(event_loop.owned_display_handle()),
     ));
     let mut app = App {
         instance,
+        session: Some(Session::new(server, name)?),
         game: None,
         result: Ok(()),
     };
@@ -44,6 +45,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
 struct App {
     instance: wgpu::Instance,
+    /// Moves to the game window once that opens.
+    session: Option<Session>,
     /// Set once the event loop has started.
     game: Option<GameWindow>,
     /// Why the event loop was stopped.
@@ -59,18 +62,19 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.game.is_none() {
-            match GameWindow::open(&self.instance, event_loop) {
+        if let Some(session) = self.session.take() {
+            match GameWindow::open(&self.instance, event_loop, session) {
                 Ok(game) => self.game = Some(game),
                 Err(error) => self.fail(event_loop, error),
             }
         }
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        if let (StartCause::ResumeTimeReached { .. }, Some(game)) = (cause, &self.game) {
-            event_loop.set_control_flow(ControlFlow::Wait);
-            game.window.request_redraw();
+    /// Runs after all waiting events. Ticks are due even while the window is hidden.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(game) = &mut self.game {
+            let wake_up = game.advance(Instant::now());
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake_up));
         }
     }
 
@@ -103,8 +107,7 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => match game.draw(&self.instance) {
                 // Presenting waits for the display, so this does not run too fast.
                 Ok(true) => game.window.request_redraw(),
-                Ok(false) => event_loop
-                    .set_control_flow(ControlFlow::WaitUntil(Instant::now() + RETRY_DELAY)),
+                Ok(false) => game.draw_at = Some(Instant::now() + RETRY_DELAY),
                 Err(error) => self.fail(event_loop, error),
             },
             _ => {}
@@ -126,12 +129,13 @@ struct GameWindow {
     surface_config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     scene: Scene,
-    terrain: Terrain,
+    session: Session,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     camera: Camera,
     controls: Controls,
-    last_frame: Instant,
+    /// When to try again to draw the window, if that failed.
+    draw_at: Option<Instant>,
     frame_rate: FrameRate,
 }
 
@@ -139,6 +143,7 @@ impl GameWindow {
     fn open(
         instance: &wgpu::Instance,
         event_loop: &ActiveEventLoop,
+        session: Session,
     ) -> Result<Self, Box<dyn Error>> {
         let attributes = Window::default_attributes()
             .with_title("Game")
@@ -167,12 +172,10 @@ impl GameWindow {
             window.theme(),
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
-        let world = World::load()?;
-        let camera = Camera::new(world.spawn() + Vec3::Y * EYE_HEIGHT, 0.0, 0.0);
-        let now = Instant::now();
         let mut game = Self {
-            scene: Scene::new(&gpu, surface_config.format, &world.textures),
-            terrain: Terrain::new(world, VIEW_DISTANCE),
+            // Empty until the server sends the world.
+            scene: Scene::new(&gpu, surface_config.format, &[unknown_texture()]),
+            session,
             egui_renderer: egui_wgpu::Renderer::new(
                 &gpu.device,
                 surface_config.format,
@@ -183,10 +186,10 @@ impl GameWindow {
             surface_config,
             gpu,
             egui_input,
-            camera,
+            camera: Camera::new(Vec3::ZERO, 0.0, 0.0),
             controls: Controls::default(),
-            last_frame: now,
-            frame_rate: FrameRate::new(now),
+            draw_at: None,
+            frame_rate: FrameRate::new(Instant::now()),
         };
         game.resize(size);
         game.window.request_redraw();
@@ -236,14 +239,25 @@ impl GameWindow {
         }
     }
 
-    /// Moves the camera and draws a frame. Returns false if the window cannot be drawn
-    /// now, and true if the next frame should follow at once.
+    /// Takes in news from the server and moves the player. Returns when to do so again.
+    fn advance(&mut self, now: Instant) -> Instant {
+        if let Some(textures) = self.session.receive() {
+            self.scene = Scene::new(&self.gpu, self.surface_config.format, &textures);
+        }
+        if self.session.tick(now, self.controls.input(&self.camera)) {
+            self.controls.tapped.clear();
+        }
+        if self.draw_at.is_some_and(|at| at <= now) {
+            self.draw_at = None;
+            self.window.request_redraw();
+        }
+        self.session.next_tick()
+    }
+
+    /// Draws a frame. Returns false if the window cannot be drawn now, and true if the next
+    /// frame should follow at once.
     fn draw(&mut self, instance: &wgpu::Instance) -> Result<bool, Box<dyn Error>> {
         let now = Instant::now();
-        self.camera
-            .fly(self.controls.direction(), now - self.last_frame);
-        self.last_frame = now;
-
         if self.is_empty() {
             return Ok(false);
         }
@@ -265,12 +279,51 @@ impl GameWindow {
         };
         self.frame_rate.add_frame(now);
 
-        self.scene
-            .update(&self.gpu, &mut self.terrain, &self.camera, UPLOAD_LIMIT);
+        let mut status = vec![format!("{:.0} frames/s", self.frame_rate.per_second)];
+        if let Some(eyes) = self.session.eyes(now) {
+            self.camera.position = eyes;
+            let [x, y, z] = eyes.to_array();
+            status.push(format!("x {x:.1}  y {y:.1}  z {z:.1}"));
+        }
+        let mut players = Vec::new();
+        let mut names = Vec::new();
+        if let Some(game) = self.session.game_mut() {
+            (self.scene).update(&self.gpu, &mut game.terrain, &self.camera, UPLOAD_LIMIT);
+            let size = Vec2::new(game.movement.width() as f32, game.movement.height() as f32);
+            for (other, name) in game.others(now) {
+                let player = PlayerBox::new(other.id, other.position, other.yaw, size);
+                names.extend(name.map(|name| Name::above(&player, name)));
+                players.push(player);
+            }
+        }
+
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.scene
-            .draw(&self.gpu, &mut encoder, &frame.texture, &self.camera);
-        self.draw_overlay(&mut encoder, &frame.texture);
+        self.scene.draw(
+            &self.gpu,
+            &mut encoder,
+            &frame.texture,
+            &self.camera,
+            &players,
+        );
+        let platform_output = overlay::draw(
+            &self.egui_input.egui_ctx().clone(),
+            &mut self.egui_renderer,
+            &self.gpu,
+            &mut encoder,
+            &frame.texture,
+            self.egui_input.take_egui_input(&self.window),
+            &Contents {
+                camera: &self.camera,
+                status,
+                message: self.session.message(now).as_ref(),
+                names: &names,
+            },
+        );
+        // egui shows the cursor when it changes it, so leave it alone while it is captured.
+        if !self.controls.captured {
+            self.egui_input
+                .handle_platform_output(&self.window, platform_output);
+        }
         self.gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
@@ -279,61 +332,6 @@ impl GameWindow {
         }
         Ok(true)
     }
-
-    fn draw_overlay(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture) {
-        let Gpu { device, queue, .. } = &self.gpu;
-        let context = self.egui_input.egui_ctx().clone();
-        let input = self.egui_input.take_egui_input(&self.window);
-        let mut output = context.run_ui(input, |ui| {
-            egui::Area::new(egui::Id::unique("status"))
-                .fixed_pos((8.0, 8.0))
-                .interactable(false)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        let [x, y, z] = self.camera.position.to_array();
-                        ui.monospace(format!("{:.0} frames/s", self.frame_rate.per_second));
-                        ui.monospace(format!("x {x:.1}  y {y:.1}  z {z:.1}"));
-                    });
-                });
-        });
-        // egui shows the cursor when it changes it, so leave it alone while it is captured.
-        if !self.controls.captured {
-            self.egui_input
-                .handle_platform_output(&self.window, output.platform_output);
-        }
-
-        let triangles = context.tessellate(output.shapes, output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [target.width(), target.height()],
-            pixels_per_point: output.pixels_per_point,
-        };
-        for (id, deltas) in output.textures_delta.set.drain() {
-            for delta in deltas {
-                self.egui_renderer.update_texture(device, queue, id, &delta);
-            }
-        }
-        // Only paint callbacks return commands to submit, and there are none.
-        self.egui_renderer
-            .update_buffers(device, queue, encoder, &triangles, &screen);
-        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("overlay"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.create_view(&Default::default()),
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        self.egui_renderer
-            .render(&mut pass.forget_lifetime(), &triangles, &screen);
-        for id in output.textures_delta.free.drain() {
-            self.egui_renderer.free_texture(&id);
-        }
-    }
 }
 
 /// Whether the game has the mouse, and the keys held since it got it.
@@ -341,6 +339,8 @@ impl GameWindow {
 struct Controls {
     captured: bool,
     held: HashSet<KeyCode>,
+    /// Keys pressed since the last tick, so that a short press between two ticks counts.
+    tapped: HashSet<KeyCode>,
 }
 
 impl Controls {
@@ -349,19 +349,21 @@ impl Controls {
             self.held.remove(&key);
         } else if self.captured {
             self.held.insert(key);
+            self.tapped.insert(key);
         }
     }
 
-    /// Where the held keys move the camera: X is right, Y is up and Z is forward.
-    fn direction(&self) -> Vec3 {
-        let axis = |positive, negative| {
-            f32::from(self.held.contains(&positive)) - f32::from(self.held.contains(&negative))
-        };
-        Vec3::new(
-            axis(KeyCode::KeyD, KeyCode::KeyA),
-            axis(KeyCode::Space, KeyCode::ShiftLeft),
-            axis(KeyCode::KeyW, KeyCode::KeyS),
-        )
+    /// What the player wants to do in the next tick.
+    fn input(&self, camera: &Camera) -> Input {
+        let pressed = |key| self.held.contains(&key) || self.tapped.contains(&key);
+        let axis = |positive, negative| f64::from(pressed(positive)) - f64::from(pressed(negative));
+        Input {
+            right: axis(KeyCode::KeyD, KeyCode::KeyA),
+            forward: axis(KeyCode::KeyW, KeyCode::KeyS),
+            jump: pressed(KeyCode::Space),
+            yaw: camera.yaw.into(),
+            pitch: camera.pitch.into(),
+        }
     }
 }
 
@@ -398,19 +400,37 @@ mod tests {
 
     #[test]
     fn keys_move_only_while_the_mouse_is_captured() {
+        let camera = Camera::new(Vec3::ZERO, 1.0, 0.5);
+        let looking = Input {
+            yaw: 1.0,
+            pitch: 0.5,
+            ..Default::default()
+        };
         let mut controls = Controls::default();
         controls.key(KeyCode::KeyW, true);
-        assert_eq!(controls.direction(), Vec3::ZERO);
+        assert_eq!(controls.input(&camera), looking);
 
         controls.captured = true;
         controls.key(KeyCode::KeyW, true);
         controls.key(KeyCode::KeyA, true);
         controls.key(KeyCode::Space, true);
-        assert_eq!(controls.direction(), Vec3::new(-1.0, 1.0, 1.0));
+        let expected = Input {
+            right: -1.0,
+            forward: 1.0,
+            jump: true,
+            ..looking
+        };
+        assert_eq!(controls.input(&camera), expected);
 
-        controls.key(KeyCode::KeyW, false);
-        controls.key(KeyCode::ShiftLeft, true);
-        assert_eq!(controls.direction(), Vec3::NEG_X);
+        // A short press counts until the next tick.
+        controls.key(KeyCode::Space, false);
+        assert_eq!(controls.input(&camera), expected);
+        controls.tapped.clear();
+        let expected = Input {
+            jump: false,
+            ..expected
+        };
+        assert_eq!(controls.input(&camera), expected);
     }
 
     #[test]
