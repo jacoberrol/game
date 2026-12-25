@@ -5,9 +5,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use game_core::catalog::Color;
-use serde::Deserialize;
-
 use game_core::random::Random;
+use serde::Deserialize;
 
 /// Everything that people can look like.
 pub static PEOPLE: LazyLock<People> = LazyLock::new(|| {
@@ -38,23 +37,23 @@ struct Hair {
 /// How one person looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Look {
-    pub skin: Color,
+    pub(crate) skin: Color,
     pub hair: HairStyle,
     pub hair_color: Color,
     pub top: Garment<TopKind>,
-    pub extra: Option<Garment<ExtraKind>>,
-    pub trousers: Color,
-    pub boots: Color,
+    pub(crate) extra: Option<Garment<ExtraKind>>,
+    pub(crate) trousers: Color,
+    pub(crate) boots: Color,
     /// Any numbers, for small differences in how people stand.
-    pub bearing: [u8; 4],
+    pub(crate) bearing: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Garment<Kind> {
-    pub kind: Kind,
+    pub(crate) kind: Kind,
     pub color: Color,
-    pub accent: Color,
+    pub(crate) accent: Color,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
