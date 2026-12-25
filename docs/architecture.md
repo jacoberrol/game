@@ -380,12 +380,11 @@ only as a hash.
 - Sounds are made in code (`sound.rs`) from filtered noise. `noise.rs` finds out what there is to
   hear from what the client knows already: changed blocks, the inventory and movement. The server
   sends nothing for it. So a block breaks or is placed when the server says so, while hits,
-  steps and jumps of your own are heard at once.
+  steps and landings of your own are heard at once.
 - `audio.rs` plays them on a thread of its own, which opens the sound device and makes six
   variants of each sound at the start. The window only puts what is heard into a queue. At most 24
-  sounds play at once, and at most 4 of them are steps of others. The nearest go first. When the
-  sum gets too high for the sound device, `limiter.rs` turns everything down for a moment. No
-  single sound is that loud.
+  sounds play at once, and the nearest go first. When the sum gets too high for the sound device,
+  `limiter.rs` turns everything down for a moment. No single sound is that loud.
 - Only the window opens the sound device. Without one, the client says so once and stays silent.
   Tests record the sound instead.
 - `--sounds <folder>` saves all sounds as WAV files and exits, with a folder for each material

@@ -15,25 +15,47 @@ use crate::sound::Sound;
 const HIT_EVERY: u64 = TICKS_PER_SECOND as u64 / 4;
 
 /// Falling slower than this makes no sound, in blocks per second.
-const SOFT_LANDING: f64 = 3.0;
+const SILENT_LANDING: f64 = 3.0;
+/// Up to here, someone who lands only makes a step. A jump on level ground ends slower than this,
+/// and so does a drop of one block.
+const SOFT_LANDING: f64 = 9.0;
+/// From here on, a landing is as loud as it gets. After a fall of about 12 blocks.
+const HARD_LANDING: f64 = 26.0;
+/// How loud the softest landing is compared with the loudest.
+const SOFTEST: f32 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Noise {
     pub sound: Sound,
     /// Where it is, or `None` for what the player's own body does.
     pub at: Option<Vec3>,
+    /// Compared with the sound as it is made. Above 0 and at most 1.
+    pub volume: f32,
 }
 
 impl Noise {
     pub fn own(sound: Sound) -> Self {
-        Self { sound, at: None }
+        Self {
+            sound,
+            at: None,
+            volume: 1.0,
+        }
+    }
+
+    /// Someone comes down after a fall, with this speed.
+    fn landing(speed: f64) -> Self {
+        let part = (speed - SOFT_LANDING) / (HARD_LANDING - SOFT_LANDING);
+        Self {
+            volume: SOFTEST.powf(1.0 - part.clamp(0.0, 1.0) as f32),
+            ..Self::own(Sound::Land)
+        }
     }
 
     fn at_block(sound: Sound, pos: BlockPos) -> Self {
         let corner = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
         Self {
-            sound,
             at: Some(corner + 0.5),
+            ..Self::own(sound)
         }
     }
 }
@@ -101,16 +123,21 @@ impl Noises {
         after: &Player,
         material: impl FnOnce(Vec3) -> Material,
     ) {
+        let feet = DVec3::from(after.position);
         if !(before.on_ground && after.on_ground) {
             self.step = FIRST_STEP;
-            if before.on_ground && after.velocity[1] > 0.0 {
-                self.waiting.push(Noise::own(Sound::Jump));
-            } else if after.on_ground && before.velocity[1] < -SOFT_LANDING {
-                self.waiting.push(Noise::own(Sound::Land));
+            let speed = -before.velocity[1];
+            if after.on_ground && speed > SILENT_LANDING {
+                // This was a step, so the next one is a whole step away.
+                self.step = 0.0;
+                self.waiting.push(if speed > SOFT_LANDING {
+                    Noise::landing(speed)
+                } else {
+                    Noise::own(Sound::Step(material(feet.as_vec3())))
+                });
             }
             return;
         }
-        let feet = DVec3::from(after.position);
         let way = (feet - DVec3::from(before.position)).length() as f32;
         if way < 0.001 {
             self.step = FIRST_STEP;
@@ -122,13 +149,6 @@ impl Noises {
             let sound = Sound::Step(material(feet.as_vec3()));
             self.waiting.push(Noise::own(sound));
         }
-    }
-
-    pub fn step_of_other(&mut self, feet: Vec3, material: Material) {
-        self.waiting.push(Noise {
-            sound: Sound::Step(material),
-            at: Some(feet),
-        });
     }
 }
 
@@ -151,23 +171,23 @@ pub fn ground(feet: Vec3, is_solid: impl Fn(BlockPos) -> bool) -> Option<BlockPo
         (SIDE, -SIDE),
         (SIDE, SIDE),
     ];
-    // Others are drawn between two places, so their feet can be a little above the ground.
-    let depths: [f32; 2] = [0.05, 0.3];
-    let mut below = depths.iter().flat_map(|depth| {
-        places.map(|(x, z)| {
-            let pos = (feet + Vec3::new(x, -depth, z)).floor().as_ivec3();
-            BlockPos::new(pos.x, pos.y, pos.z)
-        })
+    let mut below = places.into_iter().map(|(x, z)| {
+        let pos = (feet + Vec3::new(x, -0.05, z)).floor().as_ivec3();
+        BlockPos::new(pos.x, pos.y, pos.z)
     });
     below.find_map(|pos| pos.filter(|pos| is_solid(*pos)))
 }
 
 #[cfg(test)]
-mod tests {
-    use game_core::movement::{self, Input, Settings};
+pub mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use game_core::movement::{self, Input, Settings, SolidBlocks};
+    use game_core::worldgen::{self, WorldGenerator};
 
     use super::*;
-    use crate::world::tests::MOVEMENT;
+    use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
 
     const STONE: Material = Material::Stone;
 
@@ -192,10 +212,28 @@ mod tests {
         };
         let at = Some(Vec3::new(3.5, 4.5, 5.5));
         let sound = Sound::Break(Material::Glass);
-        assert_eq!(heard(Some(1), AIR), [Noise { sound, at }]);
+        assert_eq!(
+            heard(Some(1), AIR),
+            [Noise {
+                at,
+                ..Noise::own(sound)
+            }]
+        );
         let sound = Sound::Place(Material::Metal);
-        assert_eq!(heard(Some(AIR), 2), [Noise { sound, at }]);
-        assert_eq!(heard(Some(1), 2), [Noise { sound, at }]);
+        assert_eq!(
+            heard(Some(AIR), 2),
+            [Noise {
+                at,
+                ..Noise::own(sound)
+            }]
+        );
+        assert_eq!(
+            heard(Some(1), 2),
+            [Noise {
+                at,
+                ..Noise::own(sound)
+            }]
+        );
         // Nothing changed, and land that was not there.
         assert_eq!(heard(Some(2), 2), []);
         assert_eq!(heard(None, 2), []);
@@ -252,24 +290,37 @@ mod tests {
             if !heard.is_empty() {
                 let at = Some(Vec3::new(1.5, 2.5, 3.5));
                 let sound = Sound::Hit(STONE);
-                assert_eq!(heard, [Noise { sound, at }]);
+                assert_eq!(
+                    heard,
+                    [Noise {
+                        at,
+                        ..Noise::own(sound)
+                    }]
+                );
                 hits.push(done);
             }
         }
         assert_eq!(hits, [0, 5, 10, 15]);
     }
 
-    /// Someone on flat ground at height 10, with a wall at x = 30.
+    /// Someone on flat ground at height 10, with a wall at x = 30. Up to x = 8, the ground can be
+    /// higher.
     struct Someone {
+        ledge: i32,
         body: Player,
         noises: Noises,
     }
 
     impl Someone {
         fn standing() -> Self {
+            Self::on_ledge(0, 5.0)
+        }
+
+        fn on_ledge(ledge: i32, x: f64) -> Self {
             Self {
+                ledge,
                 body: Player {
-                    position: [5.0, 10.0, 5.0],
+                    position: [x, f64::from(10 + ledge), 5.0],
                     velocity: [0.0; 3],
                     on_ground: true,
                 },
@@ -277,11 +328,19 @@ mod tests {
             }
         }
 
-        /// Moves by the real rules. Returns what was heard, all of which has no place.
         fn go(&mut self, input: Input, ticks: u32) -> Vec<Sound> {
+            let heard = self.hear(input, ticks);
+            heard.iter().map(|noise| noise.sound).collect()
+        }
+
+        /// Moves by the real rules. Returns what was heard, all of which has no place.
+        fn hear(&mut self, input: Input, ticks: u32) -> Vec<Noise> {
             let settings = Settings::parse(MOVEMENT).unwrap();
             for _ in 0..ticks {
-                let is_solid = |pos: BlockPos| pos.y() < 10 || pos.x() >= 30;
+                let is_solid = |pos: BlockPos| {
+                    let ground = if pos.x() < 8 { 10 + self.ledge } else { 10 };
+                    (pos.y() as i32) < ground || pos.x() >= 30
+                };
                 let before = self.body;
                 self.body = movement::step(&settings, before, input, is_solid);
                 self.noises.moved(&before, &self.body, |feet| {
@@ -291,7 +350,7 @@ mod tests {
             }
             let heard = self.noises.take();
             assert!(heard.iter().all(|noise| noise.at.is_none()));
-            heard.iter().map(|noise| noise.sound).collect()
+            heard
         }
     }
 
@@ -329,16 +388,16 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_and_its_landing_are_heard_once() {
+    fn a_jump_is_heard_as_one_step() {
         let mut someone = Someone::standing();
-        assert_eq!(someone.go(JUMP, 1), [Sound::Jump]);
+        assert_eq!(someone.go(JUMP, 1), []);
         // No steps in the air.
         let mut heard = Vec::new();
         while !someone.body.on_ground {
             assert_eq!(heard, []);
             heard = someone.go(WALK, 1);
         }
-        assert_eq!(heard, [Sound::Land]);
+        assert_eq!(heard, [Sound::Step(STONE)]);
         assert_eq!(someone.go(STAND, 50), []);
 
         // A very small drop, such as after a correction by the server.
@@ -346,6 +405,63 @@ mod tests {
         someone.body.on_ground = false;
         assert_eq!(someone.go(STAND, 20), []);
         assert!(someone.body.on_ground);
+    }
+
+    #[test]
+    fn a_ledge_or_a_jump_on_the_way_makes_one_step_at_a_time() {
+        // From different places, so that the last step before the edge is at different places too.
+        for start in 0..12 {
+            for jumps in [false, true] {
+                let ledge = if jumps { 0 } else { 1 };
+                let mut someone = Someone::on_ledge(ledge, 5.0 + 0.1 * f64::from(start));
+                // When something was heard, in ticks.
+                let mut heard = Vec::new();
+                let mut landed = None;
+                for tick in 0..40 {
+                    let was_in_air = !someone.body.on_ground;
+                    let input = if jumps && tick == 10 { JUMP } else { WALK };
+                    for sound in someone.go(input, 1) {
+                        assert_eq!(sound, Sound::Step(STONE));
+                        heard.push(tick);
+                    }
+                    if was_in_air && someone.body.on_ground {
+                        assert_eq!(landed.replace(tick), None);
+                    }
+                }
+                assert!(heard.contains(&landed.unwrap()), "{landed:?} {heard:?}");
+                // A fifth of a second or more between them, as while walking on level ground.
+                let gaps = heard.windows(2).map(|pair| pair[1] - pair[0]);
+                assert!(gaps.min().unwrap() >= 4, "{landed:?} {heard:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn deeper_falls_are_louder() {
+        let land = |depth: i32| {
+            let mut someone = Someone::standing();
+            someone.body.position[1] += f64::from(depth);
+            someone.body.on_ground = false;
+            let heard = someone.hear(STAND, 60);
+            assert!(someone.body.on_ground);
+            let [noise] = heard[..] else {
+                panic!("{depth}: {heard:?}");
+            };
+            noise
+        };
+        assert_eq!(land(1), Noise::own(Sound::Step(STONE)));
+        let falls: Vec<_> = (2..=20).map(land).collect();
+        assert!(falls.iter().all(|noise| noise.sound == Sound::Land));
+        let volumes: Vec<_> = falls.iter().map(|noise| noise.volume).collect();
+        assert!(volumes[0] < 0.25, "{volumes:?}");
+        assert!(volumes.is_sorted(), "{volumes:?}");
+        // Of 2, 4, 8 and 14 blocks.
+        let some = [0, 2, 6, 12].map(|index: usize| volumes[index]);
+        assert!(
+            some.windows(2).all(|pair| pair[1] > 1.3 * pair[0]),
+            "{some:?}"
+        );
+        assert_eq!(volumes.last(), Some(&1.0));
     }
 
     #[test]
@@ -366,8 +482,56 @@ mod tests {
             assert_eq!(on(feet, &[pos(x, 9, z)]), Some(pos(x, 9, z)));
         }
         assert_eq!(on(feet(5.5, 10.0), &[left]), None);
-        // Others are drawn a little above the ground.
-        assert_eq!(on(feet(4.5, 10.2), &[left]), Some(left));
-        assert_eq!(on(feet(4.5, 10.6), &[left]), None);
+    }
+
+    /// What someone hears who walks over generated hills, and jumps where a block is in the way.
+    pub fn walk_over_hills(seed: u64, yaw: f64, seconds: u32) -> Vec<Noise> {
+        const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog).unwrap();
+        let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();
+        let generator = WorldGenerator::new(seed, &settings, &numbers).unwrap();
+        let solid = SolidBlocks::new(&catalog, &numbers);
+        let chunks = RefCell::new(HashMap::new());
+        let block = |pos: BlockPos| {
+            let mut chunks = chunks.borrow_mut();
+            let chunk = (chunks.entry(pos.chunk())).or_insert_with(|| generator.chunk(pos.chunk()));
+            chunk.get(pos.local())
+        };
+        let is_solid = |pos: BlockPos| solid.is_solid(Some(block(pos)));
+        let settings = Settings::parse(MOVEMENT).unwrap();
+        let spawn = generator.spawn();
+        let mut body = Player {
+            position: [spawn.x(), spawn.y(), spawn.z()].map(|at| f64::from(at) + 0.5),
+            velocity: [0.0; 3],
+            on_ground: true,
+        };
+        body.position[1] -= 0.5;
+        let mut input = Input {
+            forward: 1.0,
+            yaw,
+            ..STAND
+        };
+        let mut noises = Noises::default();
+        // Ticks without getting on.
+        let mut stopped = 0;
+        for _ in 0..seconds * TICKS_PER_SECOND {
+            let before = body;
+            input.jump = stopped > 0;
+            body = movement::step(&settings, before, input, is_solid);
+            noises.moved(&before, &body, |feet| {
+                material(&catalog, &numbers, ground(feet, is_solid).map(block))
+            });
+            let way = |axis: usize| body.position[axis] - before.position[axis];
+            let is_blocked = way(0).hypot(way(2)) < 0.1;
+            stopped = if is_blocked { stopped + 1 } else { 0 };
+            if stopped > 30 {
+                // A tree or a cliff.
+                input.yaw += 0.7;
+                stopped = 0;
+            }
+        }
+        noises.take()
     }
 }

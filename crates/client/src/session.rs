@@ -549,20 +549,10 @@ impl Game {
             others,
             terrain,
             solid,
-            noises,
-            catalog,
-            numbers,
             ..
         } = self;
         let is_solid = |pos| solid.is_solid(terrain.block(pos));
-        others.walk(
-            now,
-            |feet| is_in_air(feet, is_solid),
-            |feet| {
-                let ground = noise::ground(feet, is_solid).and_then(|pos| terrain.block(pos));
-                noises.step_of_other(feet, noise::material(catalog, numbers, ground));
-            },
-        );
+        others.walk(now, |feet| is_in_air(feet, is_solid));
     }
 
     /// The other players to draw and their names. Those whose name is not known yet are left
@@ -601,7 +591,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures_util::{SinkExt, StreamExt};
-    use game_core::catalog::{AIR, Item, Material::Metal};
+    use game_core::catalog::AIR;
     use game_core::chunk::Chunk;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use game_proto::{
@@ -840,39 +830,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_steps_of_someone_else_sound_like_the_ground() {
+    async fn others_walk_and_jump_without_a_sound() {
         let server = start_server().await;
         let mut ann = join(server, "Ann");
         let mut ben = join(server, "Ben");
         play_until(&mut ann, "land", can_walk).await;
         play_until(&mut ben, "land", can_walk).await;
-        let knows_ben = |ann: &Session| {
-            (ann.game.as_ref()).is_some_and(|game| game.others(Instant::now()).count() == 1)
+        ann.game_mut().unwrap().take_noises();
+
+        let feet = |ann: &mut Session, now| {
+            let game = ann.game_mut().unwrap();
+            game.walk_others(now);
+            game.others(now).next().map(|(figure, _)| figure.feet)
         };
-        play_until(&mut ann, "Ben", knows_ben).await;
-
-        // For Ann, all land around Ben is of metal, because earth is also the default.
-        let game = ann.game_mut().unwrap();
-        let is_metal = |item: &&Item| item.block.is_some() && item.material == Some(Metal);
-        let metal = game.catalog.items().iter().find(is_metal).unwrap();
-        let metal = game.numbers.number(&metal.id).unwrap();
-        let around = ben.eyes(Instant::now()).unwrap().as_ivec3();
-        for (x, y, z) in
-            (-14..14).flat_map(|x| (-14..14).flat_map(move |z| (-12..12).map(move |y| (x, y, z))))
-        {
-            let pos = BlockPos::new(around.x + x, around.y + y, around.z + z).unwrap();
-            if game.solid.is_solid(game.terrain.block(pos)) {
-                game.terrain.set_block(pos, metal);
-            }
-        }
-
         let start = Instant::now();
-        let mut heard = Vec::new();
-        while heard.len() < 3 {
-            assert!(start.elapsed() < Duration::from_secs(20), "{heard:?}");
+        let mut last = None;
+        // How far Ann sees Ben walk, and up.
+        let (mut way, mut up) = (0.0, 0.0);
+        while way < 6.0 || up < 1.0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{way} {up}");
             // In circles, so that no hill stops Ben for long.
             let input = Input {
                 forward: 1.0,
+                jump: start.elapsed().as_secs() % 2 == 1,
                 yaw: start.elapsed().as_secs_f64(),
                 ..Input::default()
             };
@@ -881,17 +861,18 @@ mod tests {
             ann.receive();
             let now = Instant::now();
             ann.tick(now, Input::default(), Hands::default());
-            let game = ann.game_mut().unwrap();
-            game.take_noises();
-            game.walk_others(now);
-            let feet: Vec<_> = game.others(now).map(|(figure, _)| figure.feet).collect();
-            for noise in game.take_noises() {
-                assert_eq!(noise.at, Some(feet[0]));
-                assert_eq!(noise.sound, Sound::Step(Metal));
-                heard.push(noise);
+            let seen = feet(&mut ann, now);
+            if let (Some(from), Some(to)) = (last, seen) {
+                let moved: Vec3 = to - from;
+                way += moved.with_y(0.0).length();
+                up += moved.y.max(0.0);
             }
+            last = seen;
+            assert_eq!(ann.game_mut().unwrap().take_noises(), []);
             sleep(Duration::from_millis(5)).await;
         }
+        // Ben hears himself.
+        assert!(!ben.game_mut().unwrap().take_noises().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1376,8 +1357,8 @@ mod tests {
         };
         let at = |pos: BlockPos| Some(glam::UVec3::new(pos.x(), pos.y(), pos.z()).as_vec3() + 0.5);
         let hit = Noise {
-            sound: Sound::Hit(material),
             at: at(ground),
+            ..Noise::own(Sound::Hit(material))
         };
         take(&mut session);
         let half = |session: &Session| {
@@ -1425,7 +1406,10 @@ mod tests {
         let (_, fastest) = hold(&mut session, down, Hands::default(), landed).await;
         assert!(fastest < 0.2, "{fastest}");
         Walk::settle(&mut session).await;
-        assert_eq!(take(&mut session), [Noise::own(Sound::Land)]);
+        let [landing] = take(&mut session)[..] else {
+            panic!("not one sound");
+        };
+        assert!(matches!(landing.sound, Sound::Step(_)), "{landing:?}");
 
         // Places the block on the ground outside of the hole.
         let ahead = Input {
@@ -1452,7 +1436,13 @@ mod tests {
         let material = noise::material(&game.catalog, &game.numbers, Some(item));
         let sound = Sound::Place(material);
         let at = at(place);
-        assert_eq!(take(&mut session), [Noise { sound, at }]);
+        assert_eq!(
+            take(&mut session),
+            [Noise {
+                at,
+                ..Noise::own(sound)
+            }]
+        );
     }
 
     fn notices(session: &Session, now: Instant) -> Vec<Notice<'_>> {
@@ -1704,8 +1694,17 @@ mod tests {
             Walk::settle(&mut session).await;
             heard.push(session.game_mut().unwrap().take_noises());
         }
-        let land = Noise::own(Sound::Land);
-        assert_eq!(heard, [vec![], vec![], vec![land]]);
+        assert_eq!(heard[..2], [vec![], vec![]]);
+        assert!(
+            matches!(
+                heard[2][..],
+                [Noise {
+                    sound: Sound::Land,
+                    ..
+                }]
+            ),
+            "{heard:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

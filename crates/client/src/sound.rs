@@ -30,7 +30,6 @@ pub enum Sound {
     Place(Material),
     Step(Material),
     PickUp,
-    Jump,
     Land,
     Choose,
 }
@@ -42,7 +41,7 @@ impl Sound {
             .iter()
             .flat_map(|sound| Material::ALL.map(sound))
             .collect();
-        all.extend([Self::PickUp, Self::Jump, Self::Land, Self::Choose]);
+        all.extend([Self::PickUp, Self::Land, Self::Choose]);
         all
     }
 
@@ -69,11 +68,12 @@ impl Sound {
             + match self {
                 Self::Break(_) => 0.0,
                 Self::Place(_) => -1.0,
-                Self::Hit(_) | Self::Land => -3.0,
+                Self::Hit(_) => -3.0,
+                Self::Land => -8.0,
                 Self::PickUp => -4.0,
-                Self::Jump | Self::Choose => -8.0,
+                Self::Choose => -8.0,
                 // They never stop, so they stay in the background.
-                Self::Step(_) => -13.0,
+                Self::Step(_) => -24.0,
             }
     }
 
@@ -83,7 +83,7 @@ impl Sound {
             | Self::Break(material)
             | Self::Place(material)
             | Self::Step(material) => Some(material),
-            Self::PickUp | Self::Jump | Self::Land | Self::Choose => None,
+            Self::PickUp | Self::Land | Self::Choose => None,
         }
     }
 
@@ -132,14 +132,10 @@ impl Sound {
                 canvas.noise(0.035, 0.012, 0.014, [600.0, 2100.0], 0.8);
                 canvas.grains(0.04, 0.1, 8, [1500.0, 4200.0], 0.004, 0.4);
             }
-            Self::Jump => {
-                canvas.noise(0.0, 0.035, 0.035, [250.0, 900.0], 0.8);
-                canvas.noise(0.03, 0.04, 0.04, [600.0, 2200.0], 0.45);
-            }
             Self::Land => {
-                canvas.noise(0.0, 0.006, 0.035, [100.0, 380.0], 0.6);
-                canvas.noise(0.0, 0.006, 0.045, [220.0, 1100.0], 0.9);
-                canvas.noise(0.03, 0.02, 0.05, [500.0, 2000.0], 0.2);
+                // Both feet, and the knees give way.
+                canvas.noise(0.0, 0.03, 0.045, [100.0, 340.0], 0.6);
+                canvas.noise(0.006, 0.035, 0.05, [180.0, 620.0], 0.8);
             }
             Self::Choose => {
                 canvas.noise(0.0, 0.0015, 0.005, [1100.0, 3600.0], 0.6);
@@ -286,62 +282,26 @@ impl Canvas<'_> {
     }
 
     /// A foot in a soft shoe that rolls onto the ground: the heel, and the ball of the foot before
-    /// the heel is over. Unlike a touch, nothing in it starts suddenly.
+    /// the heel is over. Unlike a touch, nothing in it starts suddenly, and all of it is dull.
     fn step(&mut self, material: Material) {
-        let heel = 0.03 * self.between([0.85, 1.2]);
-        let ball = heel * self.between([1.2, 1.6]);
-        let rise = 0.039 * self.between([0.85, 1.2]);
+        let heel = 0.045 * self.between([0.85, 1.2]);
+        let ball = heel * self.between([1.0, 1.4]);
+        let rise = 0.055 * self.between([0.85, 1.2]);
         // The shoe, which is the same on every ground.
-        self.noise(0.0, heel, 0.018, [150.0, 520.0], 0.2);
-        self.noise(ball, rise, 0.024, [200.0, 760.0], 0.267);
+        self.noise(0.0, heel, 0.022, [140.0, 380.0], 0.3);
+        self.noise(ball, rise, 0.028, [160.0, 460.0], 0.4);
         // The ground under it.
-        let press = ball + 0.3 * rise;
         match material {
-            Material::Earth => {
-                self.noise(0.0, heel * 1.2, 0.024, [260.0, 900.0], 0.163);
-                self.noise(ball, rise * 1.2, 0.034, [340.0, 1300.0], 0.174);
-                self.rustle(press, 0.09, 9, [800.0, 2300.0], 0.082);
-            }
-            Material::Stone => {
-                self.noise(ball, rise, 0.02, [600.0, 1900.0], 0.42);
-                self.noise(press, rise, 0.026, [1300.0, 3200.0], 0.16);
-                self.rustle(press, 0.06, 6, [1500.0, 3600.0], 0.16);
-            }
-            Material::Wood => {
-                // Hollow, as boards are.
-                self.noise(0.0, heel, 0.026, [210.0, 400.0], 0.5);
-                self.noise(ball, rise * 0.8, 0.03, [360.0, 640.0], 0.55);
-                self.noise(ball, rise, 0.014, [700.0, 1600.0], 0.14);
-            }
-            Material::Metal => {
-                self.same_noise(ball, rise * 0.7, 0.03, [480.0, 1100.0], 0.42);
-                self.same_noise(ball, rise * 0.7, 0.036, [1200.0, 2100.0], 0.34);
-            }
-            Material::Glass => {
-                self.same_noise(ball, rise * 0.7, 0.016, [1000.0, 2400.0], 0.5);
-                self.same_noise(ball, rise * 0.7, 0.02, [2300.0, 3800.0], 0.34);
-            }
-            Material::Cloth => {
-                self.noise(0.0, heel * 1.3, 0.02, [140.0, 360.0], 0.5);
-                self.noise(ball, rise * 1.3, 0.024, [160.0, 460.0], 0.5);
-            }
+            Material::Earth => self.noise(ball, rise * 1.2, 0.034, [220.0, 560.0], 0.3),
+            Material::Stone => self.noise(ball, rise, 0.022, [330.0, 700.0], 0.35),
+            Material::Wood => self.noise(ball, rise * 0.9, 0.032, [250.0, 420.0], 0.6),
+            Material::Metal => self.same_noise(ball, rise, 0.034, [360.0, 720.0], 0.4),
+            Material::Glass => self.same_noise(ball, rise, 0.022, [420.0, 780.0], 0.4),
+            Material::Cloth => self.noise(ball, rise * 1.3, 0.024, [140.0, 340.0], 0.4),
             Material::Leaves => {
-                self.noise(0.0, heel * 1.4, 0.03, [900.0, 2800.0], 0.2);
-                self.noise(ball, rise * 1.3, 0.04, [1000.0, 3400.0], 0.24);
-                self.rustle(0.6 * press, 0.13, 14, [1300.0, 4600.0], 0.32);
+                self.noise(ball, rise * 1.2, 0.04, [400.0, 800.0], 0.3);
+                self.noise(0.5 * ball, rise, 0.03, [400.0, 800.0], 0.15);
             }
-        }
-    }
-
-    /// Like `grains`, but each one swells, as when something is pressed and not struck.
-    fn rustle(&mut self, at: f32, over: f32, count: u32, band: [f32; 2], gain: f32) {
-        for _ in 0..count {
-            let part = self.random.next();
-            let middle = self.between(band);
-            let swell = self.between([0.006, 0.014]);
-            let gain = gain * (1.0 - 0.7 * part) * self.between([0.3, 1.0]);
-            let band = [middle * 0.75, middle * 1.35];
-            self.noise(at + over * part, swell, 0.7 * swell, band, gain);
         }
     }
 
@@ -721,8 +681,38 @@ fn wav(samples: &[f32]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// How loud something is, in decibels, where 0 is the most that a sound device can do.
+    #[derive(Debug, Default)]
+    pub struct Levels {
+        /// As ears hear it, like [`loudness`].
+        pub heard: f32,
+        /// The loudest tenth of a second, with low tones in full.
+        pub power: f32,
+        /// What of `power` is above 1 kHz.
+        pub sharp: f32,
+    }
+
+    pub fn levels(samples: &[f32]) -> Levels {
+        let decibels = |value: f32| 20.0 * value.max(1e-6).log10();
+        let power = |samples: &[f32]| {
+            let sums = samples.windows(RATE as usize / 10).step_by(48);
+            let power =
+                sums.map(|part| part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32);
+            power.fold(0.0, f32::max).sqrt()
+        };
+        let mut filters = [Filter::high_pass(1000.0); 2];
+        let sharp: Vec<_> = (samples.iter())
+            .map(|sample| filters.iter_mut().fold(*sample, |value, f| f.next(value)))
+            .collect();
+        Levels {
+            heard: decibels(loudness(samples)),
+            power: decibels(power(samples)),
+            sharp: decibels(power(&sharp)),
+        }
+    }
 
     /// Some variants of every sound.
     fn made() -> Vec<(Sound, Vec<f32>)> {
@@ -763,12 +753,13 @@ mod tests {
     }
 
     #[test]
-    fn steps_start_softly_and_not_like_hits() {
-        for material in Material::ALL {
+    fn steps_and_landings_start_softly_and_not_like_hits() {
+        let steps = Material::ALL.map(Sound::Step);
+        for sound in steps.into_iter().chain([Sound::Land]) {
             for number in 0..20 {
                 let mut random = Random::from_text(&format!("step {number}"));
-                let step = start(&Sound::Step(material).make(&mut random));
-                assert!(step < 0.3, "{material:?}: {step}");
+                let start = start(&sound.make(&mut random));
+                assert!(start < 0.3, "{sound:?}: {start}");
             }
         }
         // It tells them apart.
@@ -837,7 +828,7 @@ mod tests {
             let of_material = |what| format!("{material}/{what}.wav");
             names.extend(["walking", "digging", "placing"].map(of_material));
         }
-        assert_eq!(names.len(), 32 + 21);
+        assert_eq!(names.len(), 31 + 21);
         for name in names {
             let file = std::fs::read(folder.join(&name)).unwrap();
             let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());

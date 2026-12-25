@@ -109,16 +109,16 @@ impl Walk {
         }
     }
 
-    /// Takes in where the player is now. Returns whether a foot came down since the last time.
-    pub fn advance(&mut self, now: Instant, feet: Vec3, yaw: f32, in_air: bool) -> bool {
+    /// Takes in where the player is now.
+    pub fn advance(&mut self, now: Instant, feet: Vec3, yaw: f32, in_air: bool) {
         let Some((before, from)) = self.last.replace((now, feet)) else {
             self.air = f32::from(in_air);
-            return false;
+            return;
         };
         let elapsed = now.saturating_duration_since(before);
         if elapsed.is_zero() {
             self.last = Some((before, from));
-            return false;
+            return;
         }
         let moved = (feet - from) / elapsed.as_secs_f32();
         let (sin, cos) = yaw.sin_cos();
@@ -135,11 +135,7 @@ impl Walk {
         self.twist += (wanted_twist(velocity) - self.twist) * (1.0 - (-seconds / 0.09).exp());
         let gait = Gait::at(self.velocity.length());
         let steps = self.velocity.length() * seconds / gait.length;
-        let phase = self.phase + steps * (1.0 - 0.8 * self.air);
-        // One foot comes down at 0 and the other one halfway.
-        let came_down = (2.0 * phase).floor() > (2.0 * self.phase).floor();
-        self.phase = phase.fract();
-        came_down && !in_air
+        self.phase = (self.phase + steps * (1.0 - 0.8 * self.air)).fract();
     }
 
     pub fn bones(&self, stance: &Stance) -> Bones {
