@@ -5,6 +5,7 @@
 *.db-shm
 *.db.lock
 *.db.v*-backup*
+# Paid images of a removed tool, which may still be on a computer.
 /assets/raw/
 /secrets/
 .env

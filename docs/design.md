@@ -23,7 +23,7 @@ proposed default. All numbers are first guesses, live in `data/*.toml`, and will
 | Economy | Player market, with NPCs setting a price floor and ceiling **(chosen by Jake)** |
 | Resources | Wood, stone, ore, fiber, coal **(chosen by Jake)** |
 | Sound | Short, soft effects without a melody, made by code **(chosen by Jake)** |
-| Art | Storybook: softly rounded blocks, soft and leafy tree tops in several shapes, small 3D plants, and warm, uneven paint with pen lines **(chosen by Jake)**. The first 16 px pixel art set is kept as a saved option |
+| Art | Storybook: softly rounded blocks, soft and leafy tree tops in several shapes, small 3D plants, and warm, uneven paint with pen lines **(chosen by Jake)** |
 
 Not in the first version: combat, monsters, hunger, death, farming, music, background sounds such
 as wind and birds, mobile clients.

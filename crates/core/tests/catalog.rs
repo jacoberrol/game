@@ -2,6 +2,7 @@ use game_core::catalog::{
     AIR, Catalog, CatalogError, Color, Dig, ItemNumbers, ItemNumbersError, Look, Lumps, Material,
     Pattern, Sprinkle,
 };
+use game_core::inventory::Inventory;
 
 const ITEMS: &str = include_str!("../../../data/items.toml");
 const RECIPES: &str = include_str!("../../../data/recipes.toml");
@@ -441,8 +442,9 @@ fn retired_item_stays_valid_but_cannot_be_crafted() {
 
     assert!(catalog.item("old").is_some());
     assert!(numbers.number("old").is_some());
-    let craftable: Vec<_> = catalog
-        .craftable_recipes()
+    let bag = Inventory::with_items(10, [("mud".to_owned(), 1)]).unwrap();
+    let craftable: Vec<_> = (catalog.recipes().iter())
+        .filter(|recipe| bag.most_crafts(&catalog, recipe).is_some())
         .map(|recipe| recipe.output.item.as_str())
         .collect();
     assert_eq!(craftable, ["new"]);
