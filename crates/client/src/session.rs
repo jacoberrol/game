@@ -642,7 +642,7 @@ mod tests {
     use game_core::chunk::Chunk;
     use game_core::position::LocalPos;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
-    use game_draw::{Camera, Icons};
+    use game_draw::Camera;
     use game_proto::{
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
         ServerMessage, Welcome, server_message,
@@ -657,6 +657,7 @@ mod tests {
 
     use super::*;
     use crate::bar::Bar;
+    use crate::icons::Icons;
     use crate::menu::Menu;
     use crate::menu::tests::Page;
     use crate::notices::Notice;

@@ -3,6 +3,7 @@
 mod audio;
 mod bar;
 mod hud;
+mod icons;
 mod inventory;
 mod limiter;
 mod menu;

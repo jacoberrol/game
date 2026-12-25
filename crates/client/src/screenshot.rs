@@ -16,7 +16,7 @@ use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_draw::{
-    Camera, Daylight, Figure, Gpu, Highlight, Icons, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
+    Camera, Daylight, Figure, Gpu, Highlight, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
     chunk_positions, columns_in_view,
 };
 use glam::{IVec2, IVec3, Vec3};
@@ -24,6 +24,7 @@ use serde::Deserialize;
 
 use crate::bar::Bar;
 use crate::hud::Hud;
+use crate::icons::Icons;
 use crate::inventory::InventoryPage;
 use crate::menu::Menu;
 use crate::notices::{Notices, Refusal};

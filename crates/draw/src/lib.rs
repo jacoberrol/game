@@ -25,7 +25,7 @@ mod terrain;
 pub use camera::Camera;
 pub use figure::Figure;
 pub use highlight::Highlight;
-pub use icons::Icons;
+pub use icons::{draw_items, item_corners};
 pub use light::Daylight;
 pub use looks::{Material, looks};
 pub use mesh::{BlockLook, Chance, Looks, Shape};

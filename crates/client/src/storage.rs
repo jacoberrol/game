@@ -5,10 +5,10 @@ use egui::{Align2, Id, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2}
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::inventory::Inventory;
 use game_core::position::BlockPos;
-use game_draw::Icons;
 use game_proto::MoveItems;
 
 use crate::hud::{self, Slot};
+use crate::icons::Icons;
 use crate::overlay::INK;
 use crate::page::{
     MISSING, PALE_INK, amount, draw_fold, draw_page, plain, press, scroll, strong, thousands,

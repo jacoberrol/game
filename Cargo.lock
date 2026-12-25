@@ -1141,8 +1141,6 @@ name = "game-draw"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "egui",
- "egui-wgpu",
  "game-core",
  "glam",
  "pollster",
