@@ -63,6 +63,15 @@ holds the lock (`lsof /tmp/game-heavy.lock`). If times look odd, check whether t
 Never save time by leaving out tests or reviews. Work that does not depend on an open question,
 such as a first picture for the next issue, can start early.
 
+## Keep the code tight
+
+Start `caretaker` when about 8 pull requests have merged since its last run, and as the last work
+of each milestone. The newest comment on issue #125 whose first line is `## Tidy <commit>` tells
+the last run. Give it that commit and the numbers of the issues in progress. It takes the place of
+a worker, so start it when no issue is waiting for one, and at the end of a milestone at the
+latest. Review and merge its pull requests like any other, from step 4. Then post the commit it
+measured and its summary as the next `## Tidy <commit>` comment, also if it changed nothing.
+
 ## Report
 
 Say what merged, what is blocked and why, and what Jake can now run.
