@@ -25,6 +25,54 @@ fn every_block_is_stored_separately() {
 }
 
 #[test]
+fn random_edits_give_the_same_blocks_as_a_plain_array() {
+    let mut random = 1_u32;
+    let mut below = |limit: u16| {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((random >> 16) % u32::from(limit)) as u16
+    };
+    let positions: Vec<_> = positions().collect();
+    let mut chunk = Chunk::default();
+    let mut plain = vec![AIR; positions.len()];
+    // More and more kinds of blocks, up to all numbers, and then few again.
+    for kinds in [1, 2, 16, 17, 18, 256, 257, 258, u16::MAX, 3] {
+        for _ in 0..5000 {
+            let index = usize::from(below(positions.len() as u16));
+            // Also uses the highest numbers.
+            let block = u16::MAX - below(kinds);
+            chunk.set(positions[index], block);
+            plain[index] = block;
+            assert_eq!(chunk.get(positions[index]), block);
+        }
+        assert!((positions.iter().zip(&plain)).all(|(&pos, &block)| chunk.get(pos) == block));
+        assert!(Chunk::decode(&chunk.encode()).unwrap() == chunk);
+    }
+}
+
+#[test]
+fn chunks_are_equal_if_their_blocks_are() {
+    let pos = LocalPos::new(3, 4, 5).unwrap();
+    for kinds in [1, 2, 16, 17, 256, 257] {
+        let original = chunk(|i| i % kinds);
+        // The same blocks, set in another order.
+        let mut backwards = Chunk::default();
+        for (i, pos) in (0..).zip(positions()).collect::<Vec<_>>().into_iter().rev() {
+            backwards.set(pos, i % kinds);
+        }
+        assert!(backwards == original);
+        assert_eq!(backwards.encode(), original.encode());
+
+        // A kind that comes and goes leaves no trace.
+        let mut edited = original.clone();
+        edited.set(pos, 999);
+        assert!(edited != original);
+        edited.set(pos, original.get(pos));
+        assert!(edited == original);
+        assert_eq!(edited.encode(), original.encode());
+    }
+}
+
+#[test]
 fn compact_form_survives_a_round_trip() {
     let chunks = [
         Chunk::default(),

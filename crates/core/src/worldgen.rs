@@ -7,8 +7,8 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use crate::catalog::{Catalog, ItemNumbers};
-use crate::chunk::Chunk;
+use crate::catalog::{AIR, Catalog, ItemNumbers};
+use crate::chunk::{self, Chunk};
 use crate::position::{BlockPos, ChunkPos, LocalPos, PlotPos};
 use crate::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT, WORLD_SIZE};
 
@@ -402,7 +402,7 @@ impl WorldGenerator {
         self.add_seams(&mut area);
         self.add_deposits_and_plants(&mut area);
         self.add_trees(&mut area);
-        area.chunk
+        Chunk::from_numbers(area.blocks)
     }
 
     fn add_ground(&self, area: &mut Area) {
@@ -552,7 +552,8 @@ struct Area {
     x: u32,
     y: u32,
     z: u32,
-    chunk: Chunk,
+    /// In the order of [`LocalPos::index`].
+    blocks: Vec<u16>,
     /// Height of the highest ground block of each column, in the order of `columns`.
     ground: Vec<u32>,
 }
@@ -563,7 +564,7 @@ impl Area {
             x: pos.x() * CHUNK_SIZE,
             y: pos.y() * CHUNK_SIZE,
             z: pos.z() * CHUNK_SIZE,
-            chunk: Chunk::default(),
+            blocks: vec![AIR; chunk::VOLUME],
             ground: Vec::with_capacity((CHUNK_SIZE * CHUNK_SIZE) as usize),
         }
     }
@@ -583,7 +584,7 @@ impl Area {
     fn set(&mut self, x: u32, y: u32, z: u32, block: u16) {
         let local = |at: u32, start: u32| at as i32 - start as i32;
         if let Some(pos) = LocalPos::new(local(x, self.x), local(y, self.y), local(z, self.z)) {
-            self.chunk.set(pos, block);
+            self.blocks[pos.index()] = block;
         }
     }
 }
