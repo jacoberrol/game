@@ -17,10 +17,11 @@ from statistics import median
 # What a command is; the first match wins.
 KINDS = [
     ("checks", r"check\.sh"),
-    ("ci wait", r"gh (pr checks|run) .*--?watch"),
+    ("ci wait", r"CI_LOOP|gh (pr checks|run) .*--?watch"),
     ("tests", r"cargo (test|nextest)"),
     ("build", r"cargo (build|run|clippy|check|play|serve|solo|doc|install)"),
     ("waiting", r"WAIT_LOOP"),
+    ("ci wait", r"\bsleep \d.*gh (pr checks|run (view|list))"),
     ("run", r"game-(client|server|bot|assets)|--screenshot|target/(debug|release)/|python3|sleep \d"),
     ("github", r"\bgh |git (fetch|push|pull|clone)|tools/issue\.sh"),
 ]
@@ -35,7 +36,9 @@ def when(text):
 
 
 def hide_wait(loop):
-    return loop[0] if re.search(r"(^|[;&]|\bdo)\s*(cargo|\S*check\.sh)\b", loop[0]) else "WAIT_LOOP"
+    if re.search(r"(^|[;&]|\bdo)\s*(cargo|\S*check\.sh)\b", loop[0]):
+        return loop[0]
+    return "CI_LOOP" if re.search(r"gh (pr checks|run (view|list))", loop[0]) else "WAIT_LOOP"
 
 
 def kind_of(name, command):

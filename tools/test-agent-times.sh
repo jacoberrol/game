@@ -32,19 +32,28 @@ lines = [
     result(1200, "c") | dict(toolUseResult=dict(backgroundTaskId="y")),
     end(1200),
     line("user", 1320, "<task-notification><tool-use-id>c</tool-use-id></task-notification>"),
-    # Writing a script that waits is not waiting, and building in a loop is building.
-    use(1380, "d", "cat > a.sh <<'E'\nfor x in 1; do sleep 9; done\nE\ncargo test"),
+    # Writing a script that checks is not checking, and building in a loop is building.
+    use(1380, "d", "cat > a.sh <<'E'\n./check.sh\nE\ncargo test"),
     result(1440, "d"),
     use(1440, "e", "for x in 1 2; do cargo build; sleep 1; done"),
     result(1500, "e"),
-    end(1500),
+    # Three ways to wait for CI, for one, two and four minutes, then a wait for something else.
+    use(1500, "f", "gh pr checks 1 --watch"),
+    result(1560, "f"),
+    use(1560, "g", "sleep 120; gh pr checks 1"),
+    result(1680, "g"),
+    use(1680, "h", "until gh pr checks 1; do sleep 20; done"),
+    result(1920, "h"),
+    use(1920, "i", "until [ -f x ]; do sleep 1; done; sleep 2; gh pr checks 1"),
+    result(1980, "i"),
+    end(1980),
 ]
 with open(sys.argv[1] + "/agent-1.jsonl", "w") as f:
     f.write("\n".join(map(json.dumps, lines)))
 EOF
 
 # Minutes: total, claude, checks, ci wait, tests, build, run, github, waiting, read/edit
-want="all 15.0 4.0 8.0 0.0 1.0 1.0 0.0 0.0 1.0 0.0"
+want="all 23.0 4.0 8.0 7.0 1.0 1.0 0.0 0.0 2.0 0.0"
 got=$(./agent-times.py --no-github "$logs" | awk '$1 == "all" { $1 = $1; print }')
 if [[ $got != "$want" ]]; then
   printf 'want %s\ngot  %s\n' "$want" "$got"
