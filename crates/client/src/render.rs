@@ -10,18 +10,19 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
-use glam::{IVec3, Mat4, Vec3, Vec4};
+use glam::{I16Vec3, IVec3, Mat4, Vec3, Vec4};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-use crate::body::{self, Corner, HEIGHT};
-use crate::camera::{Camera, sees_box};
-use crate::decorations::OVERHANG;
-use crate::figure::{Figure, Placed, REACH};
+use crate::body::{self, Corner};
+use crate::camera::Camera;
+use crate::figure::{Figure, Placed};
 use crate::light::{
     Daylight, SHADOW_REACH, SHADOW_SIZE, ShadowSteps, shadow_center, shadow_projection,
+    shadow_region,
 };
 use crate::mesh::{Mesh, Vertex};
 use crate::people::Look;
+use crate::region::Region;
 use crate::terrain::{self, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
 use crate::world::Material;
 
@@ -37,6 +38,12 @@ const SHADOW_MAPS: usize = 4;
 const FINE_DISTANCE: f32 = 12.0;
 /// How much detail the simpler shape has.
 const SIMPLE: f32 = 0.5;
+
+/// How far outlines stick out at most, in blocks. Those far away are the widest.
+const OUTLINE_REACH: f32 = 0.5;
+/// The part of the view distance from where outlines cannot be seen. The same as in
+/// `outline_in_air` in `common.wgsl`.
+const OUTLINE_END: f32 = 0.95;
 
 const LIGHT_SHADER: &str = include_str!("common.wgsl");
 const BLOCK_SHADER: &str = include_str!("scene.wgsl");
@@ -100,8 +107,8 @@ const ORIGIN_SIZE: u64 = size_of::<Vec4>() as u64;
 struct Piece {
     /// The lowest corner of the chunk.
     origin: Vec3,
-    /// The middle of the chunk sideways, at the height of its highest vertex.
-    top: Vec3,
+    /// The lowest and the highest corner of what there is to draw.
+    bounds: [Vec3; 2],
     buffer: wgpu::Buffer,
     /// Where the indices start in the buffer.
     indices: u64,
@@ -114,9 +121,11 @@ impl Piece {
     fn new(device: &wgpu::Device, origin: IVec3, mesh: &Mesh) -> Self {
         let origin = origin.as_vec3();
         let position = origin.extend(0.0);
-        let height = mesh.vertices.iter().map(|vertex| vertex.position[1]).max();
-        let height = f32::from(height.unwrap_or(0)) / Vertex::STEPS;
-        let middle = CHUNK_SIZE as f32 / 2.0;
+        let (low, high) = (mesh.vertices.iter())
+            .map(|vertex| I16Vec3::from(vertex.position))
+            .fold((I16Vec3::MAX, I16Vec3::MIN), |(low, high), at| {
+                (low.min(at), high.max(at))
+            });
         let vertices: &[u8] = bytemuck::cast_slice(&mesh.vertices);
         let contents: [&[u8]; 4] = [
             bytemuck::bytes_of(&position),
@@ -143,7 +152,7 @@ impl Piece {
         buffer.unmap();
         Self {
             origin,
-            top: origin + Vec3::new(middle, height, middle),
+            bounds: [low, high].map(|corner| origin + corner.as_vec3() / Vertex::STEPS),
             buffer,
             indices: ORIGIN_SIZE + vertices.len() as u64,
             solid_count: mesh.indices.len() as u32,
@@ -161,10 +170,15 @@ impl Piece {
         }
     }
 
-    fn is_seen(&self, view_projection: &Mat4) -> bool {
-        // Leaves stick out of their chunk.
-        let size = Vec3::splat(CHUNK_SIZE as f32 + 2.0 * OVERHANG);
-        sees_box(view_projection, self.origin - OVERHANG, size)
+    /// The middle of the chunk sideways, at the height of the highest vertex.
+    fn top(&self) -> Vec3 {
+        let middle = self.origin + CHUNK_SIZE as f32 / 2.0;
+        middle.with_y(self.bounds[1].y)
+    }
+
+    fn has_outlines(&self, camera: Vec3) -> bool {
+        let nearest = camera.clamp(self.bounds[0], self.bounds[1]);
+        nearest.distance(camera) - OUTLINE_REACH < OUTLINE_END * VIEW_DISTANCE
     }
 
     /// Always the same order for pieces that are equally far away.
@@ -240,21 +254,19 @@ struct People<'a> {
 }
 
 impl People<'_> {
-    /// Draws who is at least partly in view. `is_fine` chooses the shape.
+    /// Draws who is at least partly in `region`. `is_fine` chooses the shape.
     fn draw(
         &self,
         pass: &mut wgpu::RenderPass,
         pipeline: &wgpu::RenderPipeline,
-        view_projection: &Mat4,
+        region: &Region,
         is_fine: impl Fn(&Figure) -> Option<bool>,
     ) {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(3, &self.group, &[]);
         for ((number, figure), bodies) in (0..).zip(self.figures).zip(&self.bodies) {
-            let low = figure.feet - Vec3::new(REACH, 0.2, REACH);
-            let size = Vec3::new(2.0 * REACH, HEIGHT + 0.4, 2.0 * REACH);
             if let Some(is_fine) = is_fine(figure)
-                && sees_box(view_projection, low, size)
+                && region.touches(figure.bounds())
             {
                 let body = &bodies[usize::from(is_fine)];
                 pass.set_vertex_buffer(0, body.corners.slice(..));
@@ -519,7 +531,7 @@ impl Scene {
         ShadowSteps::update(&mut self.shadow_steps, daylight);
         // The highest piece of each column.
         let tops = self.columns.values().filter_map(|pieces| {
-            let tops = pieces.iter().map(|piece| piece.top);
+            let tops = pieces.iter().map(Piece::top);
             tops.max_by(|a, b| a.y.total_cmp(&b.y))
         });
         let center = shadow_center(camera.position, tops);
@@ -584,6 +596,20 @@ impl Scene {
             (!player.is_around(camera.position)).then_some(away < FINE_DISTANCE)
         };
 
+        let in_view = Region::of_image(&view_projection).grown(OUTLINE_REACH);
+        // Beyond the view distance, everything has the color of the sky. Nearest first, so
+        // that hidden pixels are skipped and the same view always gives the same image.
+        let pieces = (self.columns.iter())
+            .filter(|(column, _)| terrain::distance(**column, camera.position) < VIEW_DISTANCE)
+            .flat_map(|(_, pieces)| pieces);
+        let mut pieces: Vec<_> = (pieces.filter(|piece| in_view.touches(piece.bounds))).collect();
+        pieces.sort_by_key(|piece| (chunks_away(piece.origin, camera.position), piece.key()));
+        // All that shadows can be seen on.
+        let figures = (players.iter().flat_map(|players| players.figures)).map(Figure::bounds);
+        let lit = (pieces.iter().map(|piece| piece.bounds))
+            .chain(figures.filter(|bounds| in_view.touches(*bounds)));
+        let lit = Region::around(lit).map(|around| around.and(&in_view));
+
         // The maps for the old direction are only needed while shadows change.
         let needed = match steps {
             None => 0,
@@ -600,14 +626,16 @@ impl Scene {
             pass.set_bind_group(0, &self.view_group, &[]);
             pass.set_bind_group(2, &map.projection_group, &[]);
             pass.set_pipeline(&self.blocks.shadow);
+            let Some(lit) = &lit else { continue };
             // Land out of view, too, can throw shadows on what is in view.
+            let region = shadow_region(lit, projection);
             for piece in self.columns.values().flatten() {
-                if piece.is_seen(projection) {
+                if region.touches(piece.bounds) {
                     piece.draw(&mut pass, piece.solid());
                 }
             }
             if let Some(players) = &players {
-                players.draw(&mut pass, &self.players.shadow, projection, |_| Some(false));
+                players.draw(&mut pass, &self.players.shadow, &region, |_| Some(false));
             }
         }
 
@@ -637,20 +665,13 @@ impl Scene {
         });
         pass.set_bind_group(0, &self.view_group, &[]);
         pass.set_bind_group(1, &self.shadow_group, &[]);
-        // Beyond the view distance, everything has the color of the sky. Nearest first, so
-        // that hidden pixels are skipped and the same view always gives the same image.
-        let pieces = (self.columns.iter())
-            .filter(|(column, _)| terrain::distance(**column, camera.position) < VIEW_DISTANCE)
-            .flat_map(|(_, pieces)| pieces);
-        let mut pieces: Vec<_> = pieces.filter(|p| p.is_seen(&view_projection)).collect();
-        pieces.sort_by_key(|piece| (chunks_away(piece.origin, camera.position), piece.key()));
 
         pass.set_pipeline(&self.blocks.solid);
         for piece in &pieces {
             piece.draw(&mut pass, piece.solid());
         }
         if let Some(players) = &players {
-            players.draw(&mut pass, &self.players.solid, &view_projection, is_fine);
+            players.draw(&mut pass, &self.players.solid, &in_view, is_fine);
         }
         pass.set_pipeline(&self.glass[0]);
         for piece in &pieces {
@@ -659,11 +680,11 @@ impl Scene {
         pass.set_pipeline(&self.sky);
         pass.draw(0..3, 0..1);
         pass.set_pipeline(&self.blocks.outline);
-        for piece in &pieces {
+        for piece in (pieces.iter()).filter(|piece| piece.has_outlines(camera.position)) {
             piece.draw(&mut pass, piece.solid());
         }
         if let Some(players) = &players {
-            players.draw(&mut pass, &self.players.outline, &view_projection, is_fine);
+            players.draw(&mut pass, &self.players.outline, &in_view, is_fine);
         }
         pass.set_pipeline(&self.glass[1]);
         for piece in pieces.iter().rev() {

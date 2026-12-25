@@ -16,6 +16,7 @@ mod players;
 mod pose;
 mod prediction;
 mod random;
+mod region;
 mod render;
 mod screenshot;
 mod server_clock;

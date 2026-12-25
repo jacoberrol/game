@@ -245,6 +245,8 @@ only as a hash.
   whole pixels, and only turn in small steps that fade into each other, so that shadows do not
   crawl. So while the sun moves there are four. They stay near the land when the camera is high
   above it.
+- Pieces of land are only drawn if the box around their triangles is at least partly in view,
+  and into a shadow map only if their shadow can fall on something in view.
 - People are built in code from parts and colors in `data/people.toml`, which is built into the
   client. A look follows from the name alone, so the server knows nothing about it. If several
   people have the same name, the lowest ID keeps that look and the others also mix in their ID.
