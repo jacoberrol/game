@@ -118,13 +118,14 @@ saved=$(world)
 step "A broken version gives way to the one before, with its world"
 fake broken <<'BROKEN'
 #!/usr/bin/env bash
-[ "$1" != --version ] || exit 0
+[ "$1" != --version ] || { echo 'a warning' >&2; exit 0; }
 sqlite3 /var/lib/game/world.db 'DROP TABLE players; PRAGMA user_version = 99'
 exit 1
 BROKEN
 if "$work/broken/tools/server/deploy.sh" box >"$work/output" 2>&1; then die "a broken version was deployed"; fi
 cat "$work/output"
-for text in '^Backup: ' '^NOT DEPLOYED: ' '^The world that was there' '^Version .* runs again'; do
+# The log keeps errors and other lines, in whatever order they come.
+for text in '^a warning$' '^Backup: ' '^NOT DEPLOYED: ' '^The world that was there' '^Version .* runs again'; do
   grep -q "$text" "$work/output" || die "the output has no line with $text"
 done
 [ "$(version)" = "$first" ] || die "the version from before does not run"
