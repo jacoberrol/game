@@ -20,6 +20,17 @@ You implement one issue and open one pull request.
 For changes to what the client draws, run it with `--screenshot` and look at the image
 before you push. The reviewer makes their own.
 
+If you are asked for a **first picture**, stop after step 3 as soon as the look can be judged,
+aiming for about 10 minutes: no tests, docs or full check yet. Commit without pushing, and
+return the paths of the pictures and what is still rough. You are told how to go on once Jake
+has seen them.
+
+Measure speed, memory or flicker once, at the end, and only if the change can affect it. Put
+the numbers in the pull request, because the reviewer relies on them. Run such measurements,
+and series of pictures, one at a time across all agents:
+
+    lockf -k /tmp/game-heavy.lock <command>
+
 If the issue is wrong or cannot be done as written, stop and report why. Do not merge, and
 do not set commit statuses.
 
