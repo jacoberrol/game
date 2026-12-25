@@ -20,13 +20,13 @@ const CHOSEN: Color32 = Color32::from_rgb(250, 208, 122);
 
 /// Sizes in points, if the window has room for them.
 const SLOT: Vec2 = vec2(62.0, 65.0);
-const PICTURE: f32 = 50.0;
+const PICTURE: f32 = 44.0;
 const GAP: f32 = 6.0;
 const MARGIN: f32 = 9.0;
 /// Between the bar and the edge of the screen.
 const BELOW: f32 = 16.0;
-/// How much larger the chosen place is, on each side.
-const RAISED: f32 = 5.0;
+/// How much larger the chosen place is, the same on each side, so that it stays in the bar.
+const LARGER: f32 = 3.0;
 /// The most that the bar takes of the height of the window.
 const MOST_HEIGHT: f32 = 0.16;
 
@@ -136,8 +136,7 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
         let is_chosen = index == hud.chosen;
         let mut rect = place(index);
         if is_chosen {
-            let up = vec2(0.0, -RAISED * scale);
-            rect = rect.expand(RAISED * scale).translate(up);
+            rect = rect.expand(LARGER * scale);
             paper(painter, rect, 14.0 * scale, CHOSEN, 3.0 * scale.sqrt(), 40);
         } else {
             let line = Stroke::new(1.0, INK.gamma_multiply(0.35));
@@ -146,7 +145,7 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
         let larger = scale * if is_chosen { 1.1 } else { 1.0 };
         if let Some(Some(slot)) = hud.places.get(index) {
             let picture = Align2::CENTER_TOP.anchor_size(
-                rect.center_top() + vec2(3.0, 2.0) * larger,
+                rect.center_top() + vec2(0.0, 6.0) * larger,
                 Vec2::splat(PICTURE * larger),
             );
             painter.image(hud.texture, picture, slot.picture, Color32::WHITE);
@@ -162,7 +161,7 @@ fn draw_bar(painter: &Painter, screen: Rect, hud: &Hud) {
     if let Some(Some(slot)) = hud.places.get(hud.chosen) {
         // Not smaller with the bar, because there is always room for one name.
         let text = painter.layout_no_wrap(slot.name.clone(), FontId::proportional(17.0), INK);
-        let above = 2.0 * RAISED * scale + 8.0;
+        let above = 10.0;
         let middle = pos2(place(hud.chosen).center().x, bar.top() - above);
         let place = Align2::CENTER_BOTTOM.anchor_size(middle, text.size());
         paper(painter, place.expand2(vec2(10.0, 4.0)), 9.0, PAPER, 1.8, 80);
