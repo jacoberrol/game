@@ -3,7 +3,7 @@
 //!
 //! The world comes in columns: all chunks above each other.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -30,6 +30,8 @@ const DETAIL_SLACK: f32 = 8.0;
 /// Jobs handed out per thread, including results that are not taken yet. Few, so that the
 /// nearest columns go first when the camera moves, but enough to keep the threads busy.
 const JOBS_PER_THREAD: usize = 4;
+/// How many chunks to build at the same time after a change.
+const PATCH_THREADS: usize = 4;
 
 /// Most bytes that the mesh of a column can have.
 const COLUMN_LIMIT: usize = CHUNK_LIMIT * (WORLD_HEIGHT / CHUNK_SIZE) as usize;
@@ -40,6 +42,11 @@ const WAITING_LIMIT: usize = 8 * COLUMN_LIMIT;
 pub type Column = IVec2;
 /// From the bottom up.
 type Chunks = Arc<Vec<Chunk>>;
+
+/// The column of the chunk with this lowest corner.
+fn column_of(origin: IVec3) -> Column {
+    origin.xz() >> CHUNK_SIZE.ilog2()
+}
 
 /// How far a column is from `position` sideways, in blocks. 0 inside the column.
 pub fn distance(column: Column, position: Vec3) -> f32 {
@@ -63,6 +70,23 @@ fn detail(distance: f32, now: Option<u8>) -> u8 {
     }
 }
 
+/// What to draw for some chunks after blocks in them or next to them changed. They have to
+/// change together, or there would be holes between them for a moment.
+pub type Patch = Vec<ChunkMesh>;
+
+/// What to draw for one chunk.
+pub struct ChunkMesh {
+    /// The lowest corner in blocks.
+    pub origin: IVec3,
+    pub pieces: Vec<Mesh>,
+}
+
+impl ChunkMesh {
+    pub fn column(&self) -> Column {
+        column_of(self.origin)
+    }
+}
+
 /// What to draw for one column.
 pub struct ColumnMesh {
     pub column: Column,
@@ -82,16 +106,26 @@ impl ColumnMesh {
 struct Job {
     column: Column,
     detail: u8,
-    /// The chunks of the 3 x 3 columns around this one, or `None` outside the world.
-    around: [Option<Chunks>; 9],
+    around: Around,
+}
+
+/// The chunks of the 3 x 3 columns around and including one, or `None` outside the world.
+type Around = [Option<Chunks>; 9];
+
+/// A chunk to build again.
+struct PatchJob {
+    origin: IVec3,
+    detail: u8,
+    around: Around,
 }
 
 /// A column whose mesh is built or being built.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Meshed {
-    detail: u8,
+    /// The level of detail of the newest mesh that was built.
+    built: Option<u8>,
     running: bool,
-    /// A block has changed since the mesh was started.
+    /// The blocks are not those of the newest mesh, or of the one being built.
     outdated: bool,
 }
 
@@ -106,12 +140,28 @@ pub struct Terrain {
     ready: VecDeque<ColumnMesh>,
     /// Jobs handed out that have not come back.
     running: usize,
+    /// The chunks that show changed blocks, by their lowest corner, and are not being built yet.
+    changed: HashSet<IVec3>,
+    /// The columns of the patch that is being built. Only one at a time, so that patches come in
+    /// order.
+    patching: HashSet<Column>,
+    patches: VecDeque<Patch>,
     /// Whether some jobs were held back because there are enough for now.
     held_back: bool,
+    /// Most jobs handed out and meshes not taken yet.
+    job_limit: usize,
     waiting_limit: usize,
     threads: Vec<JoinHandle<()>>,
     /// Only `None` while dropping.
-    channels: Option<(Sender<Job>, Receiver<ColumnMesh>)>,
+    channels: Option<Channels>,
+}
+
+struct Channels {
+    jobs: Sender<Job>,
+    results: Receiver<ColumnMesh>,
+    /// To a thread of their own, so that a change never waits for columns.
+    patch_jobs: Sender<Vec<PatchJob>>,
+    patches: Receiver<Patch>,
 }
 
 impl Terrain {
@@ -123,12 +173,19 @@ impl Terrain {
         let (jobs, job_queue) = channel();
         let job_queue = Arc::new(Mutex::new(job_queue));
         let (done, results) = channel();
-        let threads = (0..(cores / 2).max(1))
+        let mut threads: Vec<_> = (0..(cores / 2).max(1))
             .map(|_| {
                 let (looks, jobs, done) = (looks.clone(), job_queue.clone(), done.clone());
                 std::thread::spawn(move || work(&looks, &jobs, &done))
             })
             .collect();
+        let job_limit = threads.len() * JOBS_PER_THREAD;
+        let (patch_jobs, patch_queue) = channel();
+        let (patch_done, patches) = channel();
+        let patch_looks = looks.clone();
+        threads.push(std::thread::spawn(move || {
+            build_patches(&patch_looks, &patch_queue, &patch_done);
+        }));
         Self {
             looks,
             view_distance,
@@ -136,10 +193,19 @@ impl Terrain {
             meshed: HashMap::new(),
             ready: VecDeque::new(),
             running: 0,
+            changed: HashSet::new(),
+            patching: HashSet::new(),
+            patches: VecDeque::new(),
             held_back: false,
+            job_limit,
             waiting_limit: WAITING_LIMIT,
             threads,
-            channels: Some((jobs, results)),
+            channels: Some(Channels {
+                jobs,
+                results,
+                patch_jobs,
+                patches,
+            }),
         }
     }
 
@@ -151,7 +217,9 @@ impl Terrain {
         // since.
         if earlier.is_none_or(|earlier| earlier != chunks) {
             for column in around(column) {
-                self.outdate(column);
+                if let Some(meshed) = self.meshed.get_mut(&column) {
+                    meshed.outdated = true;
+                }
             }
         }
     }
@@ -165,20 +233,50 @@ impl Terrain {
         };
         // Meshes being built keep the blocks they started with.
         Arc::make_mut(chunks)[chunk.y() as usize].set(pos.local(), block);
-        let place = IVec2::new(pos.x() as i32, pos.z() as i32);
-        let [low, high] = [-REACH, REACH].map(|reach| (place + reach) >> CHUNK_SIZE.ilog2());
-        for x in low.x..=high.x {
-            for z in low.y..=high.y {
-                self.outdate(IVec2::new(x, z));
+        self.outdate_around(IVec3::new(pos.x() as i32, pos.y() as i32, pos.z() as i32));
+    }
+
+    /// Has all chunks built again that show a change at `place`.
+    fn outdate_around(&mut self, place: IVec3) {
+        let bits = CHUNK_SIZE.ilog2();
+        let [low, high] = [-REACH, REACH].map(|reach| (place + reach) >> bits);
+        for y in low.y.max(0)..=high.y.min((WORLD_HEIGHT / CHUNK_SIZE) as i32 - 1) {
+            for z in low.z..=high.z {
+                for x in low.x..=high.x {
+                    let origin = IVec3::new(x, y, z) << bits;
+                    if !self.shows_change(origin, place) {
+                        continue;
+                    }
+                    let Some(meshed) = self.meshed.get_mut(&IVec2::new(x, z)) else {
+                        continue;
+                    };
+                    // The mesh being built comes too late, and is built again.
+                    meshed.outdated |= meshed.running;
+                    if meshed.built.is_some() {
+                        self.changed.insert(origin);
+                    }
+                }
             }
         }
     }
 
-    /// Has the mesh of a column built again, if there is one.
-    fn outdate(&mut self, column: Column) {
-        if let Some(meshed) = self.meshed.get_mut(&column) {
-            meshed.outdated = true;
+    /// Whether a change at `place` can be seen in the mesh of a chunk not far away. Leaves look
+    /// far around them, and other blocks only at those next to them.
+    fn shows_change(&self, origin: IVec3, place: IVec3) -> bool {
+        let last = origin + CHUNK_SIZE as i32 - 1;
+        let nearest = place.clamp(origin, last);
+        if (nearest - place).abs().max_element() <= 1 {
+            return true;
         }
+        let (low, high) = ((place - REACH).max(origin), (place + REACH).min(last));
+        (low.y..=high.y).any(|y| {
+            (low.z..=high.z).any(|z| {
+                (low.x..=high.x).any(|x| {
+                    let block = BlockPos::new(x, y, z).and_then(|pos| self.block(pos));
+                    block.and_then(|block| self.looks.shape(block)) == Some(Shape::Clump)
+                })
+            })
+        })
     }
 
     /// Forgets the blocks of a column. Its mesh stays until it is too far away.
@@ -218,10 +316,15 @@ impl Terrain {
     /// Starts building what the camera at `position` can see and is not built yet, or not with
     /// the right detail. Returns columns that are now too far away and must no longer be drawn.
     pub fn update(&mut self, position: Vec3) -> Vec<Column> {
-        while let Some((_, results)) = &self.channels
-            && let Ok(done) = results.try_recv()
+        while let Some(channels) = &self.channels
+            && let Ok(done) = channels.results.try_recv()
         {
             self.finish(done);
+        }
+        while let Some(channels) = &self.channels
+            && let Ok(patch) = channels.patches.try_recv()
+        {
+            self.finish_patch(patch);
         }
 
         let limit = self.view_distance + SLACK;
@@ -230,8 +333,16 @@ impl Terrain {
         let dropped = dropped.map(|(column, _)| column).collect();
         self.ready.retain(|mesh| !far(&mesh.column));
 
+        self.start_patch();
         self.hand_out_jobs(position);
         dropped
+    }
+
+    /// Takes the next change of what is drawn. Take all of them before each frame, and before
+    /// [`next_mesh`](Self::next_mesh). They also count for columns that were taken but are not
+    /// drawn yet.
+    pub fn next_patch(&mut self) -> Option<Patch> {
+        self.patches.pop_front()
     }
 
     /// Takes the next column to draw. It replaces an earlier one at the same place.
@@ -241,16 +352,25 @@ impl Terrain {
 
     /// Whether everything in view that could be built at the last update is built and taken.
     pub fn is_complete(&self) -> bool {
-        self.running == 0 && self.ready.is_empty() && !self.held_back
+        self.running == 0
+            && self.ready.is_empty()
+            && !self.held_back
+            && self.changed.is_empty()
+            && self.patching.is_empty()
+            && self.patches.is_empty()
     }
 
     /// Waits until another job is done, if one is running.
     pub fn wait(&mut self) {
-        if self.running > 0
-            && let Some((_, results)) = &self.channels
-        {
-            let done = results.recv().expect("the terrain threads have stopped");
-            self.finish(done);
+        let Some(channels) = &self.channels else {
+            return;
+        };
+        if !self.patching.is_empty() {
+            let patch = channels.patches.recv();
+            self.finish_patch(patch.expect("the terrain threads have stopped"));
+        } else if self.running > 0 {
+            let done = channels.results.recv();
+            self.finish(done.expect("the terrain threads have stopped"));
         }
     }
 
@@ -258,40 +378,95 @@ impl Terrain {
         self.running -= 1;
         // It may be too far away by now.
         if let Some(meshed) = self.meshed.get_mut(&mesh.column) {
-            meshed.detail = mesh.detail;
             meshed.running = false;
-            self.ready.push_back(mesh);
+            // Drawing it would bring back a block that is gone. It is built again instead.
+            if !meshed.outdated {
+                meshed.built = Some(mesh.detail);
+                self.ready.push_back(mesh);
+            }
+        }
+    }
+
+    fn finish_patch(&mut self, mut patch: Patch) {
+        self.patching.clear();
+        // The camera may be far away by now.
+        patch.retain(|chunk| self.meshed.contains_key(&chunk.column()));
+        for chunk in &patch {
+            // What is drawn before a column that waits here must change too.
+            for waiting in (self.ready.iter_mut()).filter(|mesh| mesh.column == chunk.column()) {
+                waiting.pieces.retain(|(origin, _)| *origin != chunk.origin);
+                let pieces = chunk.pieces.iter().map(|mesh| (chunk.origin, mesh.clone()));
+                waiting.pieces.extend(pieces);
+            }
+        }
+        self.patches.push_back(patch);
+    }
+
+    /// Builds all chunks again that changed, unless a patch is still being built. Then the next
+    /// one has them.
+    fn start_patch(&mut self) {
+        if !self.patching.is_empty() || self.changed.is_empty() {
+            return;
+        }
+        let mut jobs = Vec::new();
+        for origin in self.changed.drain() {
+            let column = column_of(origin);
+            // Without a mesh, or without all land around it, the column is built later as a
+            // whole.
+            let Some(meshed) = self.meshed.get_mut(&column) else {
+                continue;
+            };
+            let Some(detail) = meshed.built else {
+                continue;
+            };
+            let Some(around) = neighborhood(&self.columns, column) else {
+                meshed.outdated = true;
+                continue;
+            };
+            self.patching.insert(column);
+            jobs.push(PatchJob {
+                origin,
+                detail,
+                around,
+            });
+        }
+        if let (false, Some(channels)) = (jobs.is_empty(), &self.channels) {
+            let sent = channels.patch_jobs.send(jobs);
+            sent.expect("the terrain threads have stopped");
         }
     }
 
     fn hand_out_jobs(&mut self, position: Vec3) {
-        let limit = self.threads.len() * JOBS_PER_THREAD;
         let waiting: usize = self.ready.iter().map(ColumnMesh::size).sum();
         self.held_back = false;
+        let changed = self.changed.iter().map(|origin| column_of(*origin));
+        let changing = changed.chain(self.patching.iter().copied());
+        let changing: HashSet<_> = changing.flat_map(around).collect();
         for column in columns_in_view(position, self.view_distance) {
             // One at a time for each column, so that the newest mesh is the last to come.
             let meshed = self.meshed.get(&column);
             if meshed.is_some_and(|meshed| meshed.running) {
                 continue;
             }
-            let now = meshed.map(|meshed| meshed.detail);
-            let detail = detail(distance(column, position), now);
-            if meshed.is_some_and(|meshed| meshed.detail == detail && !meshed.outdated) {
+            let built = meshed.and_then(|meshed| meshed.built);
+            let detail = detail(distance(column, position), built);
+            if built == Some(detail) && !meshed.is_some_and(|meshed| meshed.outdated) {
                 continue;
             }
-            let around = around(column);
-            let chunks = around.map(|column| self.columns.get(&column).cloned());
-            let complete = (around.iter().zip(&chunks))
-                .all(|(column, chunks)| chunks.is_some() || !in_world(*column));
-            if complete {
+            // It would show a change before what is next to it does, with a hole between them.
+            if changing.contains(&column) {
+                self.held_back = true;
+                continue;
+            }
+            if let Some(around) = neighborhood(&self.columns, column) {
                 // Nobody knows the size of a mesh before it is built.
                 let most = waiting + (self.running + 1) * COLUMN_LIMIT;
-                if self.running + self.ready.len() >= limit || most > self.waiting_limit {
+                if self.running + self.ready.len() >= self.job_limit || most > self.waiting_limit {
                     self.held_back = true;
                     return;
                 }
                 let meshed = Meshed {
-                    detail,
+                    built,
                     running: true,
                     outdated: false,
                 };
@@ -299,15 +474,16 @@ impl Terrain {
                 self.start(Job {
                     column,
                     detail,
-                    around: chunks,
+                    around,
                 });
             }
         }
     }
 
     fn start(&mut self, job: Job) {
-        if let Some((jobs, _)) = &self.channels {
-            jobs.send(job).expect("the terrain threads have stopped");
+        if let Some(channels) = &self.channels {
+            let sent = channels.jobs.send(job);
+            sent.expect("the terrain threads have stopped");
             self.running += 1;
         }
     }
@@ -337,6 +513,39 @@ fn work(looks: &Looks, jobs: &Mutex<Receiver<Job>>, results: &Sender<ColumnMesh>
     }
 }
 
+/// Builds the changed chunks until the other side is gone.
+fn build_patches(looks: &Looks, jobs: &Receiver<Vec<PatchJob>>, patches: &Sender<Patch>) {
+    let build = |job: &PatchJob| ChunkMesh {
+        origin: job.origin,
+        pieces: build_chunk(looks, job.origin, job.detail, &job.around),
+    };
+    for jobs in jobs {
+        // At a corner, up to 8 chunks change at once.
+        let part = jobs.len().div_ceil(PATCH_THREADS);
+        let patch = std::thread::scope(|scope| {
+            let threads: Vec<_> = (jobs.chunks(part))
+                .map(|jobs| scope.spawn(move || jobs.iter().map(build).collect::<Vec<_>>()))
+                .collect();
+            let parts = threads.into_iter().map(|thread| thread.join());
+            parts.collect::<Result<Vec<_>, _>>()
+        });
+        // A panic was already printed.
+        let Ok(patch) = patch else { return };
+        if patches.send(patch.into_iter().flatten().collect()).is_err() {
+            return;
+        }
+    }
+}
+
+/// The chunks around a column, or `None` while some are not here.
+fn neighborhood(columns: &HashMap<Column, Chunks>, column: Column) -> Option<Around> {
+    let places = around(column);
+    let chunks = places.map(|column| columns.get(&column).cloned());
+    let is_complete =
+        (places.iter().zip(&chunks)).all(|(column, chunks)| chunks.is_some() || !in_world(*column));
+    is_complete.then_some(chunks)
+}
+
 /// Where the chunks of a column are, from the bottom up. None outside the world.
 pub fn chunk_positions(column: Column) -> impl Iterator<Item = ChunkPos> {
     (0..).map_while(move |y| ChunkPos::new(column.x, y, column.y))
@@ -351,9 +560,7 @@ fn build_mesh(looks: &Looks, job: &Job) -> ColumnMesh {
     let mut pieces = Vec::new();
     for y in 0..(WORLD_HEIGHT / CHUNK_SIZE) as i32 {
         let origin = IVec3::new(column.x, y, column.y) * CHUNK_SIZE as i32;
-        let meshes = mesh::build(looks, origin, detail, |pos| {
-            block(column, &job.around, origin + pos)
-        });
+        let meshes = build_chunk(looks, origin, detail, &job.around);
         pieces.extend(meshes.into_iter().map(|mesh| (origin, mesh)));
     }
     ColumnMesh {
@@ -363,9 +570,16 @@ fn build_mesh(looks: &Looks, job: &Job) -> ColumnMesh {
     }
 }
 
+fn build_chunk(looks: &Looks, origin: IVec3, detail: u8, around: &Around) -> Vec<Mesh> {
+    let column = column_of(origin);
+    mesh::build(looks, origin, detail, |pos| {
+        block(column, around, origin + pos)
+    })
+}
+
 /// The block at a position in the world, in one of the 3 x 3 columns around `column`.
 /// `None` outside the world, except above it, where there is air.
-fn block(column: Column, around: &[Option<Chunks>; 9], pos: IVec3) -> Option<u16> {
+fn block(column: Column, around: &Around, pos: IVec3) -> Option<u16> {
     let height = WORLD_HEIGHT as i32;
     let inside = BlockPos::new(pos.x, pos.y.min(height - 1), pos.z)?;
     if pos.y >= height {
@@ -623,30 +837,139 @@ mod tests {
         assert!(meshes.contains_key(&center));
     }
 
+    /// Builds everything and draws it as the scene does: `drawn` has the pieces of each chunk.
+    fn draw(terrain: &mut Terrain, position: Vec3, drawn: &mut HashMap<IVec3, Vec<Mesh>>) {
+        loop {
+            terrain.update(position);
+            while let Some(patch) = terrain.next_patch() {
+                drawn.extend(patch.into_iter().map(|chunk| (chunk.origin, chunk.pieces)));
+            }
+            while let Some(mesh) = terrain.next_mesh() {
+                drawn.retain(|origin, _| column_of(*origin) != mesh.column);
+                for (origin, piece) in mesh.pieces {
+                    drawn.entry(origin).or_default().push(piece);
+                }
+            }
+            if terrain.is_complete() {
+                drawn.retain(|_, pieces| !pieces.is_empty());
+                return;
+            }
+            terrain.wait();
+        }
+    }
+
     #[test]
     fn a_changed_block_is_built_again_wherever_it_shows() {
         let mut terrain = terrain();
         let position = Vec3::new(1000.0, 50.0, 1000.0);
         insert_around(&mut terrain, position);
-        let (before, _) = build(&mut terrain, position);
+        build(&mut terrain, position);
 
-        // In the middle of a column, and at a corner of it.
-        let column = IVec2::new(31, 31);
-        for (x, z, changed) in [(15, 15, 1), (0, 0, 4)] {
-            let start = column * CHUNK_SIZE as i32;
-            let pos = BlockPos::new(start.x + x, 50, start.y + z).unwrap();
+        // In the middle of a chunk, and at a corner of it.
+        for (place, changed) in [([15, 50, 15], 1), ([0, 32, 0], 8), ([0, 50, 31], 4)] {
+            let [x, y, z] = place;
+            let pos = BlockPos::new(31 * 32 + x, y, 31 * 32 + z).unwrap();
             terrain.set_block(pos, 1);
             assert_eq!(terrain.block(pos), Some(1));
-            let (meshes, dropped) = build(&mut terrain, position);
-            assert!(dropped.is_empty());
-            assert_eq!(meshes.len(), changed);
-            assert_ne!(meshes[&column].pieces, before[&column].pieces);
+
+            // All of it comes together.
+            terrain.update(position);
+            terrain.wait();
+            assert_eq!(terrain.next_patch().unwrap().len(), changed);
+            assert!(terrain.next_patch().is_none());
+            assert!(build(&mut terrain, position).0.is_empty());
         }
-        assert!(build(&mut terrain, position).0.is_empty());
 
         let missing = BlockPos::new(5, 5, 5).unwrap();
         terrain.set_block(missing, 1);
         assert_eq!(terrain.block(missing), None);
+    }
+
+    /// Changes in quick succession, also of leaves and at corners, end up exactly as if the
+    /// blocks had always been like that.
+    #[test]
+    fn changes_give_the_same_meshes_as_building_everything() {
+        let look = |shape, rounding| BlockLook {
+            shape,
+            rounding,
+            lumps: 0,
+            tufts: 0.0,
+            flowers: Chance::default(),
+            autumn: Chance {
+                part: 0.5,
+                colors: 3,
+            },
+        };
+        let terrain = || {
+            let looks = vec![
+                look(Shape::Cube, 0.0),
+                look(Shape::Cube, 0.1),
+                look(Shape::Cube, 0.4),
+                look(Shape::Clump, 0.0),
+                look(Shape::Pane, 0.03),
+            ];
+            let mut terrain = Terrain::new(Looks(looks), VIEW);
+            for column in columns_in_view(Vec3::splat(1000.0), VIEW + 1.5 * CHUNK) {
+                terrain.insert(column, vec![Chunk::default(); 4]);
+            }
+            terrain
+        };
+        let position = Vec3::splat(1000.0);
+        let corner = IVec3::new(31 * 32, 64, 31 * 32);
+        let mut changed = terrain();
+        let mut drawn = HashMap::new();
+        let mut blocks = HashMap::new();
+        for step in 0..150 {
+            let random = |salt| mesh::hash(IVec3::new(step, 0, 0), salt);
+            let offset = Vec3::new(random(1), random(2), random(3)) * 12.0 - 6.0;
+            let place = corner + offset.floor().as_ivec3();
+            let pos = BlockPos::new(place.x, place.y, place.z).unwrap();
+            let block = (random(4) * 5.0) as u16;
+            changed.set_block(pos, block);
+            blocks.insert(pos, block);
+            // Often while the changes before are still being built.
+            if step % 7 == 0 {
+                draw(&mut changed, position, &mut drawn);
+            } else {
+                changed.update(position);
+            }
+            if step % 50 != 49 {
+                continue;
+            }
+
+            draw(&mut changed, position, &mut drawn);
+            let mut at_once = terrain();
+            for (pos, block) in &blocks {
+                at_once.set_block(*pos, *block);
+            }
+            let mut expected = HashMap::new();
+            draw(&mut at_once, position, &mut expected);
+            assert_eq!(drawn.len(), expected.len());
+            for (origin, pieces) in &expected {
+                assert!(drawn[origin] == *pieces, "{origin} after {step} changes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_never_shows_a_change_before_its_neighbors() {
+        let mut terrain = terrain();
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, position);
+        build(&mut terrain, position);
+
+        // At the border to a column that now needs more detail.
+        let pos = BlockPos::new(32 * 32 - 1, 50, 31 * 32 + 15).unwrap();
+        terrain.set_block(pos, 1);
+        let there = position + Vec3::X * CHUNK;
+        insert_around(&mut terrain, there);
+        terrain.update(there);
+        assert!(!terrain.patching.is_empty());
+        assert!(!terrain.meshed[&IVec2::new(32, 31)].running);
+        terrain.wait();
+        terrain.update(there);
+        assert!(terrain.next_patch().is_some());
+        assert!(terrain.meshed[&IVec2::new(32, 31)].running);
     }
 
     #[test]
@@ -660,22 +983,15 @@ mod tests {
         let pos = BlockPos::new(31 * 32 + 15, 40, 31 * 32 + 15).unwrap();
         terrain.set_block(pos, 1);
 
-        let mut newest = None;
-        while !terrain.is_complete() {
-            terrain.wait();
-            terrain.update(position);
-            let meshes = std::iter::from_fn(|| terrain.next_mesh());
-            newest = meshes
-                .filter(|mesh| mesh.column == column)
-                .last()
-                .or(newest);
-        }
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
 
         let mut changed = self::terrain();
         insert_around(&mut changed, position);
         changed.set_block(pos, 1);
-        let (meshes, _) = build(&mut changed, position);
-        assert_eq!(newest.unwrap().pieces, meshes[&column].pieces);
+        let mut expected = HashMap::new();
+        draw(&mut changed, position, &mut expected);
+        assert!(drawn == expected);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::light::{
 use crate::mesh::{Mesh, Vertex};
 use crate::people::Look;
 use crate::region::Region;
-use crate::terrain::{self, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
+use crate::terrain::{self, ChunkMesh, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
 use crate::world::Material;
 
 /// Also for the shadow maps. With 16 bits, they would take half the memory, but small shadows
@@ -524,6 +524,12 @@ impl Scene {
             self.columns.remove(&column);
             self.upload.take_if(|upload| upload.column == column);
         }
+        // All at once and without a limit, because parts of a change would leave holes.
+        while let Some(patch) = terrain.next_patch() {
+            for chunk in patch {
+                self.replace(gpu, chunk);
+            }
+        }
         let mut uploaded = 0;
         while uploaded < upload_limit
             && let Some(mut upload) = (self.upload.take()).or_else(|| next_upload(terrain))
@@ -536,6 +542,27 @@ impl Scene {
             } else {
                 self.columns.insert(upload.column, upload.done);
             }
+        }
+    }
+
+    /// Replaces the pieces of one chunk, wherever its column is.
+    fn replace(&mut self, gpu: &Gpu, chunk: ChunkMesh) {
+        let column = chunk.column();
+        let ChunkMesh { origin, pieces } = chunk;
+        let build = || {
+            pieces
+                .iter()
+                .map(|mesh| Piece::new(&gpu.device, origin, mesh))
+        };
+        let is_other = |piece: &Piece| piece.origin != origin.as_vec3();
+        if let Some(drawn) = self.columns.get_mut(&column) {
+            drawn.retain(is_other);
+            drawn.extend(build());
+        }
+        if let Some(upload) = (self.upload.as_mut()).filter(|upload| upload.column == column) {
+            upload.waiting.retain(|(there, _)| *there != origin);
+            upload.done.retain(is_other);
+            upload.done.extend(build());
         }
     }
 
