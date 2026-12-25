@@ -540,6 +540,28 @@ fn demos() -> Vec<(&'static str, Vec<f32>)> {
     ]
 }
 
+/// What a player does with one material, as it sounds in the game.
+fn actions(material: Material) -> [(&'static str, Vec<f32>); 3] {
+    let mut walking = Demo::new("walking");
+    for step in 0..10 {
+        let uneven = 0.02 * walking.random.next();
+        walking.play(step as f32 * STEP_TIME + uneven, Sound::Step(material));
+    }
+    let mut digging = Demo::new("digging");
+    for block in 0..2 {
+        digging.dig(block as f32 * 2.3, 1.5, material);
+    }
+    let mut placing = Demo::new("placing");
+    for block in 0..5 {
+        placing.play(block as f32 * 0.5, Sound::Place(material));
+    }
+    [
+        ("walking", walking.samples),
+        ("digging", digging.samples),
+        ("placing", placing.samples),
+    ]
+}
+
 /// Seconds from one step to the next at full speed.
 const STEP_TIME: f32 = 0.267;
 
@@ -553,6 +575,13 @@ pub fn save(folder: &Path) -> Result<(), Box<dyn Error>> {
     }
     for (name, samples) in demos() {
         std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
+    }
+    for material in Material::ALL {
+        let folder = folder.join(format!("{material:?}").to_lowercase());
+        std::fs::create_dir_all(&folder)?;
+        for (name, samples) in actions(material) {
+            std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
+        }
     }
     Ok(())
 }
