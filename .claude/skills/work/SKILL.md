@@ -55,6 +55,14 @@ When a review and a new issue are both waiting, start the review first.
 
 Never set `agent-review` to success without a reviewer pass for that commit. Never deploy.
 
+## Keep it moving
+
+Whenever an agent reports, look at what is slow: `tools/agent-times.py --since <time>`, and who
+holds the lock (`lsof /tmp/game-heavy.lock`). If times look odd, check whether the Mac slept
+(`pmset -g log`). Fix one clear cause at a time with a small change while other work goes on.
+Never save time by leaving out tests or reviews. Work that does not depend on an open question,
+such as a first picture for the next issue, can start early.
+
 ## Report
 
 Say what merged, what is blocked and why, and what Jake can now run.
