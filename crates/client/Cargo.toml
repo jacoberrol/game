@@ -16,6 +16,7 @@ egui-winit = { version = "0.38.1", default-features = false, features = ["waylan
 futures-util.workspace = true
 game-core.workspace = true
 game-proto.workspace = true
+game-server.workspace = true
 glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
 png.workspace = true
 pollster = "0.4.0"
@@ -30,5 +31,4 @@ wgpu = "30.0.2"
 winit = "0.30.13"
 
 [dev-dependencies]
-game-server.workspace = true
 tokio = { workspace = true, features = ["io-util"] }

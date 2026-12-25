@@ -5,6 +5,13 @@ and trade. Early development, macOS first.
 
 You need [Rust](https://rustup.rs). From anywhere in this folder:
 
+    cargo solo     # play alone, without a server
+
+There, F switches a flying camera on and off, for testing graphics. Fly with W, A, S and D, go
+up with space and down with Shift, and faster with Control. The player stays behind.
+
+Or play with others on a server:
+
     cargo serve    # start a server
     cargo play     # start the game, in another terminal
 

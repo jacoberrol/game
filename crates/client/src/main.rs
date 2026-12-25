@@ -2,6 +2,7 @@
 
 mod camera;
 mod decorations;
+mod flight;
 mod mesh;
 mod network;
 mod overlay;
@@ -10,14 +11,17 @@ mod prediction;
 mod render;
 mod screenshot;
 mod session;
+mod solo;
 mod terrain;
 mod window;
 mod world;
 
+use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use game_server::Config;
 
 /// The game client. Joins a server and opens a window, unless asked for a screenshot.
 #[derive(Parser)]
@@ -31,6 +35,12 @@ struct Args {
         value_parser = network::check_url
     )]
     server: String,
+    /// Play alone in a world of your own, without a server
+    #[arg(long, conflicts_with = "server")]
+    solo: bool,
+    /// Number the solo world is generated from
+    #[arg(long, requires = "solo", default_value_t = Config::default().seed)]
+    seed: u64,
     /// Name that other players see, up to 24 characters
     #[arg(long, default_value = "Player")]
     name: String,
@@ -46,7 +56,7 @@ fn main() -> ExitCode {
     let args = Args::parse();
     let result = match &args.screenshot {
         Some(path) => screenshot::save(path, args.close),
-        None => window::run(args.server, args.name),
+        None => play(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -55,4 +65,13 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn play(args: Args) -> Result<(), Box<dyn Error>> {
+    let server = if args.solo {
+        solo::start(args.seed)?
+    } else {
+        args.server
+    };
+    window::run(server, args.name, args.solo)
 }
