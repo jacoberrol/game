@@ -146,6 +146,7 @@ const IDLE: Input = Input {
     jump: false,
     yaw: 0.0,
     pitch: 0.0,
+    fly: None,
 };
 
 fn walk(yaw: f64) -> Input {
@@ -512,18 +513,6 @@ fn flying_goes_along_a_slope_and_never_through_it() {
             place = fly(place, [way(), way(), way()]);
         }
     }
-
-    // A camera is less exact, and that alone is not inside.
-    let on_slope = world.land([41.3, 24.0, 45.5]).position;
-    let fit = |by_x, by_y| {
-        let near = [on_slope[0] + by_x, on_slope[1] + by_y, on_slope[2]];
-        movement::fit(&world.settings, near, |pos| world.space(pos))
-    };
-    for error in [-2e-4, 2e-4] {
-        let fits = fit(error, -1e-4).unwrap();
-        assert!(!world.is_inside(fits) && (fits[1] - on_slope[1]).abs() < 1e-3);
-    }
-    assert_eq!(fit(0.0, -0.1), None);
 }
 
 /// Compares with walking along the look in tiny steps.

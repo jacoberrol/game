@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use game_core::movement::Input;
+use game_core::movement::{Flight, Input};
 use game_core::position::BlockPos;
 use game_proto::{Craft, TurnDoor};
 use glam::Vec3;
@@ -22,7 +22,6 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::audio::Audio;
 use crate::bar::{Bar, BarFile};
 use crate::camera::Camera;
-use crate::flight::Flight;
 use crate::highlight::Highlight;
 use crate::hud::Hud;
 use crate::icons::Icons;
@@ -45,8 +44,8 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Bytes of new terrain to accept in one frame. More could make the frame late.
 const UPLOAD_LIMIT: u64 = 512 * 1024;
 
-/// Opens the window and runs the game until the window is closed. Only a solo game has
-/// the flying camera, and its world is saved at the end. `bar` is the file that keeps the bar.
+/// Opens the window and runs the game until the window is closed. Players can fly only in a
+/// solo game, and its world is saved at the end. `bar` is the file that keeps the bar.
 pub fn run(
     session: Session,
     solo: Option<Solo>,
@@ -144,7 +143,7 @@ impl ApplicationHandler for App {
                     game.hear(vec![Noise::own(Sound::Choose)]);
                 }
             }
-            // Repeats of a held key would press it again after switching the camera.
+            // Repeats of a held key would press it again after the keys were forgotten.
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let context = game.egui_input.egui_ctx();
@@ -157,18 +156,7 @@ impl ApplicationHandler for App {
                         KeyUse::ClosePage => game.close_page(),
                         KeyUse::FreeMouse => game.release_mouse(),
                         KeyUse::Sound => game.audio.toggle(),
-                        KeyUse::Fly => {
-                            // Before that, the camera is not at the player's eyes yet.
-                            if game.session.game_mut().is_some()
-                                && game.flight.toggle(&game.camera, &mut game.controls)
-                            {
-                                if let Some(game) = game.session.game_mut() {
-                                    game.close_storage();
-                                }
-                                let place = game.camera.position;
-                                game.session.move_to(place, Instant::now());
-                            }
-                        }
+                        KeyUse::Fly => game.controls.toggle_flight(game.solo),
                         KeyUse::SkipTime => {
                             let now = Instant::now();
                             if let Some(world) = game.session.game_mut() {
@@ -216,7 +204,7 @@ struct GameWindow {
     egui_renderer: egui_wgpu::Renderer,
     camera: Camera,
     controls: Controls,
-    flight: Flight,
+    solo: bool,
     time_skip: TimeSkip,
     bar: Bar,
     bar_file: BarFile,
@@ -282,7 +270,7 @@ impl GameWindow {
             egui_input,
             camera: Camera::new(Vec3::ZERO, 0.0, 0.0),
             controls: Controls::default(),
-            flight: Flight::new(solo, Instant::now()),
+            solo,
             time_skip: TimeSkip::new(solo),
             bar,
             bar_file,
@@ -345,11 +333,9 @@ impl GameWindow {
     }
 
     /// Turns the door or opens the storage that the player looks at, or otherwise opens the
-    /// crafting menu. Nothing happens if the player flies or is in no game yet.
+    /// crafting menu. Nothing happens if the player is in no game yet.
     fn open_page(&mut self) {
-        if !self.flight.is_on()
-            && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
-        {
+        if let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons) {
             if self.controls.use_target(game, &self.camera) {
                 return;
             }
@@ -359,11 +345,9 @@ impl GameWindow {
         }
     }
 
-    /// Nothing happens if the player flies or is in no game yet.
+    /// Nothing happens if the player is in no game yet.
     fn open_inventory(&mut self) {
-        if !self.flight.is_on()
-            && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
-        {
+        if let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons) {
             let page = InventoryPage::new(icons, &game.catalog, &game.inventory, &self.bar);
             page::open(
                 &mut self.page,
@@ -385,7 +369,6 @@ impl GameWindow {
     /// Takes in news from the server and moves the player. Returns when to do so again.
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
-            self.flight.go_back(&mut self.camera);
             self.scene.start_world(&self.gpu, &materials);
             if let Some(game) = self.session.game_mut() {
                 let renderer = &mut self.egui_renderer;
@@ -410,15 +393,6 @@ impl GameWindow {
                 }
             }
         }
-        if let Some(moved) = self.session.take_moved(now) {
-            self.flight.finish(moved, &mut self.camera, now);
-        }
-        if let Some(eyes) = self.session.eyes(now)
-            && self.flight.is_ahead(&self.camera, eyes)
-            && !self.session.is_moving()
-        {
-            self.session.move_to(self.camera.position, now);
-        }
         let mut item = None;
         let mut change = Change::Nothing;
         if let Some(game) = self.session.game_mut() {
@@ -441,19 +415,12 @@ impl GameWindow {
         if let Some(look) = self.session.take_first_look() {
             (self.camera.yaw, self.camera.pitch) = (look.yaw as f32, look.pitch as f32);
         }
-        let input = self.flight.input(&self.camera, &self.controls);
-        let hands = if self.flight.is_on() {
-            Hands::default()
-        } else {
-            self.controls.hands(item)
-        };
-        if self.session.tick(now, input, hands) {
+        let input = self.controls.input(&self.camera);
+        if self.session.tick(now, input, self.controls.hands(item)) {
             self.controls.forget_taps();
         }
         if let Some(game) = self.session.game_mut() {
-            let mut noises = game.take_noises();
-            // A player who comes along with the camera falls all the time.
-            noises.retain(|noise| noise.at.is_some() || !self.flight.is_on());
+            let noises = game.take_noises();
             self.hear(noises);
         }
         if self.draw_at.is_some_and(|at| at <= now) {
@@ -493,19 +460,13 @@ impl GameWindow {
         self.frame_rate.add_frame(now);
 
         let mut status = vec![format!("{:.0} frames/s", self.frame_rate.per_second)];
-        let eyes = self.session.eyes(now);
-        if let Some(eyes) = eyes {
-            if let Some(game) = self.session.game_mut() {
-                let (camera, controls) = (&mut self.camera, &self.controls);
-                let fly = |eyes, way| game.fly(eyes, way);
-                (self.flight).move_camera(camera, controls, eyes, now, fly);
-            }
-            let [x, y, z] = self.camera.position.to_array();
+        if let Some(eyes) = self.session.eyes(now) {
+            self.camera.position = eyes;
+            let [x, y, z] = eyes.to_array();
             status.push(format!("x {x:.1}  y {y:.1}  z {z:.1}"));
-            if self.flight.is_on() {
-                status.push("Flying: press F to go on from here".to_owned());
+            if self.controls.flying {
+                status.push("Flying: press F to stop".to_owned());
             }
-            status.extend(self.flight.notice(now));
         }
         status.extend(self.audio.status());
         let digging = self.session.digging(now);
@@ -525,14 +486,7 @@ impl GameWindow {
                 names.extend(Name::above(&player, name, &self.camera, &game.terrain));
                 players.push(player);
             }
-            if let (Some(eyes), Some(look)) = (eyes, game.own_look()) {
-                let feet = eyes - Vec3::Y * game.movement.eye_height() as f32;
-                let in_air = game.is_in_air(feet);
-                let feet = game.on_slope(feet);
-                players.extend(self.flight.body(look, feet, in_air, now));
-            }
-            if let (false, Some(icons)) = (self.flight.is_on() || self.page.is_some(), &self.icons)
-            {
+            if let (false, Some(icons)) = (self.page.is_some(), &self.icons) {
                 let eye = self.camera.position.as_dvec3();
                 let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());
                 let target = game.target(eye, yaw, pitch).map(|target| target.block);
@@ -654,7 +608,9 @@ const SWIPE: f64 = 30.0;
 #[derive(Default)]
 pub struct Controls {
     pub captured: bool,
-    pub held: HashSet<KeyCode>,
+    /// Stays on until the player ends it, also while a page is open.
+    flying: bool,
+    held: HashSet<KeyCode>,
     /// Keys pressed since the last tick, so that a short press between two ticks counts.
     tapped: HashSet<KeyCode>,
     digging: bool,
@@ -674,7 +630,22 @@ pub struct Controls {
 impl Controls {
     /// Gives the mouse back, and forgets the pressed keys.
     pub fn release(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            flying: self.flying,
+            ..Self::default()
+        };
+    }
+
+    /// Starts or stops to fly, which only a `solo` game allows. Keys must be pressed again to
+    /// count.
+    fn toggle_flight(&mut self, solo: bool) {
+        if solo && self.captured {
+            *self = Self {
+                captured: true,
+                flying: !self.flying,
+                ..Self::default()
+            };
+        }
     }
 
     /// Turns the door or opens the storage that the camera looks at in the next tick. Returns
@@ -706,14 +677,6 @@ impl Controls {
             }
             Some(Page::Inventory(_)) | None => {}
         }
-    }
-
-    /// Forgets the pressed keys and keeps the mouse.
-    pub fn release_keys(&mut self) {
-        *self = Self {
-            captured: self.captured,
-            ..Self::default()
-        };
     }
 
     /// Presses since the last tick no longer count.
@@ -770,12 +733,19 @@ impl Controls {
     pub fn input(&self, camera: &Camera) -> Input {
         let pressed = |key| self.held.contains(&key) || self.tapped.contains(&key);
         let axis = |positive, negative| f64::from(pressed(positive)) - f64::from(pressed(negative));
+        let either = |keys: [KeyCode; 2]| keys.into_iter().any(pressed);
+        let down = either([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let flight = Flight {
+            up: f64::from(pressed(KeyCode::Space)) - f64::from(down),
+            fast: either([KeyCode::ControlLeft, KeyCode::ControlRight]),
+        };
         Input {
             right: axis(KeyCode::KeyD, KeyCode::KeyA),
             forward: axis(KeyCode::KeyW, KeyCode::KeyS),
             jump: pressed(KeyCode::Space),
             yaw: camera.yaw.into(),
             pitch: camera.pitch.into(),
+            fly: self.flying.then_some(flight),
         }
     }
 }
@@ -923,6 +893,46 @@ mod tests {
     }
 
     #[test]
+    fn a_flight_goes_on_until_it_is_ended_and_never_starts_on_a_shared_server() {
+        let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let mut controls = Controls {
+            captured: true,
+            ..Controls::default()
+        };
+        controls.key(KeyCode::KeyW, true);
+        let walking = controls.input(&camera);
+        controls.toggle_flight(false);
+        assert_eq!(controls.input(&camera), walking);
+
+        controls.toggle_flight(true);
+        let stays = Input {
+            fly: Some(Flight::default()),
+            ..Input::default()
+        };
+        // The keys from before no longer count.
+        assert_eq!(controls.input(&camera), stays);
+        for (key, up, fast) in [
+            (KeyCode::Space, 1.0, false),
+            (KeyCode::ShiftLeft, -1.0, false),
+            (KeyCode::ControlRight, 0.0, true),
+        ] {
+            controls.key(key, true);
+            let input = controls.input(&camera);
+            assert_eq!(input.fly, Some(Flight { up, fast }), "{key:?}");
+            // As when a page opens.
+            controls.release();
+            assert_eq!(controls.input(&camera), stays);
+            controls.toggle_flight(true);
+            assert_eq!(controls.input(&camera), stays, "the page has the keys");
+            controls.captured = true;
+        }
+
+        controls.toggle_flight(true);
+        assert_eq!(controls.input(&camera), Input::default());
+        assert!(controls.captured);
+    }
+
+    #[test]
     fn a_choice_in_the_menu_is_made_once_and_also_after_closing_it() {
         let craft = Craft {
             recipe: 2,
@@ -970,9 +980,6 @@ mod tests {
         controls.mouse(MouseButton::Left, true);
         controls.mouse(MouseButton::Left, false);
         assert_eq!(controls.hands(Some(3)), digs);
-        controls.release_keys();
-        assert!(controls.captured);
-        assert_eq!(controls.hands(Some(3)), Hands::default());
     }
 
     #[test]

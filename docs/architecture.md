@@ -209,13 +209,9 @@ Catalog changes take effect when the server restarts.
 - The block and the inventory change in the same step. If the items do not fit, the block stays.
 - A changed block goes to every player who has its column. Whoever gets the column later gets it
   with the change. Changes that wait for a player hold only the newest state of each block.
-- **In a solo game, the player can ask to be moved** to any place at once. The server decides: the
-  place must be in the world or at most 512 blocks high, on loaded land, and not inside a block.
-  Being in a block by less than a thousandth is rounding, and the server undoes it. A moved player
-  stands still until their next input or for half a second, so that the client can predict the
-  fall. They start digging again and are saved there like anywhere else. Only `Config::solo` allows
-  this, and only the client sets it, for the server it runs itself. A shared server ignores such
-  requests.
+- **In a solo game, players can fly.** An input says so, and the server moves the player with it like
+  with any other, so building, land and saving work as on foot. Only `Config::solo` allows this, and
+  only the client sets it, for the server it runs itself. On a shared server, such an input walks.
 - The server checks every action: reach, speed, inventory. Later also plot permission.
 - Machines and upkeep run on a slow timer, not every tick.
 
@@ -306,9 +302,8 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 - `StorageContents` always holds everything in a storage. Whoever has it open gets it after
   opening and after each change by anyone. If an input to open one is handled and nothing came, it
   was not opened.
-- `MoveTo` asks to move the player in a solo game, and `MoveAnswer` says where they are now or why
-  they stay. It is a message of its own, because inputs can be skipped. After a move, all inputs
-  sent before it count as handled. The answer comes before the first position at the new place.
+- An input with `Flight` flies, which only the server of a solo game allows. A flying player whose
+  inputs stop stays in the air.
 - A client message can be at most 64 KiB and a server message at most 4 MiB. Larger ones are
   rejected before they are buffered.
 - The server closes a connection that breaks the protocol and gives a short reason. Other
@@ -503,22 +498,12 @@ back once the player stops. They see no land: someone who gets nowhere jumps, an
 another way. Someone who loses the connection joins again in the same place. Someone who is
 trapped for a minute joins again at spawn with a new name, such as "Fern 2".
 
-F switches a flying camera on and off, only in a solo game. It takes as much room as a player and
-slides along solid blocks: `movement::fly` in `crates/core` uses the same box as walking. The
-client alone moves the camera. Land that is not loaded stops it too, also above the world.
-
-Land loads around the player, not the camera. So whenever the camera is more than 16 blocks ahead,
-the client asks the server to move the player to it, and the flight goes on meanwhile. The player
-falls from there until the next move. That is not heard, and their body is no longer drawn.
-
-The second F asks the server to [move the player](#server) so that their eyes are at the camera.
-Until the answer, the camera stays there and the player does nothing. Then the player goes on from
-the new place and looks where the camera did. If the server refuses, the client itself lacks the
-land there, or no answer comes within 2 seconds, the view goes back to the player and their old
-look direction, and the status in the corner says why for 3 seconds. An answer that comes later
-than that does not undo the move: the server has moved the player, and its next position update
-takes the view there. A new connection also ends the
-flight at the player.
+F starts and stops flying, only in a solo game. `movement::step` in `crates/core` moves a flying
+player too, with the same box as on foot, and the client predicts it in the same way. So hands,
+pages and sounds need nothing of their own. Flying itself is silent. An open page stops the player
+in the air, and the flight goes on after it. Where the land has not arrived, the player waits, also
+above the world. When the flight ends, the player falls from there. Who leaves while flying starts
+to fall at the same place when they come back.
 
 T goes on to the next sunrise, midday, sunset or midnight of the date in the world, only in a solo
 game. The client adds the part of a day that was skipped to each clock from its server, which does

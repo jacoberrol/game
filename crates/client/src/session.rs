@@ -2,40 +2,34 @@
 //! window shows. Makes no graphics calls.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use game_core::block::BlockState;
 use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::{Inventory, InventoryError};
-use game_core::movement::{self, Input, Player, Settings, Spaces};
+use game_core::movement::{self, Input, Settings, Spaces};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
 use game_proto::{
-    BlockPosition, CloseStorage, Craft, MoveItems, MoveTo, Place, TurnDoor, Vector, client_message,
+    BlockPosition, CloseStorage, Craft, Flight, MoveItems, Place, TurnDoor, client_message,
 };
 use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
 
 use crate::figure::Figure;
-use crate::network::{self, EVENT_QUEUE, Event, Joined, LAND_MISSING, Problem, Update};
+use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
 use crate::noise::{self, Noise, Noises};
 use crate::notices::{Notices, Refusal};
-use crate::people::{Look, PEOPLE};
+use crate::people::PEOPLE;
 use crate::players::Players;
 use crate::pose::{is_in_air, on_slope};
 use crate::prediction::{Clock, Prediction};
 use crate::server_clock::ServerClock;
 use crate::terrain::{Terrain, VIEW_DISTANCE};
 use crate::world::Material;
-
-/// How long to wait for the server to move the player.
-const MOVE_LIMIT: Duration = Duration::from_secs(2);
-
-/// Whether the player was moved, or why not.
-pub type MoveResult = Result<(), &'static str>;
 
 pub struct Session {
     url: String,
@@ -64,8 +58,6 @@ enum Status {
 }
 
 pub struct Game {
-    /// The player's own ID.
-    pub player_id: u32,
     pub terrain: Terrain,
     pub movement: Settings,
     spaces: Spaces,
@@ -91,11 +83,6 @@ pub struct Game {
     others: Players,
     names: HashMap<u32, String>,
     outbound: UnboundedSender<client_message::Message>,
-    /// The request to move that the server has not answered. Until then, the player does nothing.
-    moving: Option<Moving>,
-    /// How the last request ended, until it is taken.
-    moved: Option<MoveResult>,
-    last_move: u64,
     /// How far off the prediction was at each update, in blocks.
     #[cfg(test)]
     corrections: Vec<f64>,
@@ -134,11 +121,6 @@ struct Digging {
     block: BlockPos,
     /// The number of the first input that dug it.
     first: u64,
-}
-
-struct Moving {
-    id: u64,
-    since: Instant,
 }
 
 /// Something to tell the player about the connection.
@@ -203,10 +185,6 @@ impl Session {
                         // It was about the game before.
                         newest_update = None;
                     }
-                    if matches!(event, Event::MoveAnswer { result: Ok(_), .. }) {
-                        // It was about the place before.
-                        newest_update = None;
-                    }
                     new_materials = self.handle(event).or(new_materials);
                 }
             }
@@ -265,30 +243,6 @@ impl Session {
             }
         }
         due > 0
-    }
-
-    /// Asks the server to put the player where their eyes are at `eyes`. Until
-    /// [`take_moved`](Self::take_moved) says how that ended, the player does nothing.
-    pub fn move_to(&mut self, eyes: Vec3, now: Instant) {
-        let playing = matches!(self.status, Status::Playing);
-        if let Some(game) = &mut self.game {
-            game.move_to(playing, eyes, now);
-        }
-    }
-
-    /// Whether the server has not answered the last [`move_to`](Self::move_to).
-    pub fn is_moving(&self) -> bool {
-        (self.game.as_ref()).is_some_and(|game| game.moving.is_some())
-    }
-
-    /// How the last [`move_to`](Self::move_to) ended, once.
-    pub fn take_moved(&mut self, now: Instant) -> Option<MoveResult> {
-        let game = self.game.as_mut()?;
-        let late = |moving: &mut Moving| now.saturating_duration_since(moving.since) >= MOVE_LIMIT;
-        if game.moving.take_if(late).is_some() {
-            game.moved = Some(Err("no answer"));
-        }
-        game.moved.take()
     }
 
     /// Where the player's eyes are, or `None` before the first game.
@@ -350,7 +304,6 @@ impl Game {
     fn new(joined: Joined) -> (Self, Vec<Material>) {
         let world = joined.world;
         let game = Self {
-            player_id: joined.player_id,
             terrain: Terrain::new(world.looks, VIEW_DISTANCE),
             movement: world.movement,
             spaces: world.spaces,
@@ -369,9 +322,6 @@ impl Game {
             others: Players::default(),
             names: HashMap::new(),
             outbound: joined.outbound,
-            moving: None,
-            moved: None,
-            last_move: 0,
             #[cfg(test)]
             corrections: Vec::new(),
         };
@@ -418,57 +368,8 @@ impl Game {
                 // While it is being opened again, this is about the time before.
                 (self.storage).take_if(|open| open.block == block && open.contents.is_some());
             }
-            Event::MoveAnswer { id, result } => {
-                // Later than the limit, positions from the server put it right.
-                if self.moving.take_if(|moving| moving.id == id).is_some() {
-                    if let Ok(position) = result {
-                        let body = Player {
-                            position,
-                            velocity: [0.0; 3],
-                            on_ground: false,
-                        };
-                        self.prediction.place(body, Instant::now());
-                    }
-                    self.moved = Some(result.map(drop));
-                }
-            }
             // Handled by the session.
             Event::Positions(_) | Event::Joined(_) | Event::Disconnected { .. } => {}
-        }
-    }
-
-    fn move_to(&mut self, playing: bool, eyes: Vec3, now: Instant) {
-        if !playing {
-            self.moved = Some(Err("not connected"));
-            return;
-        }
-        if !self.terrain.has_land_around(eyes) {
-            self.moved = Some(Err(LAND_MISSING));
-            return;
-        }
-        self.last_move += 1;
-        let id = self.last_move;
-        self.moving = Some(Moving { id, since: now });
-        let DVec3 { x, y, z } = eyes.as_dvec3() - DVec3::Y * self.movement.eye_height();
-        let position = Some(Vector { x, y, z });
-        // If the connection is gone, an event says so soon.
-        let _ = (self.outbound).send(client_message::Message::MoveTo(MoveTo { id, position }));
-    }
-
-    /// Where the eyes of someone get who flies from `eyes` along a way. Solid blocks stop them as
-    /// they do on foot, and so does land that is not here yet, which would look like nothing.
-    pub fn fly(&self, eyes: Vec3, way: Vec3) -> Vec3 {
-        let space = |pos| (self.spaces).space(pos, |pos| self.terrain.block(pos));
-        let height = DVec3::Y * self.movement.eye_height();
-        let feet = (eyes.as_dvec3() - height).to_array();
-        // The camera is not exact, and could touch a wall that it slides along.
-        let feet = movement::fit(&self.movement, feet, space).unwrap_or(feet);
-        let feet = movement::fly(&self.movement, feet, way.as_dvec3().to_array(), space);
-        let there = (DVec3::from(feet) + height).as_vec3();
-        if self.terrain.has_land_around(there) {
-            there
-        } else {
-            eyes
         }
     }
 
@@ -621,7 +522,7 @@ impl Game {
     fn tick(&mut self, playing: bool, input: Input, hands: Hands) {
         let position = DVec3::from(self.prediction.body().position).as_vec3();
         // Missing land would stop the player here and not on the server, so wait for it.
-        if !playing || self.moving.is_some() || !self.terrain.has_land_around(position) {
+        if !playing || !self.terrain.has_land_around(position) {
             self.prediction.rest();
             self.digging = None;
             return;
@@ -663,6 +564,7 @@ impl Game {
             yaw: input.yaw,
             pitch: input.pitch,
             action,
+            fly: (input.fly).map(|movement::Flight { up, fast }| Flight { up, fast }),
         }));
     }
 
@@ -717,21 +619,11 @@ impl Game {
         })
     }
 
-    /// The player's own look, once the name is known.
-    pub fn own_look(&self) -> Option<Look> {
-        PEOPLE.look(self.player_id, &self.names)
-    }
-
     /// Where to draw a player with their feet here.
-    pub fn on_slope(&self, feet: Vec3) -> Vec3 {
+    fn on_slope(&self, feet: Vec3) -> Vec3 {
         on_slope(feet, |pos| {
             (self.spaces).space(pos, |pos| self.terrain.block(pos))
         })
-    }
-
-    /// Whether there is no ground close under a player's feet.
-    pub fn is_in_air(&self, feet: Vec3) -> bool {
-        is_in_air(feet, |pos| self.spaces.is_solid(self.terrain.block(pos)))
     }
 }
 
@@ -962,7 +854,7 @@ mod tests {
                     forward: 1.0,
                     jump: turn % 2 == 1,
                     yaw: 0.4 + f64::from(turn / 2) * std::f64::consts::FRAC_PI_2,
-                    pitch: 0.0,
+                    ..Input::default()
                 };
                 walk.go(session, input, Duration::from_millis(500)).await;
             }
@@ -1818,35 +1710,6 @@ mod tests {
         (solo, session)
     }
 
-    /// The highest solid block some blocks to the east of the player, and where the eyes of
-    /// someone standing on it are.
-    fn top_to_the_east(session: &Session, blocks: i32) -> (BlockPos, Vec3) {
-        let game = session.game.as_ref().unwrap();
-        let [x, _, z] = (game.prediction.body().position).map(|value| value.floor() as i32);
-        let column = (0..WORLD_HEIGHT as i32).rev();
-        let top = column
-            .map(|y| BlockPos::new(x + blocks, y, z).unwrap())
-            .find(|&pos| game.spaces.is_solid(game.terrain.block(pos)))
-            .unwrap();
-        let [x, y, z] = [top.x(), top.y(), top.z()].map(f64::from);
-        let eye = game.movement.eye([x + 0.5, y + 1.0, z + 0.5]);
-        (top, DVec3::from(eye).as_vec3())
-    }
-
-    /// Plays until the last move has ended.
-    async fn wait_for_move(session: &mut Session, input: Input, hands: Hands) -> MoveResult {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            session.receive();
-            if let Some(moved) = session.take_moved(Instant::now()) {
-                return moved;
-            }
-            session.tick(Instant::now(), input, hands);
-            assert!(Instant::now() < deadline, "the move never ended");
-            sleep(Duration::from_millis(5)).await;
-        }
-    }
-
     const DIG: Hands = Hands {
         dig: true,
         place: None,
@@ -1856,317 +1719,43 @@ mod tests {
     };
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_flight_is_stopped_by_blocks_and_land_that_is_not_here_until_it_is() {
+    async fn a_flight_needs_no_corrections_and_waits_for_land() {
         let (_solo, mut session) = join_solo().await;
         let start = session.eyes(Instant::now()).unwrap();
-        let game = session.game.as_ref().unwrap();
-        let down = game.fly(start, Vec3::NEG_Y * 3.0);
-        assert!(down.distance(start) < 0.001, "{down} is not {start}");
-
-        let mut place = start.with_y(150.0);
-        let (camera, controls) = (Camera::new(place, 0.0, 0.0), &mut Controls::default());
-        controls.captured = true;
-        let mut flight = crate::flight::Flight::new(true, Instant::now());
-        flight.toggle(&camera, controls);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        // Much farther than land is loaded around the player at first.
-        while place.x < start.x + 400.0 {
-            session.receive();
-            session.take_moved(Instant::now());
-            let eyes = session.eyes(Instant::now()).unwrap();
-            let game = session.game.as_ref().unwrap();
-            assert_eq!(game.fly(place, Vec3::X * 500.0), place, "no land there");
-            place = game.fly(place, Vec3::X * 0.8);
-            assert!(game.terrain.has_land_around(place));
-            let camera = Camera::new(place, 0.0, 0.0);
-            if flight.is_ahead(&camera, eyes) && !session.is_moving() {
-                session.move_to(place, Instant::now());
-            }
-            session.tick(Instant::now(), Input::default(), Hands::default());
-            assert!(Instant::now() < deadline, "stopped at {place}");
-            sleep(Duration::from_millis(10)).await;
-        }
-        session.move_to(place, Instant::now());
-        let ended = wait_for_move(&mut session, Input::default(), Hands::default()).await;
-        assert_eq!(ended, Ok(()));
-        assert!(session.eyes(Instant::now()).unwrap().distance(place) < 0.5);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_player_is_moved_without_a_jump_back_and_can_dig_at_once() {
-        let (_solo, mut session) = join_solo().await;
-        let down = Input {
-            pitch: -1.5,
+        let fly = |forward, up| Input {
+            forward,
+            yaw: std::f64::consts::FRAC_PI_2,
+            fly: Some(movement::Flight { up, fast: true }),
             ..Input::default()
         };
-        let walking = Input {
-            forward: 1.0,
-            ..down
-        };
-        // The second is so near that a correction would be blended.
-        for blocks in [40, 2] {
-            let (_, eyes) = top_to_the_east(&session, blocks);
-            let last_number = session.game.as_ref().unwrap().prediction.last_number();
-            session.move_to(eyes, Instant::now());
-            // Nothing that the player does counts until the answer.
-            assert_eq!(wait_for_move(&mut session, walking, DIG).await, Ok(()));
-            let game = session.game.as_mut().unwrap();
-            assert_eq!(game.prediction.last_number(), last_number);
-            assert!(game.digging.is_none());
-            game.corrections.clear();
+        session.game_mut().unwrap().take_noises();
+        let mut flight = Walk::default();
+        (flight.go(&mut session, fly(0.0, 1.0), Duration::from_secs(2))).await;
 
-            let there = session.eyes(Instant::now()).unwrap();
-            assert!(there.distance(eyes) < 0.001, "{there} is not {eyes}");
-            // The ground, or a plant on it.
-            let game = session.game.as_ref().unwrap();
-            let target = game.target(there.as_dvec3(), down.yaw, down.pitch);
-            let below = target.unwrap().block;
-            let seconds = f64::from(game.dig_steps(below).unwrap()) * 0.05;
-            let start = Instant::now();
-            let gone = |session: &Session| {
-                session.game.as_ref().unwrap().terrain.block(below) == Some(AIR)
-            };
-            let half = |session: &Session| {
-                let digging = session.digging(Instant::now());
-                digging.is_some_and(|(block, part)| block == below && part > 0.5)
-            };
-            hold(&mut session, down, DIG, half).await;
-            // The prediction was right from the start.
-            let corrections = &session.game.as_ref().unwrap().corrections;
-            assert!(corrections.len() > 1);
-            assert!(
-                corrections.iter().all(|&far| far < 0.001),
-                "{corrections:?}"
-            );
-            hold(&mut session, down, DIG, gone).await;
-            let time = start.elapsed().as_secs_f64();
-            assert!((seconds - 0.1..seconds + 0.6).contains(&time), "{time}");
-
-            Walk::settle(&mut session).await;
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_player_moved_into_the_air_falls_exactly_as_predicted() {
-        let (_solo, mut session) = join_solo().await;
-        let (_, on_top) = top_to_the_east(&session, 40);
-        let input = Input {
-            forward: 1.0,
-            yaw: 0.4,
-            ..Input::default()
-        };
-        // Whether the server ever let the player fall too early depended on the moment.
-        for round in 0..12 {
-            session.move_to(on_top + Vec3::Y * 20.0, Instant::now());
-            let moved = wait_for_move(&mut session, input, Hands::default()).await;
-            assert_eq!(moved, Ok(()));
-
-            let mut walk = Walk::default();
-            (walk.go(&mut session, input, Duration::from_millis(400))).await;
-
-            assert!(walk.ticks_in_air > 5, "{walk:?}");
-            assert!(walk.corrections.len() > 2, "{walk:?}");
-            assert_eq!(walk.largest_correction(), 0.0, "{round}: {walk:?}");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_move_is_silent_but_a_fall_after_it_is_not() {
-        let (_solo, mut session) = join_solo().await;
-        let (_, on_top) = top_to_the_east(&session, 40);
-        let walking = Input {
-            forward: 1.0,
-            ..Input::default()
-        };
-        let mut heard = Vec::new();
-        for (height, input) in [
-            (0.0, Input::default()),
-            (0.0, walking),
-            (8.0, Input::default()),
-        ] {
-            let game = session.game_mut().unwrap();
-            game.take_noises();
-            session.move_to(on_top + Vec3::Y * height, Instant::now());
-            let moved = wait_for_move(&mut session, input, Hands::default()).await;
-            assert_eq!(moved, Ok(()));
-            // Moving away while walking makes no step either.
-            assert_eq!(session.game_mut().unwrap().take_noises(), []);
-            Walk::settle(&mut session).await;
-            heard.push(session.game_mut().unwrap().take_noises());
-        }
-        assert_eq!(heard[..2], [vec![], vec![]]);
-        assert!(
-            matches!(
-                heard[2][..],
-                [Noise {
-                    sound: Sound::Land,
-                    ..
-                }]
-            ),
-            "{heard:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_player_who_did_not_fly_anywhere_is_not_inside_the_ground() {
-        let (_solo, mut session) = join_solo().await;
-        let eyes = session.eyes(Instant::now()).unwrap();
-
-        session.move_to(eyes, Instant::now());
-
-        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
-        assert_eq!(moved, Ok(()));
-        assert!(session.eyes(Instant::now()).unwrap().distance(eyes) < 0.001);
-        Walk::settle(&mut session).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_player_who_cannot_be_moved_stays_and_learns_why() {
-        let (_solo, mut session) = join_solo().await;
-        let before = session.eyes(Instant::now()).unwrap();
-        let (_, on_top) = top_to_the_east(&session, 40);
-        let far = before + Vec3::X * 300.0;
-        for (eyes, reason) in [
-            (on_top - Vec3::Y * 3.0, "inside a block"),
-            (on_top.with_y(-3.0), "outside the world"),
-            (on_top.with_y(5000.0), "outside the world"),
-            (on_top.with_x(-500.0), "outside the world"),
-            (far, "the land there is not loaded"),
-        ] {
-            session.move_to(eyes, Instant::now());
-            let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
-            assert_eq!(moved, Err(reason), "{eyes}");
-            assert_eq!(session.take_moved(Instant::now()), None);
-            assert_eq!(session.eyes(Instant::now()).unwrap(), before);
-        }
-
-        // The server has this land, and the client does not. It is not next to the player's.
-        let (_, on_top) = top_to_the_east(&session, 100);
-        let terrain = &mut session.game.as_mut().unwrap().terrain;
-        let column = (on_top.with_y(0.0) / CHUNK_SIZE as f32).floor().as_ivec3();
-        terrain.remove(glam::IVec2::new(column.x, column.z));
-        session.move_to(on_top, Instant::now());
-        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
-        assert_eq!(moved, Err("the land there is not loaded"));
-
-        let mut walk = Walk::default();
-        let input = Input {
-            forward: 1.0,
-            jump: true,
-            ..Input::default()
-        };
-        walk.go(&mut session, input, Duration::from_millis(500))
-            .await;
-        assert!(walk.largest_correction() < 0.001, "{walk:?}");
-        assert_ne!(session.eyes(Instant::now()).unwrap(), before);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_player_who_gets_no_answer_goes_on() {
-        // A shared server never answers.
-        let mut session = join(start_server().await, "waiter");
-        play_until(&mut session, "land", can_walk).await;
-        Walk::settle(&mut session).await;
-        let before = session.eyes(Instant::now()).unwrap();
-        let (_, eyes) = top_to_the_east(&session, 40);
-        let start = Instant::now();
-
-        session.move_to(eyes, start);
-
-        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
-        assert_eq!(moved, Err("no answer"));
-        let waited = start.elapsed().as_secs_f64();
-        assert!((1.9..3.0).contains(&waited), "{waited}");
-        assert_eq!(session.eyes(Instant::now()).unwrap(), before);
-
-        // An answer that comes even later is not taken for one to the next request.
-        session.move_to(eyes, Instant::now());
+        // The server hears nothing for longer than it lets a player on foot wait.
         let game = session.game.as_mut().unwrap();
-        game.receive(Event::MoveAnswer {
-            id: 1,
-            result: Ok([1.0, 2.0, 3.0]),
-        });
-        assert_eq!(session.take_moved(Instant::now()), None);
-        assert_eq!(session.eyes(Instant::now()).unwrap(), before);
-        let moved = wait_for_move(&mut session, Input::default(), Hands::default()).await;
-        assert_eq!(moved, Err("no answer"));
-        let forward = Input {
-            forward: 1.0,
-            jump: true,
-            ..Input::default()
-        };
-        (Walk::default().go(&mut session, forward, Duration::from_millis(500))).await;
-        assert_ne!(session.eyes(Instant::now()).unwrap(), before);
-    }
+        let position = DVec3::from(game.prediction.body().position).as_vec3();
+        let column = (position / CHUNK_SIZE as f32).floor().as_ivec3();
+        let column = glam::IVec2::new(column.x, column.z);
+        let chunks = (0..WORLD_HEIGHT / CHUNK_SIZE).map(|_| Chunk::filled(AIR));
+        let chunks: Vec<_> = chunks.collect();
+        game.terrain.remove(column);
+        let number = game.prediction.last_number();
+        (flight.go(&mut session, fly(1.0, 0.0), Duration::from_secs(1))).await;
+        let game = session.game.as_mut().unwrap();
+        assert_eq!(game.prediction.last_number(), number);
+        game.terrain.insert(column, chunks);
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn positions_from_before_a_move_do_not_undo_it() {
-        let (address, _) = start_fake_server(land(), None).await;
-        let mut session = join(address, "flyer");
-        play_until(&mut session, "land", can_walk).await;
-        let (events, queue) = tokio::sync::mpsc::channel(EVENT_QUEUE);
-        session.events = queue;
-        let body = *session.game.as_ref().unwrap().prediction.body();
-        session.move_to(Vec3::new(5.0, 50.0, 5.0), Instant::now());
-
-        // Both arrive before the next frame.
-        let update = Update {
-            received: Instant::now(),
-            last_input: 0,
-            body,
-            others: Vec::new(),
-            clock: None,
-        };
-        let there = [5.0, 48.0, 5.0];
-        let answer = Event::MoveAnswer {
-            id: 1,
-            result: Ok(there),
-        };
-        assert!(events.try_send(Event::Positions(update)).is_ok());
-        assert!(events.try_send(answer).is_ok());
-        session.receive();
-
-        assert_eq!(session.take_moved(Instant::now()), Some(Ok(())));
-        let game = session.game.as_ref().unwrap();
-        assert_eq!(game.prediction.body().position, there);
-        assert_eq!(game.prediction.body().velocity, [0.0; 3]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_connection_drops_a_waiting_move() {
-        let server = start_server().await;
-        let (listener, address) = listen().await;
-        let relay = start_relay(listener, server, Duration::ZERO);
-        let mut session = join(address, "loser");
-        play_until(&mut session, "land", can_walk).await;
-        let eyes = session.eyes(Instant::now()).unwrap();
-        // The limit never ends this one.
-        session.move_to(eyes, Instant::now() + Duration::from_secs(3600));
-
-        relay.abort();
-        let lost = |session: &Session| title(session) == "Connection lost";
-        play_until(&mut session, "losing the connection", lost).await;
-        let listener = TcpListener::bind(address).await.unwrap();
-        start_relay(listener, server, Duration::ZERO);
-        play_until(&mut session, "joining again", can_walk).await;
-
-        assert_eq!(session.take_moved(Instant::now()), None);
-        let number = |session: &Session| session.game.as_ref().unwrap().prediction.last_number();
-        play_until(&mut session, "inputs", |session| number(session) > 0).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn nobody_is_moved_without_a_connection() {
-        let pong = server_message::Message::Pong(Pong { id: 1 });
-        let (address, _) = start_fake_server([land(), vec![pong]].concat(), None).await;
-        let mut session = join(address, "loser");
-        let lost = |session: &Session| title(session) == "Connection lost";
-        play_until(&mut session, "losing the connection", lost).await;
-
-        session.move_to(Vec3::new(5.0, 50.0, 5.0), Instant::now());
-
-        let moved = session.take_moved(Instant::now());
-        assert_eq!(moved, Some(Err("not connected")));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while session.eyes(Instant::now()).unwrap().x < start.x + 100.0 {
+            assert!(Instant::now() < deadline, "{flight:?}");
+            (flight.go(&mut session, fly(1.0, 0.0), Duration::from_millis(500))).await;
+        }
+        // Down to the ground, and against it.
+        (flight.go(&mut session, fly(1.0, -1.0), Duration::from_secs(4))).await;
+        assert!(flight.corrections.len() > 40);
+        assert_eq!(flight.largest_correction(), 0.0, "{flight:?}");
+        assert_eq!(session.game_mut().unwrap().take_noises(), []);
     }
 
     /// A server that saves the world, and what stops it and waits until it is saved.
