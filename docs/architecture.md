@@ -70,9 +70,11 @@ inputs = { ore = 1, coal = 1 }
   block without `dig` cannot be dug, and one without `gives` leaves nothing.
 - **`tool = { speed = 3.0 }`** makes digging faster for whoever carries the item.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
-  - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick` or
-    `glass`. `leaves` also makes one soft surface around leaves that touch, `plant` a small
-    plant, and `glass` a frame with holes.
+  - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick`,
+    `glass`, `tiles`, `cloth`, `plates`, `lamp` or `chest`. `leaves` also makes one soft surface
+    around leaves that touch, `plant` a small plant, and `glass` a frame with holes. On top,
+    `tiles` point to an open edge, where the roof goes down. The panes of a `lamp` stay bright in
+    the dark, but light nothing else. A `chest` has its lock on the south side.
   - `colors`: up to 3. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
   - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
   - `lumps`: how many stick out of each side, and their color, as for coal and ore.

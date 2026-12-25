@@ -123,6 +123,16 @@ pub enum Pattern {
     /// A frame with holes to see through: the glare and the frame. The third color is not
     /// used.
     Glass = 9,
+    /// Rows of round tiles in two colors, and a third for a few of them.
+    Tiles = 10,
+    /// Stripes in two colors, and the stitches along the outer edges.
+    Cloth = 11,
+    /// A smooth metal plate with rivets: the plate, its sheen and rivets, and its dark parts.
+    Plates = 12,
+    /// A frame around panes that shine: the frame, the light, and the light at the edges.
+    Lamp = 13,
+    /// Two colors of boards with a lid, and the lock on the south side.
+    Chest = 14,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

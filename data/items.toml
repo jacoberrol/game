@@ -247,6 +247,10 @@ category = "building"
 texture = "roof_tile"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { roof_tile = 1 } }
+[item.block.look]
+pattern = "tiles"
+colors = ["#c96f4e", "#dc8a62", "#a4543f"]
+rounding = 0.08
 
 [[item]]
 id = "cloth_block"
@@ -255,6 +259,10 @@ category = "building"
 texture = "cloth_block"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { cloth_block = 1 } }
+[item.block.look]
+pattern = "cloth"
+colors = ["#7697b0", "#f4e6cb", "#c4685a"]
+rounding = 0.2
 
 [[item]]
 id = "metal_block"
@@ -263,15 +271,23 @@ category = "building"
 texture = "metal_block"
 block.solid = true
 block.dig = { seconds = 1.0, gives = { metal_block = 1 } }
+[item.block.look]
+pattern = "plates"
+colors = ["#87898f", "#bdbcb6", "#62646e"]
+rounding = 0.07
 
 [[item]]
 id = "lantern"
 name = "Lantern"
 category = "lighting"
 texture = "lantern"
+light = 12
 block.solid = true
 block.dig = { seconds = 0.5, gives = { lantern = 1 } }
-light = 12
+[item.block.look]
+pattern = "lamp"
+colors = ["#54484c", "#ffd37a", "#f0a04c"]
+rounding = 0.1
 
 [[item]]
 id = "door"
@@ -297,6 +313,12 @@ id = "storage"
 name = "Storage"
 category = "machines"
 texture = "storage"
+block.solid = true
+block.dig = { seconds = 1.0, gives = { storage = 1 } }
+[item.block.look]
+pattern = "chest"
+colors = ["#b47d50", "#c99463", "#e6b95c"]
+rounding = 0.07
 
 [[item]]
 id = "extractor"

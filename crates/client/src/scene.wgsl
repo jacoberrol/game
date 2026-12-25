@@ -20,10 +20,16 @@ const PLANT = 6u;
 const PLANKS = 7u;
 const BRICK = 8u;
 const GLASS = 9u;
+const TILES = 10u;
+const CLOTH = 11u;
+const PLATES = 12u;
+const LAMP = 13u;
+const CHEST = 14u;
 
 // The numbers of `Side` in `mesh.rs`. Those before are the sides of a cube.
 const UP = 1u;
 const DOWN = 4u;
+const SOUTH = 2u;
 const BALL = 6u;
 const SPROUT = 7u;
 
@@ -34,6 +40,9 @@ const PETALS = 4u;
 const AUTUMN = 7u;
 const FLOWER_CENTER = 10u;
 const NOTCH = 11u;
+
+// The side of a chest with the lock, because blocks have no direction.
+const LOCK_SIDE = SOUTH;
 
 const FLOWER_CENTER_COLOR = vec3f(0.93, 0.62, 0.16);
 
@@ -209,12 +218,16 @@ fn seen_color(input: VertexOutput) -> vec4f {
     }
 
     var color: vec4f;
+    // How much it shines by itself.
+    var shine = 0.0;
     // How much light comes through, and pen strokes in the shade.
     var soft = 0.0;
     var strokes = 0.0;
     if side < BALL {
-        color = cube_color(input, side, p, pixel);
-        strokes = 1.0;
+        let cube = cube_color(input, side, p, pixel);
+        color = cube.color;
+        shine = cube.shine;
+        strokes = 1.0 - shine;
     } else if materials[input.look].pattern.x == LEAVES {
         return vec4f(foliage_color(input, paint, normal, pixel), 1.0);
     } else {
@@ -226,15 +239,22 @@ fn seen_color(input: VertexOutput) -> vec4f {
         }
     }
     let lit = lit_color(color.rgb, input.world, normal, soft, input.light, p, pixel, strokes);
-    return vec4f(in_air(lit, input.world), color.a);
+    let shining = mix(lit, max(lit, color.rgb), shine);
+    return vec4f(in_air(shining, input.world), color.a);
 }
 
 fn color_of(input: VertexOutput, number: u32) -> vec3f {
     return materials[input.look].colors[number].rgb;
 }
 
+struct Cube {
+    color: vec4f,
+    // From 0 to 1, where 1 is as bright as the paint, however dark it is around.
+    shine: f32,
+}
+
 // The color on a side of a cube, where `p` is the place in the world.
-fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> vec4f {
+fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
     let a = color_of(input, 0);
     let b = color_of(input, 1);
     let c = color_of(input, 2);
@@ -254,6 +274,7 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> vec4f {
 
     var color = a;
     var alpha = 1.0;
+    var shine = 0.0;
     var ink = 0.0;
     // Far away, lines would only make everything dark.
     let near = 1.0 - smoothstep(0.02, 0.07, pixel);
@@ -366,6 +387,129 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> vec4f {
             ink = smoothstep(0.013 + pixel, 0.008, abs(edge - 0.088)) * 0.9;
             alpha = max(max(0.30 + 0.35 * glare, frame), ink * near);
         }
+        case TILES: {
+            seam_ink = 0.3;
+            // Tiles on top point to the edge where the roof goes down.
+            var at = q;
+            let open = outer_edges(input.packed);
+            if side == UP {
+                if open.w > 0.0 {
+                    at = vec2f(q.y, -q.x);
+                } else if open.z > 0.0 {
+                    at = vec2f(q.y, q.x);
+                } else if open.x > 0.0 {
+                    at = q;
+                } else {
+                    at = vec2f(q.x, -q.y);
+                }
+            }
+            let tile = scale(at, vec2f(1.0 / 3.0, 1.0 / 3.0), pixel);
+            let tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
+            color = mix(a, b, smoothstep(0.25, 0.75, tile.y)) * tint;
+            color = mix(color, c, step(0.84, tile.y) * 0.55);
+            color *= 1.0 + 1.2 * wash(p * 1.6 + tile.y * 9.0, pixel * 1.6);
+            // Shade from the row above, and light at the round end.
+            color *= 1.0 - 0.26 * smoothstep(0.17, 0.30, tile.z) * near;
+            color = mix(color, b * 1.12, smoothstep(0.075, 0.03, tile.x) * 0.45 * near);
+            ink = smoothstep(0.019 + pixel, 0.011, tile.x)
+                * mix(0.6, 0.95, smoothstep(0.25, 0.4, noise(p * 1.9)));
+        }
+        case CLOTH: {
+            seam_ink = 0.35;
+            // Broad stripes that bend a little, as if the cloth had folds.
+            let bend = 0.05 * (noise(p * vec2f(1.3, 2.1) + 21.0) - 0.5);
+            let stripe = abs(fract(p.x * 2.0 + 2.0 * bend) - 0.5) * 0.5;
+            let blue = soft_step(0.125, stripe, 0.004 + 1.1 * pixel);
+            color = mix(b, a, blue) * (1.0 + 1.3 * wash(p * vec2f(1.7, 0.8), pixel * 1.7));
+            // Folds that hang down.
+            let fold = noise_at(vec2f(p.x * 5.0 + 0.8 * noise(p * 0.9), p.y * 0.45), pixel * 5.0);
+            color *= 1.0 - 0.14 * soft_step(0.62, fold, 0.06 + pixel * 5.0);
+            ink = pen((fold - 0.62) * 0.12, p + 5.0, 0.005, pixel) * 0.35;
+            // Stitches next to the outer edges.
+            let to_hem = to_edges + 9.0 * (1.0 - outer_edges(input.packed));
+            let hem = min(min(to_hem.x, to_hem.y), min(to_hem.z, to_hem.w));
+            let along = select(p.x, p.y, min(to_hem.x, to_hem.y) < min(to_hem.z, to_hem.w) != swapped);
+            let stitch = smoothstep(0.30 + pixel * 6.0, 0.22, abs(fract(along * 8.0) - 0.5));
+            let thread = smoothstep(0.013 + pixel, 0.008, abs(hem - 0.13)) * stitch;
+            color = mix(color, c, thread * near);
+        }
+        case PLATES: {
+            seam_ink = 0.9;
+            // Each plate a little lighter or darker, with broad soft patches of sheen.
+            let tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
+            let sheen = noise_at(vec2f(q.x + q.y, (q.y - q.x) * 0.35) * 0.9 + 17.0, pixel);
+            color = mix(a, b, 0.45 * soft_step(0.58, sheen, 0.03 + pixel));
+            color = mix(color, c, 0.35 * soft_step(0.66, 1.0 - sheen, 0.03 + pixel));
+            color *= tint * (1.0 + wash(p * 1.1, pixel * 1.1));
+            // A rivet in each corner and halfway between them.
+            let from_corner = 0.5 - abs(face - 0.5);
+            let rivet = min(
+                length(from_corner - 0.11),
+                min(length(from_corner - vec2f(0.11, 0.5)), length(from_corner - vec2f(0.5, 0.11))),
+            );
+            color = mix(color, b, smoothstep(0.042 + pixel, 0.037, rivet) * near);
+            ink = smoothstep(0.009 + pixel, 0.005, abs(rivet - 0.042)) * 0.8;
+        }
+        case LAMP: {
+            seam_ink = 0.9;
+            color = a * (1.0 + 1.2 * wash(p * 1.5, pixel * 1.5));
+            if side == UP || side == DOWN {
+                // A lid with a ring to carry it by.
+                let radius = length(face - 0.5);
+                color = mix(color, a * 1.5, 1.0 - soft_step(0.36, radius, 0.01 + 0.7 * pixel));
+                ink = max(pen_line(radius - 0.36, p, 0.009, pixel), pen_line(radius - 0.17, p, 0.011, pixel)) * 0.8;
+                ink = max(ink, pen_line(radius - 0.10, p, 0.009, pixel) * 0.8);
+            } else {
+                // Four panes with round corners, and a flame behind them.
+                let half_size = vec2f(0.155, 0.165);
+                let center = vec2f(0.5) + sign(face - 0.5) * vec2f(0.185, 0.195);
+                let beyond = abs(face - center) - half_size + 0.05;
+                let pane = 0.05 - length(max(beyond, vec2f())) - min(max(beyond.x, beyond.y), 0.0);
+                // Far away, the bars between them are too fine. They fade into one dimmer pane.
+                let far = smoothstep(0.03, 0.055, pixel);
+                let from_edge = 0.34 - max(abs(face.x - 0.5), abs(face.y - 0.5));
+                let soft_edge = 0.004 + 0.7 * pixel;
+                let inside = mix(soft_step(0.0, pane, soft_edge), 0.82 * soft_step(0.0, from_edge, soft_edge), far);
+                let from_flame = length((face - vec2f(0.5, 0.42)) * vec2f(1.0, 0.8))
+                    + 0.05 * (noise(p * 5.0) - 0.5);
+                let soft = 0.02 + pixel;
+                var glow = mix(c, b, 1.0 - soft_step(0.34, from_flame, soft));
+                glow = mix(glow, mix(b, vec3f(1.0), 0.55), 1.0 - soft_step(0.18, from_flame, soft));
+                color = mix(color, glow * (1.0 + 0.6 * wash(p * 1.8, pixel * 1.8)), inside);
+                shine = inside;
+                ink = pen_line(pane, p, 0.009, pixel) * 0.85;
+            }
+        }
+        case CHEST: {
+            seam_ink = 0.9;
+            let edge = min(min(to_edges.x, to_edges.y), min(to_edges.z, to_edges.w));
+            // Boards, darker ones around them, and a lid.
+            let board = floor(face.y * 4.0);
+            let random = mix(hash2(vec2f(board, hash3(input.block) * 50.0) + 0.5), 0.5, smoothstep(0.1, 0.4, pixel));
+            color = mix(a, b, random) * (1.0 + wash(p * vec2f(0.8, 2.2), pixel * 2.2));
+            let gap = min(fract(face.y * 4.0), 1.0 - fract(face.y * 4.0)) / 4.0;
+            ink = pen(gap, p, 0.009, pixel) * 0.8;
+            let grain = noise(vec2f(p.x * 1.4 + random * 30.0, p.y * 15.0)) - 0.62;
+            ink = max(ink, pen(grain * 0.09, p * vec2f(1.0, 9.0), 0.005, pixel * 0.5) * 0.3);
+            let frame = 1.0 - soft_step(0.13, edge, 0.004 + 0.7 * pixel);
+            color = mix(color, a * vec3f(0.66, 0.60, 0.58) * (1.0 + wash(p * 1.7 + 5.0, pixel * 1.7)), frame);
+            ink = max(ink * (1.0 - frame), pen_line(edge - 0.13, p, 0.009, pixel) * 0.85);
+            if side != UP && side != DOWN {
+                let lid = face.y - 0.64;
+                ink = max(ink, pen_line(lid, p, 0.015, pixel));
+                color *= 1.0 - 0.25 * smoothstep(-0.07, 0.0, lid) * step(lid, 0.0) * near;
+            }
+            if side == LOCK_SIDE {
+                let from_lock = abs(face - vec2f(0.5, 0.60)) - vec2f(0.075, 0.095);
+                let lock = 0.03 - length(max(from_lock, vec2f())) - min(max(from_lock.x, from_lock.y), 0.0);
+                let on_lock = soft_step(0.0, lock, 0.004 + 0.7 * pixel);
+                color = mix(color, c * (1.0 + wash(p * 2.0, pixel * 2.0)), on_lock);
+                ink = max(ink * (1.0 - on_lock), pen_line(lock, p, 0.010, pixel) * 0.9);
+                let hole = min(length(face - vec2f(0.5, 0.62)) - 0.022,
+                    max(abs(face.x - 0.5) - 0.010, abs(face.y - 0.585) - 0.03));
+                ink = max(ink, smoothstep(pixel, -0.004, hole));
+            }
+        }
         default: {
             color = mix(a, b, patches(0.5, p * 1.1, pixel * 1.1)) * (1.0 + wash(p, pixel));
             // One dot in the middle of each block, so that it shows at any place.
@@ -374,7 +518,7 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> vec4f {
         }
     }
     ink = max(ink, pen_line(seam, p + 3.0, 0.009, pixel) * seam_ink);
-    return vec4f(mix(color, INK, ink * near * 0.85), alpha);
+    return Cube(vec4f(mix(color, INK, ink * near * 0.85), alpha), shine * (1.0 - ink * near));
 }
 
 // How far tufts of grass hang below the edge of the grass at a height, in blocks. Each is a few
@@ -522,6 +666,28 @@ fn piece(p: vec2f, size: vec2f, pixel: f32) -> vec2f {
     let rounded = radius - length(max(radius - d, vec2f()));
     let random = mix(hash2(vec2f(floor(x), row) + 3.1), 0.5, smoothstep(0.1, 0.4, pixel));
     return vec2f(select(nearest, rounded, nearest < radius), random);
+}
+
+// Tiles with round lower ends that lie over the row below. Returns the distance to the edge of
+// the tile, a random number for it, and how far up from its lower end this is.
+fn scale(p: vec2f, size: vec2f, pixel: f32) -> vec3f {
+    var row = floor(p.y / size.y);
+    var up = p.y - row * size.y;
+    var x = p.x / size.x + row * 0.5;
+    var across = (fract(x) - 0.5) * size.x;
+    // How high the round end is here.
+    let end = 0.42 * size.y * (1.0 - sqrt(max(1.0 - pow(2.0 * across / size.x, 2.0), 0.0)));
+    var edge = abs(up - end);
+    if up < end {
+        // Between two round ends, the row below shows.
+        row -= 1.0;
+        x = p.x / size.x + row * 0.5;
+        up += size.y;
+    } else {
+        edge = min(edge, 0.5 * size.x - abs(across));
+    }
+    let random = mix(hash2(vec2f(floor(x), row) + 5.7), 0.5, smoothstep(0.1, 0.4, pixel));
+    return vec3f(edge, random, up);
 }
 
 // Round spots, at most one in each square with a width of 1. Returns the distance inside the
