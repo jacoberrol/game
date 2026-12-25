@@ -72,6 +72,7 @@ impl Walker {
             jump: self.blocked > 0,
             yaw: self.yaw,
             pitch: 0.0,
+            action: None,
         }
     }
 }

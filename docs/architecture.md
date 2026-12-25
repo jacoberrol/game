@@ -105,7 +105,11 @@ Catalog changes take effect when the server restarts.
 - `crates/core/src/building.rs` finds the block a player looks at and decides whether a block
   can be placed. Reach and the carry limit are in `data/building.toml`.
 - `crates/core/src/inventory.rs` counts what a player carries, by item ID, and crafts. A change
-  happens completely or not at all.
+  happens completely or not at all. An inventory that is loaded above the carry limit keeps
+  everything and takes nothing new until there is room.
+- Digging counts inputs. A block is gone after enough inputs in a row that dig it. The row starts
+  again when the block or the place looked at changes, or when an input does something else.
+  `Inventory::dig_steps` says how many it takes with the tools carried at the end.
 
 ## Clock
 
@@ -149,8 +153,17 @@ Catalog changes take effect when the server restarts.
   allows, saving up to 10 steps for a network hiccup. After that a player without inputs
   still falls. Inputs beyond a short queue are skipped, oldest first.
 - Each player has a short queue of outgoing messages. While it is full, position updates are
-  skipped, and chunks, drops and player lists wait until there is room.
-- The server checks every action: reach, speed, inventory, plot permission.
+  skipped, and chunks, drops, changed blocks, inventories and player lists wait until there is
+  room.
+- **Digging and placing are part of an input,** so they run in order with walking and looking, and
+  no faster than real time. They act before the input moves the player.
+- The input names the block. The server finds the one that the player looks at on its own, from its
+  own position of the player, and acts only if it is the same. A wrong or late action changes
+  nothing, and the player stays connected.
+- The block and the inventory change in the same step. If the items do not fit, the block stays.
+- A changed block goes to every player who has its column. Whoever gets the column later gets it
+  with the change. Changes that wait for a player hold only the newest state of each block.
+- The server checks every action: reach, speed, inventory. Later also plot permission.
 - Machines and upkeep run on a slow timer, not every tick.
 
 ## Saving
@@ -163,7 +176,7 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
   seed 1 or the one given with `--seed`. An existing world keeps its own, and another `--seed` is
   an error.
 - Once a second, everything that changed is written in **one transaction**, as it was at the end
-  of one simulation step: blocks and players, and later inventories, coin and orders. A crash
+  of one simulation step: blocks, players and what they carry, and later coin and orders. A crash
   loses about a second at most, and can never duplicate items or coin. Control-C and closing a
   solo game write the rest first.
 - One thread writes, one set of changes at a time. If the disk is slow, the next set waits and
@@ -191,9 +204,10 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 | `items` | The number of each item ID. Numbers never change, and new items get the next ones |
 | `chunks` | Changed chunks by position, counted in chunks, in the compact form of `Chunk::encode` |
 | `players` | Name, position of the feet, and look direction in radians |
+| `inventories` | How many of each item a player carries, by player name and item number. Items that have left the catalog are kept |
 
 `PRAGMA application_id` marks the file as a world of this game, and `PRAGMA user_version` is the
-version of the format, now 1. To change the format, add a step to `MIGRATIONS` and never edit an
+version of the format, now 2. To change the format, add a step to `MIGRATIONS` and never edit an
 old one. Also add a small world of the new version to `crates/server/tests/worlds`.
 
 An older file is copied to `world.db.v1-backup` before it is migrated, with its old version in the
@@ -221,10 +235,12 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 
 - The first client message must be `Hello` with the server's protocol version and a name of
   1 to 24 characters. The server answers with `Welcome`: the player's ID, the spawn point,
-  the text of the catalog and movement files, the world's block numbers, and the
-  [clock](#clock).
+  the text of the catalog, movement and building files, the world's block numbers, the
+  [clock](#clock), what the player carries and where the player looked when leaving.
 - Position updates name the last input they include and hold the player's own exact state,
-  so that the client can predict its movement.
+  so that the client can predict its movement. Everything that this input changed was sent before,
+  so a client knows by then whether an action worked.
+- An inventory is always sent as a whole, after each change.
 - A client message can be at most 64 KiB and a server message at most 4 MiB. Larger ones are
   rejected before they are buffered.
 - The server closes a connection that breaks the protocol and gives a short reason. Other
@@ -321,6 +337,8 @@ only as a hash.
 - Your own body is only drawn while the camera flies.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
+- A changed block replaces the old one at once, and the meshes of all columns that show it are
+  built again.
 - Your own movement is immediate, using the same movement code as the server. Each position
   update starts again from the server's state and repeats the inputs it has not handled yet.
   If the result differs, the view moves there within 100 ms, or at once beyond 4 blocks.
@@ -373,6 +391,7 @@ cargo play --name Ben
 The names must differ, because a second player with the same name takes over from the first.
 Both players start at the same place, so walk away and look back to see the other one. More
 players can walk around on their own: `cargo run -p game-bot -- --bots 5 --duration 60`.
+With `--build`, the bots stay at the start and dig and place blocks instead.
 
 The server uses port 7000. AirPlay on a Mac uses the same port, so without a server, the
 client may say that something answered with status 403. To use another port:

@@ -1,8 +1,13 @@
-//! A client for tests.
+//! A client for tests, also those of other crates.
+#![allow(dead_code, reason = "not every test program uses all of it")]
+
+pub mod stock;
 
 use futures_util::{SinkExt, StreamExt};
 use game_proto::server_message::Message as Received;
-use game_proto::{ClientMessage, Hello, PROTOCOL_VERSION, ServerMessage, Vector, client_message};
+use game_proto::{
+    ClientMessage, Hello, PROTOCOL_VERSION, ServerMessage, Vector, Welcome, client_message,
+};
 use prost::Message as _;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -28,10 +33,16 @@ impl Player {
 
     /// Like [`join`](Self::join), and returns where the player starts.
     pub async fn join_at(address: &str, name: &str) -> (Self, Vector) {
+        let (player, welcome) = Self::welcomed(address, name).await;
+        (player, welcome.spawn.unwrap())
+    }
+
+    /// Like [`join`](Self::join), and returns the welcome.
+    pub async fn welcomed(address: &str, name: &str) -> (Self, Welcome) {
         let mut player = Self::connect(address).await;
         player.send(hello(PROTOCOL_VERSION, name)).await;
         match player.receive_any().await {
-            Ok(Received::Welcome(welcome)) => (player, welcome.spawn.unwrap()),
+            Ok(Received::Welcome(welcome)) => (player, welcome),
             answer => panic!("expected the welcome, got {answer:?}"),
         }
     }
@@ -57,7 +68,9 @@ impl Player {
                     Received::PlayerList(_)
                     | Received::Positions(_)
                     | Received::ChunkColumn(_)
-                    | Received::DropColumns(_),
+                    | Received::DropColumns(_)
+                    | Received::ChangedBlocks(_)
+                    | Received::Inventory(_),
                 ) => {}
                 other => return other,
             }

@@ -1,5 +1,6 @@
-//! Headless client that walks around, and measures round-trip delay and bandwidth.
+//! Headless client that walks around or builds, and measures round-trip delay and bandwidth.
 
+mod build;
 mod walk;
 
 use std::collections::{HashSet, VecDeque};
@@ -10,8 +11,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
+use game_core::position::BlockPos;
 use game_proto::{
-    ClientMessage, Hello, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, ServerMessage,
+    ClientMessage, Hello, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, ServerMessage, Welcome,
     client_message, server_message,
 };
 use prost::Message as _;
@@ -21,12 +23,13 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
+use crate::build::Builder;
 use crate::walk::Walker;
 
 /// Time between inputs. The server runs 20 steps a second.
 const STEP: Duration = Duration::from_millis(50);
 
-/// A bot starts walking once no land has arrived for this long.
+/// A bot starts walking or building once no land has arrived for this long.
 const SETTLED: Duration = Duration::from_secs(1);
 
 /// Joins a game server, walks around, and reports round-trip delay and bandwidth. Exits
@@ -49,6 +52,9 @@ struct Args {
     /// Number of players to join as
     #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..))]
     bots: u32,
+    /// Dig and place blocks around the start instead of walking
+    #[arg(long)]
+    build: bool,
 }
 
 fn positive_seconds(text: &str) -> Result<Duration, String> {
@@ -70,8 +76,10 @@ struct Report {
     sent: usize,
     /// Time and bytes received until the land around the bot had arrived.
     joining: (Duration, usize),
-    /// Set once the bot walks.
+    /// Set once the bot walks or builds.
     walking: Option<Walking>,
+    /// Items got and placed, if the bot builds.
+    built: Option<(u32, u32)>,
 }
 
 struct Walking {
@@ -116,26 +124,45 @@ async fn main() -> ExitCode {
 async fn run_bot(args: Arc<Args>, number: u32) -> Option<(Report, bool)> {
     let name = format!("bot-{number}");
     let mut report = Report::default();
-    let connection = match timeout(args.pong_timeout, connect(&args.url, &name, &mut report)).await
-    {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) => {
-            eprintln!("{name} could not connect: {error}");
-            return None;
-        }
-        Err(_) => {
-            eprintln!(
-                "{name} could not connect: no welcome within {:?}",
-                args.pong_timeout
-            );
-            return None;
-        }
-    };
+    let (connection, welcome) =
+        match timeout(args.pong_timeout, connect(&args.url, &name, &mut report)).await {
+            Ok(Ok(joined)) => joined,
+            Ok(Err(error)) => {
+                eprintln!("{name} could not connect: {error}");
+                return None;
+            }
+            Err(_) => {
+                eprintln!(
+                    "{name} could not connect: no welcome within {:?}",
+                    args.pong_timeout
+                );
+                return None;
+            }
+        };
     let connected = Instant::now();
     println!("{name} connected to {}", args.url);
 
     let mut walker = Walker::new(number);
-    let result = play(&args, connection, &mut walker, &mut report).await;
+    let mut builder = match args
+        .build
+        .then(|| Builder::new(number, &welcome))
+        .transpose()
+    {
+        Ok(builder) => builder,
+        Err(error) => {
+            eprintln!("{name} cannot use the welcome: {error}");
+            return None;
+        }
+    };
+    let result = play(
+        &args,
+        connection,
+        &mut walker,
+        builder.as_mut(),
+        &mut report,
+    )
+    .await;
+    report.built = builder.map(|builder| (builder.got, builder.placed));
     let elapsed = connected.elapsed().as_secs_f64();
     if let Some(walking) = &mut report.walking {
         walking.seconds = walking.since.elapsed().as_secs_f64();
@@ -174,6 +201,10 @@ fn print_reports(reports: &[Report]) {
         joining(|report| report.joining.1 as f64 / 1000.0),
         joining(|report| report.joining.0.as_secs_f64()),
     );
+    let built = reports.iter().filter_map(|report| report.built);
+    if let Some((got, placed)) = built.reduce(|a, b| (a.0 + b.0, a.1 + b.1)) {
+        println!("building, all players: got {got} items, placed {placed} blocks");
+    }
     let walks: Vec<_> = (reports.iter())
         .filter_map(|report| Some((report, report.walking.as_ref()?)))
         .collect();
@@ -205,7 +236,7 @@ async fn connect(
     url: &str,
     name: &str,
     report: &mut Report,
-) -> Result<Connection, Box<dyn Error + Send + Sync>> {
+) -> Result<(Connection, Welcome), Box<dyn Error + Send + Sync>> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE));
@@ -218,17 +249,18 @@ async fn connect(
     });
     send(&mut connection, hello, report).await?;
     match next_message(&mut connection, report).await? {
-        server_message::Message::Welcome(_) => Ok(connection),
+        server_message::Message::Welcome(welcome) => Ok((connection, welcome)),
         other => Err(format!("expected welcome, got {other:?}").into()),
     }
 }
 
 /// Pings at the start, at every interval and at the end, and collects round-trip times. In
-/// between it sends an input every step, and walks once the land around it has arrived.
+/// between it sends an input every step, and walks or builds once the land around it has arrived.
 async fn play(
     args: &Args,
     mut connection: Connection,
     walker: &mut Walker,
+    mut builder: Option<&mut Builder>,
     report: &mut Report,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     use server_message::Message;
@@ -258,7 +290,12 @@ async fn play(
                         return Err(format!("got {pong:?}, expected pong {expected:?}").into());
                     }
                 },
-                Message::Positions(positions) => walker.update(&positions),
+                Message::Positions(positions) => {
+                    walker.update(&positions);
+                    if let Some(builder) = &mut builder {
+                        builder.update(&positions);
+                    }
+                }
                 Message::ChunkColumn(column) => {
                     if !columns.insert((column.x, column.z)) {
                         return Err(format!("got column {}, {} twice", column.x, column.z).into());
@@ -267,12 +304,32 @@ async fn play(
                         last_land = Instant::now();
                         report.joining = (last_land - start, report.received);
                     }
+                    if let Some(builder) = &mut builder {
+                        builder.insert(&column)?;
+                    }
                 }
                 Message::DropColumns(dropped) => for column in dropped.columns {
                     if !columns.remove(&(column.x, column.z)) {
                         let (x, z) = (column.x, column.z);
                         return Err(format!("told to drop column {x}, {z} without having it").into());
                     }
+                    if let Some(builder) = &mut builder {
+                        builder.remove(column.x, column.z);
+                    }
+                },
+                Message::ChangedBlocks(changed) => for block in changed.blocks {
+                    let at = block.position.unwrap_or_default();
+                    let pos = BlockPos::new(at.x, at.y, at.z).ok_or("a block outside the world")?;
+                    let chunk = pos.chunk();
+                    if !columns.contains(&(chunk.x() as i32, chunk.z() as i32)) {
+                        return Err(format!("told to change {at:?} without having it").into());
+                    }
+                    if let Some(builder) = &mut builder {
+                        builder.change(pos, &block)?;
+                    }
+                },
+                Message::Inventory(inventory) => if let Some(builder) = &mut builder {
+                    builder.carry(inventory);
                 },
                 Message::PlayerList(_) => {}
                 Message::Welcome(_) => return Err("welcomed twice".into()),
@@ -298,9 +355,17 @@ async fn play(
                         seconds: 0.0,
                         meters: 0.0,
                     });
-                    walker.start();
+                    if builder.is_none() {
+                        walker.start();
+                    }
                 }
-                let input = client_message::Message::Input(walker.next_input());
+                let mut input = walker.next_input();
+                if let Some(builder) = &mut builder
+                    && report.walking.is_some()
+                {
+                    builder.act(&mut input);
+                }
+                let input = client_message::Message::Input(input);
                 send(&mut connection, input, report).await?;
             }
         }

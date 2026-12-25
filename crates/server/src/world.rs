@@ -41,7 +41,7 @@ impl ColumnPos {
     }
 
     /// The column that holds a chunk.
-    fn of(chunk: ChunkPos) -> Self {
+    pub fn of(chunk: ChunkPos) -> Self {
         Self {
             x: chunk.x() as i32,
             z: chunk.z() as i32,
@@ -217,7 +217,6 @@ impl World {
     }
 
     /// Changes a block, to be saved with the next write. Returns false if it is not loaded.
-    #[cfg_attr(not(test), expect(dead_code, reason = "players cannot build yet"))]
     pub fn set_block(&mut self, pos: BlockPos, block: u16) -> bool {
         let chunk = pos.chunk();
         let Some(column) = self.columns.get_mut(&ColumnPos::of(chunk)) else {

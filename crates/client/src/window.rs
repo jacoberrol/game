@@ -267,6 +267,9 @@ impl GameWindow {
         if let Some(materials) = self.session.receive() {
             self.scene.start_world(&self.gpu, &materials);
         }
+        if let Some(look) = self.session.take_first_look() {
+            (self.camera.yaw, self.camera.pitch) = (look.yaw as f32, look.pitch as f32);
+        }
         let input = self.flight.input(&self.camera, &self.controls);
         if self.session.tick(now, input) {
             self.controls.tapped.clear();

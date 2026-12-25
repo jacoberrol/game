@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use game_core::building::Settings;
-use game_core::catalog::{Catalog, ItemCounts, Recipe, RecipeOutput};
+use game_core::catalog::{Catalog, Dig, ItemCounts, Recipe, RecipeOutput};
 use game_core::inventory::{Inventory, InventoryError};
 
 const ITEMS: &str = include_str!("../../../data/items.toml");
@@ -208,4 +208,37 @@ fn random_actions_never_create_or_lose_items() {
         crafted > 100 && full > 100 && short > 100,
         "{crafted} {full} {short}"
     );
+}
+
+#[test]
+fn a_loaded_inventory_above_the_limit_keeps_everything_and_takes_nothing_new() {
+    let items = [("a", 8), ("gone", 4), ("none", 0)].map(|(id, count)| (id.to_owned(), count));
+    let mut bag = Inventory::with_items(10, items).unwrap();
+    assert_eq!(bag.counts().collect::<Vec<_>>(), [("a", 8), ("gone", 4)]);
+    assert_eq!(bag.total(), 12);
+
+    assert_eq!(bag.add(&counts(&[("a", 1)])), Err(InventoryError::Full));
+    // Leaves give nothing, which always fits.
+    bag.add(&ItemCounts::new()).unwrap();
+    bag.take(&counts(&[("a", 2)])).unwrap();
+    assert_eq!(bag.add(&counts(&[("a", 1)])), Err(InventoryError::Full));
+    bag.take(&counts(&[("gone", 1)])).unwrap();
+    bag.add(&counts(&[("a", 1)])).unwrap();
+    assert_eq!((bag.count("a"), bag.count("gone")), (7, 3));
+
+    let too_many = [("a", u32::MAX), ("b", 1)].map(|(id, count)| (id.to_owned(), count));
+    assert_eq!(Inventory::with_items(10, too_many), None);
+}
+
+#[test]
+fn digging_takes_whole_steps() {
+    let catalog = catalog(&[("fast", "tool = { speed = 3.0 }")]);
+    let steps = |seconds, items: &[(&str, u32)]| {
+        let gives = ItemCounts::new();
+        inventory(10, items).dig_steps(&catalog, &Dig { seconds, gives })
+    };
+    for (seconds, by_hand, with_tool) in [(0.5, 10, 4), (0.3, 6, 2), (3.0, 60, 20), (1e-9, 1, 1)] {
+        assert_eq!(steps(seconds, &[]), by_hand, "{seconds}");
+        assert_eq!(steps(seconds, &[("fast", 1)]), with_tool, "{seconds}");
+    }
 }

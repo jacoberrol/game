@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::TICKS_PER_SECOND;
 use crate::catalog::{Catalog, Dig, ItemCounts, Recipe};
 
 /// Counts of items, with a limit on all of them together. Every change happens completely or
@@ -11,7 +12,7 @@ use crate::catalog::{Catalog, Dig, ItemCounts, Recipe};
 pub struct Inventory {
     /// By item ID, without zeros.
     counts: BTreeMap<String, u32>,
-    /// Never above the limit.
+    /// Only above the limit if it was when loaded.
     total: u32,
     limit: u32,
 }
@@ -24,6 +25,18 @@ impl Inventory {
             total: 0,
             limit,
         }
+    }
+
+    /// An inventory that already holds items, such as a saved one. It keeps all of them even if
+    /// they are above the limit, and then has no room until there are fewer. `None` if there are
+    /// more than a `u32` can count.
+    pub fn with_items(limit: u32, items: impl IntoIterator<Item = (String, u32)>) -> Option<Self> {
+        let mut inventory = Self::new(limit);
+        for (item, count) in items.into_iter().filter(|&(_, count)| count > 0) {
+            inventory.total = inventory.total.checked_add(count)?;
+            *inventory.counts.entry(item).or_default() += count;
+        }
+        Some(inventory)
     }
 
     pub fn count(&self, item: &str) -> u32 {
@@ -63,6 +76,14 @@ impl Inventory {
             .filter_map(|id| catalog.item(id)?.tool.as_ref())
             .fold(1.0, |fastest: f64, tool| fastest.max(tool.speed));
         dig.seconds / speed
+    }
+
+    /// [`dig_seconds`](Self::dig_seconds) in simulation steps, which is how many inputs in a
+    /// row have to dig the block.
+    pub fn dig_steps(&self, catalog: &Catalog, dig: &Dig) -> u32 {
+        let steps = self.dig_seconds(catalog, dig) * f64::from(TICKS_PER_SECOND);
+        // Rounding errors must not add a step.
+        ((steps - 1e-6).ceil() as u32).max(1)
     }
 
     fn exchange(&mut self, take: &ItemCounts, add: &ItemCounts) -> Result<(), InventoryError> {

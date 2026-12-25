@@ -4,6 +4,9 @@ mod clock;
 #[doc(hidden)]
 pub mod saving;
 mod simulation;
+#[cfg(test)]
+#[path = "../tests/common/stock.rs"]
+mod stock;
 mod world;
 
 use std::fmt::Display;

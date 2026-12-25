@@ -7,13 +7,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use game_core::building::{self, BlockRules};
+use game_core::catalog::ItemNumbers;
 use game_core::chunk::Chunk;
 use game_core::clock::Clock;
+use game_core::inventory::Inventory;
 use game_core::movement;
+use game_core::position::BlockPos;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{
-    ChunkColumn, ClientMessage, Hello, Input, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions,
-    ServerMessage, Vector, Welcome, client_message, server_message,
+    ChangedBlock, ChunkColumn, ClientMessage, Hello, Input, MAX_CHANGED_BLOCKS,
+    MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, ServerMessage, Vector, Welcome,
+    client_message, server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -72,6 +77,10 @@ pub enum Event {
     Positions(Update),
     Column(Column, Vec<Chunk>),
     DropColumns(Vec<Column>),
+    /// The new number of each block that changed.
+    ChangedBlocks(Vec<(BlockPos, u16)>),
+    /// Everything that the player carries now.
+    Inventory(Inventory),
     Disconnected {
         problem: Problem,
         /// How long until the next attempt, or `None` if there is none.
@@ -82,10 +91,21 @@ pub enum Event {
 pub struct Joined {
     pub player_id: u32,
     pub world: World,
+    pub rules: BlockRules,
+    pub inventory: Inventory,
     pub spawn: movement::Player,
+    /// Where the player looked when leaving.
+    pub look: Look,
     pub clock: ServerClock,
     /// Where to send the inputs of this connection.
     pub inputs: UnboundedSender<Input>,
+}
+
+/// A direction in radians, as in [`Input`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub yaw: f64,
+    pub pitch: f64,
 }
 
 /// Where everyone is.
@@ -174,10 +194,10 @@ async fn run(url: &str, name: &str, events: &Sender<Event>) -> Result<(), Gone> 
     let mut failures = 0;
     loop {
         let problem = match timeout(JOIN_LIMIT, join(url, name)).await {
-            Ok(Ok((connection, joined, inputs))) => {
+            Ok(Ok((connection, joined, items, inputs))) => {
                 failures = 0;
                 report(events, Event::Joined(joined)).await?;
-                play(connection, inputs, events).await?
+                play(connection, &items, inputs, events).await?
             }
             Ok(Err(problem)) => problem,
             Err(_) => Problem::NoServer(format!("no welcome within {JOIN_LIMIT:?}")),
@@ -202,11 +222,11 @@ pub type Connection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 async fn join(
     url: &str,
     name: &str,
-) -> Result<(Connection, Box<Joined>, UnboundedReceiver<Input>), Problem> {
+) -> Result<(Connection, Box<Joined>, Items, UnboundedReceiver<Input>), Problem> {
     let (connection, welcome) = connect(url, name).await?;
     let (inputs, queue) = unbounded_channel();
-    let joined = read_welcome(welcome, inputs).map_err(bad_data)?;
-    Ok((connection, Box::new(joined), queue))
+    let (joined, items) = read_welcome(welcome, inputs).map_err(bad_data)?;
+    Ok((connection, Box::new(joined), items, queue))
 }
 
 /// Connects, says hello and waits for the welcome.
@@ -235,6 +255,7 @@ pub async fn connect(url: &str, name: &str) -> Result<(Connection, Welcome), Pro
 /// Passes on inputs and events until the connection fails, and returns why.
 async fn play(
     mut connection: Connection,
+    items: &Items,
     mut inputs: UnboundedReceiver<Input>,
     events: &Sender<Event>,
 ) -> Result<Problem, Gone> {
@@ -246,7 +267,7 @@ async fn play(
         tokio::select! {
             message = timeout_at(deadline, next_message(&mut connection)) => {
                 let event = match message {
-                    Ok(Ok(message)) => read_message(message, last_sent),
+                    Ok(Ok(message)) => read_message(message, items, last_sent),
                     Ok(Err(problem)) => return Ok(problem),
                     Err(_) => return Ok(silent()),
                 };
@@ -326,29 +347,70 @@ fn bad_data(reason: impl ToString) -> Problem {
     ))
 }
 
-fn read_welcome(welcome: Welcome, inputs: UnboundedSender<Input>) -> Result<Joined, String> {
+/// What it takes to read an inventory.
+struct Items {
+    numbers: ItemNumbers,
+    carry_limit: u32,
+}
+
+impl Items {
+    fn read(&self, inventory: game_proto::Inventory) -> Result<Inventory, &'static str> {
+        let items = (inventory.items.into_iter())
+            .map(|(number, count)| {
+                let id = u16::try_from(number).ok().and_then(|n| self.numbers.id(n));
+                Ok((id.ok_or("an item number")?.to_owned(), count))
+            })
+            .collect::<Result<Vec<_>, &str>>()?;
+        Inventory::with_items(self.carry_limit, items).ok_or("too many items")
+    }
+}
+
+fn read_welcome(
+    welcome: Welcome,
+    inputs: UnboundedSender<Input>,
+) -> Result<(Joined, Items), String> {
     let numbers = (welcome.item_numbers.into_iter())
         .map(|(number, id)| Ok((u16::try_from(number).map_err(|_| "a block number")?, id)))
         .collect::<Result<BTreeMap<_, _>, &str>>()?;
     let world = World::parse(&welcome.items, &welcome.recipes, &welcome.movement, numbers)
         .map_err(|error| error.to_string())?;
+    let building =
+        building::Settings::parse(&welcome.building).map_err(|error| error.to_string())?;
+    let items = Items {
+        numbers: world.numbers.clone(),
+        carry_limit: building.carry_limit(),
+    };
     let clock = read_clock(welcome.clock.ok_or("a missing clock")?)?;
-    Ok(Joined {
+    if !welcome.yaw.is_finite() || !welcome.pitch.is_finite() {
+        return Err("a look direction".to_owned());
+    }
+    let joined = Joined {
         player_id: welcome.player_id,
+        rules: BlockRules::new(building, &world.catalog, &world.numbers),
+        inventory: items.read(welcome.inventory.unwrap_or_default())?,
         world,
         spawn: movement::Player {
             position: vector(welcome.spawn, MAX_POSITION)?,
             velocity: [0.0; 3],
             on_ground: true,
         },
+        look: Look {
+            yaw: welcome.yaw,
+            pitch: welcome.pitch,
+        },
         clock,
         inputs,
-    })
+    };
+    Ok((joined, items))
 }
 
 /// Checks a message that came after the welcome. `last_sent` is the number of the last input
 /// that was sent.
-fn read_message(message: server_message::Message, last_sent: u64) -> Result<Event, String> {
+fn read_message(
+    message: server_message::Message,
+    items: &Items,
+    last_sent: u64,
+) -> Result<Event, String> {
     use server_message::Message;
     match message {
         Message::PlayerList(list) => {
@@ -370,6 +432,15 @@ fn read_message(message: server_message::Message, last_sent: u64) -> Result<Even
                     .collect(),
             ))
         }
+        Message::ChangedBlocks(changed) => {
+            check_count(changed.blocks.len(), MAX_CHANGED_BLOCKS, "changed blocks")?;
+            let blocks = changed.blocks.iter().map(read_changed_block);
+            let blocks = blocks.collect::<Option<_>>();
+            Ok(Event::ChangedBlocks(
+                blocks.ok_or("a block outside the world")?,
+            ))
+        }
+        Message::Inventory(inventory) => Ok(Event::Inventory(items.read(inventory)?)),
         Message::Welcome(_) => Err("a second welcome".to_owned()),
         Message::Pong(_) => Err("a pong without a ping".to_owned()),
     }
@@ -430,6 +501,12 @@ fn read_clock(clock: game_proto::Clock) -> Result<ServerClock, &'static str> {
     })
 }
 
+fn read_changed_block(changed: &ChangedBlock) -> Option<(BlockPos, u16)> {
+    let at = changed.position?;
+    let pos = BlockPos::new(at.x, at.y, at.z)?;
+    Some((pos, u16::try_from(changed.block).ok()?))
+}
+
 fn read_column(message: &ChunkColumn) -> Result<Event, String> {
     let column = IVec2::new(message.x, message.z);
     if !in_world(column) || message.chunks.len() != (WORLD_HEIGHT / CHUNK_SIZE) as usize {
@@ -460,7 +537,7 @@ mod tests {
     use server_message::Message;
 
     use super::*;
-    use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
+    use crate::world::tests::{BUILDING, ITEMS, MOVEMENT, RECIPES};
 
     const ORIGIN: Option<Vector> = Some(Vector {
         x: 1.0,
@@ -477,7 +554,23 @@ mod tests {
             movement: MOVEMENT.to_owned(),
             item_numbers: [(1, "something new".to_owned())].into(),
             clock: Some(clock()),
+            building: BUILDING.to_owned(),
+            inventory: Some(inventory([(1, 5)])),
+            yaw: 1.0,
+            pitch: 0.5,
         }
+    }
+
+    fn inventory<const N: usize>(items: [(u32, u32); N]) -> game_proto::Inventory {
+        game_proto::Inventory {
+            items: items.into(),
+        }
+    }
+
+    /// Reads a message after the fifth input.
+    fn read_later(message: Message) -> Result<Event, String> {
+        let (_, items) = read_welcome(welcome(), unbounded_channel().0)?;
+        read_message(message, &items, 5)
     }
 
     fn clock() -> game_proto::Clock {
@@ -528,13 +621,17 @@ mod tests {
         invalid(|welcome| welcome.clock.as_mut().unwrap().day_length = 0.0);
         invalid(|welcome| welcome.clock.as_mut().unwrap().year_length = f64::INFINITY);
         invalid(|welcome| welcome.clock.as_mut().unwrap().latitude = 1e300);
+        invalid(|welcome| welcome.building = String::new());
+        invalid(|welcome| welcome.yaw = f64::NAN);
+        invalid(|welcome| welcome.pitch = f64::INFINITY);
+        invalid(|welcome| welcome.inventory = Some(inventory([(2, 1)])));
         invalid(|welcome| drop(welcome.item_numbers.insert(70_000, "large".to_owned())));
         invalid(|welcome| drop(welcome.item_numbers.insert(3, "after a gap".to_owned())));
     }
 
     #[test]
     fn bad_messages_are_errors() {
-        let read = |message| read_message(message, 5);
+        let read = read_later;
         assert!(read(Message::Positions(positions())).is_ok());
         assert!(read(Message::ChunkColumn(column())).is_ok());
         // Columns that the client does not have are nothing to worry about.
@@ -577,8 +674,41 @@ mod tests {
     }
 
     #[test]
+    fn bad_changes_and_inventories_are_errors() {
+        let changed = |x, block, count| {
+            let position = Some(game_proto::BlockPosition { x, y: 2, z: 3 });
+            let block = ChangedBlock { position, block };
+            read_later(Message::ChangedBlocks(game_proto::ChangedBlocks {
+                blocks: vec![block; count],
+            }))
+        };
+        let Ok(Event::ChangedBlocks(blocks)) = changed(1, 7, MAX_CHANGED_BLOCKS) else {
+            panic!("the changes are valid");
+        };
+        assert_eq!(blocks[0], (BlockPos::new(1, 2, 3).unwrap(), 7));
+        assert!(changed(1, 7, MAX_CHANGED_BLOCKS + 1).is_err());
+        assert!(changed(-1, 7, 1).is_err());
+        assert!(changed(1, 70_000, 1).is_err());
+        let nowhere = ChangedBlock::default();
+        let nowhere = game_proto::ChangedBlocks {
+            blocks: vec![nowhere],
+        };
+        assert!(read_later(Message::ChangedBlocks(nowhere)).is_err());
+
+        // More than the carry limit is fine.
+        let carried = read_later(Message::Inventory(inventory([(1, 5000)])));
+        let Ok(Event::Inventory(carried)) = carried else {
+            panic!("the inventory is valid");
+        };
+        assert_eq!(carried.count("something new"), 5000);
+        for number in [0, 2, 70_000] {
+            assert!(read_later(Message::Inventory(inventory([(number, 1)]))).is_err());
+        }
+    }
+
+    #[test]
     fn too_many_players_or_columns_are_errors() {
-        let read = |message| read_message(message, 5);
+        let read = read_later;
         let everyone = |count| {
             Message::Positions(Positions {
                 others: vec![Default::default(); count],
@@ -612,7 +742,7 @@ mod tests {
         }];
         let list = Message::PlayerList(game_proto::PlayerList { players });
 
-        let Ok(Event::PlayerList(names)) = read_message(list, 0) else {
+        let Ok(Event::PlayerList(names)) = read_later(list) else {
             panic!("the list is valid");
         };
         assert_eq!(names[&7], format!("twolines{}", "!".repeat(16)));
