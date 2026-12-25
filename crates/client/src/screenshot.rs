@@ -155,6 +155,9 @@ pub struct Options {
     /// Let the player carry as much as possible
     #[arg(long, requires = "building")]
     full: bool,
+    /// Let the player have every item without limit
+    #[arg(long, requires = "building", conflicts_with = "full")]
+    everything: bool,
     /// Show that this many kinds of items were just picked up
     #[arg(long, value_name = "COUNT", requires = "building", default_value_t = 0)]
     pickups: usize,
@@ -446,12 +449,12 @@ impl Studio {
             }
             hud = Some(sample_hud(&catalog, &icons, progress, &notices));
             page = options.menu.as_ref().map(|search| {
-                let inventory = sample_inventory(&catalog, limit, options.full);
+                let inventory = sample_inventory(&catalog, limit, options);
                 Page::Crafting(Menu::new(&icons, &catalog, &inventory, search.clone()))
             });
             if let Some(item) = &options.storage {
                 let item = catalog.item(item).ok_or("there is no such item")?;
-                let inventory = sample_inventory(&catalog, limit, options.full);
+                let inventory = sample_inventory(&catalog, limit, options);
                 let limit = item
                     .storage
                     .as_ref()
@@ -614,15 +617,18 @@ fn sample_hud(catalog: &Catalog, icons: &Icons, progress: Option<f32>, notices: 
     Hud::new(&bar, icons, catalog, &inventory, progress, notices, now)
 }
 
-/// Enough to make some things and not others. With `full`, there is no room for more.
-fn sample_inventory(catalog: &Catalog, limit: u32, full: bool) -> Inventory {
+/// Enough to make some things and not others, or as the options say.
+fn sample_inventory(catalog: &Catalog, limit: u32, options: &Options) -> Inventory {
+    if options.everything {
+        return Inventory::endless(catalog);
+    }
     let counts = [34, 52, 13, 3, 9, 23, 7];
     let gathered = catalog.items().iter().take(counts.len());
     let made = catalog.recipes().iter().step_by(2).take(4);
     let mut items: Vec<_> = (gathered.map(|item| item.id.clone()).zip(counts))
         .chain((made.map(|recipe| recipe.output.item.clone())).zip([64, 16, 28, 5]))
         .collect();
-    if full {
+    if options.full {
         let total: u32 = items.iter().map(|(_, count)| count).sum();
         items[6].1 += limit - total;
     }

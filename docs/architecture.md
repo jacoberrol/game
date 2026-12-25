@@ -454,7 +454,7 @@ only as a hash.
   a screen with small pixels, or in a window of half the size.
 - With `--building`, `--menu` shows the crafting menu, and `--menu coal` searches in it.
   `--recipes 200` adds made-up recipes, `--scroll 900` scrolls down and `--pointer 1005,220` puts
-  the pointer there. `--full` fills the inventory. Without the menu, `--pickups 3` and `--full`
+  the pointer there. `--full` fills the inventory, and `--everything` gives every item without limit. Without the menu, `--pickups 3` and `--full`
   show the messages over the bar.
 - With `--building`, `--storage storage` shows the page of the item with that ID, and
   `--stored 4988` says how much is in it.
