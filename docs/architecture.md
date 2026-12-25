@@ -227,8 +227,8 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
   an error.
 - Once a second, everything that changed is written in **one transaction**, as it was at the end
   of one simulation step: blocks, players and what they carry, and later coin and orders. A crash
-  loses about a second at most, and can never duplicate items or coin. Control-C and closing a
-  solo game write the rest first.
+  loses about a second at most, and can never duplicate items or coin. Control-C, SIGTERM
+  and closing a solo game write the rest first.
 - One thread writes, one set of changes at a time. If the disk is slow, the next set waits and
   has everything that changed until then.
 - If a write fails, for example because the disk is full, the log says `NOT SAVED`. The game goes
@@ -552,7 +552,10 @@ art textures and the tool that made them were removed, and their last version is
 - Fallback: one small EC2 instance. The server then handles its own TLS certificate, only
   the game port and SSH are open, and cost is checked before creating it.
 - The server is one program and one file, so moving hosts means copying both.
-- Deploy with a script: build, copy over SSH, back up, restart, check health.
+- Scripts in `tools/server` deploy, back up and restore, and only Jake runs them for the real
+  server. [Run the shared server](deploy.md) says how, and what happens if something fails.
+- `./check.sh` tests them with stand-ins. `tools/server/test-in-container.sh` runs them against
+  Ubuntu with systemd in a local container, and so does CI.
 - AWS resources are Terraform in the separate `jacoberrol/infrastructure` repo, as a new
   `aws/management/game` stack: an image bucket (milestone 1) and a backup bucket
   (milestone 3), each with its own narrow credentials.

@@ -1,0 +1,106 @@
+# Run the shared server
+
+Only Jake runs these commands for the real server; agents never do. `game` stands for the name of
+the server in `~/.ssh/config`. Its address, user and key are only there, never in this repository.
+
+**Keep the server private until issue #104 is on it.** Until then, a player is only known by name,
+so anyone who reaches the server can play as anyone else.
+
+## The first time
+
+1. Start Docker Desktop. The server is built in a container.
+2. Add the server to `~/.ssh/config`:
+
+   ```
+   Host game
+     HostName <address>
+     User <user>
+   ```
+
+3. Check that this prints `running` or `degraded`, and no question for a password:
+   `ssh game sudo -n systemctl is-system-running`. Anything else means that the scripts cannot
+   work there: they need systemd, and `sudo` without a password. They also need Ubuntu or Debian.
+4. Find out which port the HTTPS proxy of exe.dev forwards to, and whether it reaches the game on
+   `127.0.0.1` or needs `0.0.0.0`. We have not recorded either.
+5. Prepare the server with that address: `tools/server/setup.sh game 0.0.0.0:8000`. It installs
+   `sqlite3`, `curl` and D-Bus, and makes a user and folders. To change the address later, run it
+   again and then `ssh game sudo systemctl restart game`.
+6. Deploy as below, and join with `cargo play --server wss://<name of the server>/play`.
+7. Try a restore once, before anyone builds something that matters.
+
+## Deploy
+
+```
+tools/server/deploy.sh game
+```
+
+This builds the files as they are in this folder, so switch to the newest `main` first. The game
+keeps running while the new version is built and copied. Then the script stops the game, makes a
+backup, starts the new version and checks it for a few seconds: it has to stay up and let players
+connect. Players are disconnected for that time.
+
+If the new version cannot start, the script says `NOT DEPLOYED`, and the last line says what runs
+now. Usually that is the version from before, with the world from the backup. The world that the new
+version may have changed is kept in `/var/lib/game/replaced`.
+
+If the connection breaks, the server finishes on its own. `ssh game cat /var/log/game-admin.log`
+shows how it went.
+
+### If the server stops during a deploy
+
+If the machine stops or restarts while a new version is checked, the game does not start again, because
+nobody knows whether that version works. `deploy.sh` and `game-admin` then refuse to do anything else
+and say so.
+
+1. Go back with the command that they print, usually `ssh game sudo game-admin undo`. The
+   version from before runs again with the world from the backup. If this fails, the output says why.
+   Solve that and repeat it.
+2. The output says where the world of the interrupted version is kept. Usually nobody played in it.
+3. Deploy again.
+
+## Backups
+
+The server makes one every hour and before each deploy, and checks each one. It keeps the newest
+24 hourly ones, the last one of each of the newest 14 days, and 10 from before deploys. They are in
+`/var/lib/game/backups`, with the time in UTC in the name.
+
+```
+ssh game sudo game-admin backups                # list them
+ssh game sudo game-admin backup                 # make one now, which is never deleted
+ssh game sudo game-admin restore <backup>       # go back to one
+ssh game systemctl list-timers game-backup      # when the next one is due
+ssh game sudo journalctl -u game-backup -n 20   # whether the last ones worked
+```
+
+A restore replaces the whole world for everyone. The world from before moves to
+`/var/lib/game/replaced`; nothing there is ever deleted, so remove old ones by hand. If the machine
+stops in the middle of a restore, the game does not start again until you repeat the restore.
+
+Backups and restores refuse to start if less than 100 MB would be left for the game to save. A deploy
+needs space for five copies of the world on top of that, so that going back always works.
+
+**Backups are only on the server itself.** If its disk is lost, so are they. A copy in S3 comes
+later and needs a bucket from Jake's `jacoberrol/infrastructure` repository. Until then, copy one
+to the Mac now and then:
+
+```
+ssh game 'sudo cat /var/lib/game/backups/<backup>' > <backup>
+```
+
+## When something is wrong
+
+```
+ssh game systemctl status game                  # does it run?
+ssh game sudo journalctl -u game -n 50          # its last messages
+ssh game ls /opt/game/releases                  # the last versions
+ssh game sudo game-admin release <version>      # go back to one, like a deploy
+```
+
+A deploy also stops with "The world is missing" if a version is installed but `world.db` is gone.
+Restore a backup then, or look in `/var/lib/game/replaced`.
+
+An older version refuses a world that a newer one has changed to a new format. Then the newer one
+runs again.
+
+The game starts again by itself after a crash and with the machine. `systemctl stop game` saves
+everything first.
