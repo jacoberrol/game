@@ -287,6 +287,7 @@ category = "building"
 texture = "roof_tile"
 material = "stone"
 block.solid = true
+block.slopes = true
 block.dig = { seconds = 1.0, gives = { roof_tile = 1 } }
 [item.block.look]
 pattern = "tiles"

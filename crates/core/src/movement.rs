@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::block::BlockState;
 use crate::catalog::{AIR, Catalog, ItemNumbers};
 use crate::position::BlockPos;
+use crate::slope::Role;
 use crate::{TICKS_PER_SECOND, WORLD_HEIGHT, WORLD_SIZE};
 
 const TICK: f64 = 1.0 / TICKS_PER_SECOND as f64;
@@ -172,6 +173,8 @@ pub enum Space {
 pub struct Spaces {
     /// Indexed by item number. Each is that of a closed and of an open block.
     spaces: Vec<[Space; 2]>,
+    /// The same for whether the block forms slopes.
+    slopes: Vec<bool>,
 }
 
 impl Spaces {
@@ -187,7 +190,25 @@ impl Spaces {
                 _ => [Space::Free; 2],
             }
         }));
-        Self { spaces }
+        let mut slopes = vec![false; usize::from(AIR) + 1];
+        slopes.extend(numbers.entries().map(|(_, id)| {
+            let block = catalog.item(id).and_then(|item| item.block.as_ref());
+            block.is_some_and(|block| block.slopes)
+        }));
+        Self { spaces, slopes }
+    }
+
+    /// What a block means for the slopes next to it. An open door is the same as a closed one.
+    pub fn role(&self, block: Option<u16>) -> Role {
+        let number = block.map(|block| BlockState::of(block).number);
+        let slopes = number.and_then(|number| self.slopes.get(usize::from(number)));
+        if slopes == Some(&true) {
+            Role::Slope
+        } else if self.is_solid(number) {
+            Role::Solid
+        } else {
+            Role::Open
+        }
     }
 
     /// `block` is `None` where the chunk is not loaded, which counts as solid. So does a

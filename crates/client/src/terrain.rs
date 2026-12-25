@@ -790,6 +790,7 @@ pub mod tests {
             flowers: Chance::default(),
             autumn: Chance::default(),
             light: 0,
+            role: Role::Solid,
         };
         Terrain::new(Looks(vec![look]), VIEW)
     }
@@ -1054,6 +1055,7 @@ pub mod tests {
                 colors: 3,
             },
             light: 0,
+            role: Role::Solid,
         };
         let shining = |shape, light| BlockLook {
             light,

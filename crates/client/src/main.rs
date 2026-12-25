@@ -34,6 +34,7 @@ mod screenshot;
 mod server_clock;
 mod session;
 mod solo;
+mod slopes;
 mod sound;
 mod storage;
 mod strollers;

@@ -224,6 +224,11 @@ fn seen_color(input: VertexOutput) -> vec4f {
         case 2, 5: { p = input.world.xy; }
         default: { p = input.world.xz; }
     }
+    if is_sloped(side, normal) {
+        // On slopes, it goes up along them. They are longer than they are high.
+        let down = normalize(normal.xz);
+        p = vec2f(dot(input.world.xz, vec2f(-down.y, down.x)), 1.41421 * input.world.y);
+    }
 
     var color: vec4f;
     // How much it shines by itself.
@@ -249,6 +254,11 @@ fn seen_color(input: VertexOutput) -> vec4f {
     let lit = lit_color(color.rgb, input.world, normal, soft, input.light, p, pixel, strokes);
     let shining = mix(lit, max(lit, color.rgb), shine);
     return vec4f(in_air(shining, input.world), color.a);
+}
+
+// Whether this is the top of a block that is cut off.
+fn is_sloped(side: u32, normal: vec3f) -> bool {
+    return side == UP && abs(normal.y - 0.70711) < 0.01;
 }
 
 fn color_of(input: VertexOutput, number: u32) -> vec3f {
@@ -397,10 +407,15 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
         }
         case TILES: {
             seam_ink = 0.3;
-            // Tiles on top point to the edge where the roof goes down.
             var at = q;
+            var tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
             let open = outer_edges(input.packed);
-            if side == UP {
+            if is_sloped(side, normalize(input.normal)) {
+                // One plane, where the blocks hardly show.
+                tint = 1.0;
+                seam_ink = 0.1;
+            } else if side == UP {
+                // Tiles on top point to the edge where the roof goes down.
                 if open.w > 0.0 {
                     at = vec2f(q.y, -q.x);
                 } else if open.z > 0.0 {
@@ -412,7 +427,6 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
                 }
             }
             let tile = scale(at, vec2f(1.0 / 3.0, 1.0 / 3.0), pixel);
-            let tint = 1.0 + 0.10 * (hash3(input.block) - 0.5);
             color = mix(a, b, smoothstep(0.25, 0.75, tile.y)) * tint;
             color = mix(color, c, step(0.84, tile.y) * 0.55);
             color *= 1.0 + 1.2 * wash(p * 1.6 + tile.y * 9.0, pixel * 1.6);

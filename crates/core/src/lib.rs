@@ -8,6 +8,7 @@ pub mod clock;
 pub mod inventory;
 pub mod movement;
 pub mod position;
+pub mod slope;
 pub mod worldgen;
 
 /// World width and depth in blocks. One block is one meter.

@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
 use game_core::block::{BlockState, Facing};
 use game_core::catalog::AIR;
+use game_core::slope::{Role, Slope};
 use glam::{BVec3, I16Vec3, IVec3, Vec3};
 
 const SIZE: i32 = CHUNK_SIZE as i32;
@@ -52,6 +53,8 @@ pub struct BlockLook {
     pub autumn: Chance,
     /// How many blocks far it shines, or 0.
     pub light: u8,
+    /// What it means for slopes next to it.
+    pub role: Role,
 }
 
 /// Something that only some places get, in one of several colors.
@@ -340,9 +343,14 @@ impl Builder<'_> {
         matches!(self.cell(pos), Cell::Block(_, there, _) if there == shape)
     }
 
+    /// Whether a whole cube is here.
+    fn is_whole(&self, pos: IVec3) -> bool {
+        self.has_shape(pos, Shape::Cube) && self.slope(pos) == Slope::WHOLE
+    }
+
     /// Whether nothing can be seen through this.
     pub fn is_opaque(&self, pos: IVec3) -> bool {
-        self.cell(pos) == Cell::Outside || self.has_shape(pos, Shape::Cube)
+        self.cell(pos) == Cell::Outside || self.is_whole(pos)
     }
 
     /// Whether nothing can be seen through any of the blocks around this one, corners too.
@@ -353,15 +361,21 @@ impl Builder<'_> {
 
     /// Whether this leaves no room for the rounded edge of a block next to it.
     fn is_full(&self, pos: IVec3) -> bool {
-        self.is_opaque(pos) || self.has_shape(pos, Shape::Pane)
+        matches!(
+            self.cell(pos),
+            Cell::Outside | Cell::Block(_, Shape::Cube | Shape::Pane, _)
+        )
     }
 
     /// Whether the edge of a block between the sides towards `a` and `b` is rounded.
-    fn is_rounded(&self, pos: IVec3, a: IVec3, b: IVec3) -> bool {
+    pub fn is_rounded(&self, pos: IVec3, a: IVec3, b: IVec3) -> bool {
         !self.is_full(pos + a) && !self.is_full(pos + b) && !self.is_full(pos + a + b)
     }
 
-    fn rounding(&self, pos: IVec3) -> f32 {
+    pub fn rounding(&self, pos: IVec3) -> f32 {
+        if self.slope(pos) != Slope::WHOLE {
+            return 0.0;
+        }
         // The next chunk may have another style, so its blocks keep their edges here.
         let is_inside = (pos & (SIZE - 1)) == pos;
         match self.cell(pos) {
@@ -408,6 +422,10 @@ impl Builder<'_> {
         if self.is_buried(pos) {
             return;
         }
+        let slope = self.slope(pos);
+        if slope != Slope::WHOLE {
+            return self.add_slope(pos, look, slope);
+        }
         for side in 0..CUBE.len() {
             self.add_side(pos, look, side);
         }
@@ -427,7 +445,8 @@ impl Builder<'_> {
         let is_glass_on_glass = self.style == Style::Plain
             && self.has_shape(pos, Shape::Pane)
             && self.has_shape(front, Shape::Pane);
-        if self.is_opaque(front) || self.cell(front) == self.cell(pos) || is_glass_on_glass {
+        let is_same = !self.has_shape(pos, Shape::Cube) && self.cell(front) == self.cell(pos);
+        if self.is_covered(pos, normal) || is_same || is_glass_on_glass {
             // A cube next to glass draws its own side there, notch or not.
             if self.has_shape(pos, Shape::Cube) || !self.is_opaque(front) {
                 for (a, b) in [(u, v), (u, -v), (-u, v), (-u, -v)] {
@@ -626,8 +645,8 @@ impl Builder<'_> {
 
     /// Brightness of the corners of a side: at the start of `u` and `v`, the end of `u`, the
     /// end of `v`, and the end of both.
-    fn corner_shades(&self, front: IVec3, u: IVec3, v: IVec3) -> [f32; 4] {
-        let filled = |offset: IVec3| self.has_shape(front + offset, Shape::Cube);
+    pub fn corner_shades(&self, front: IVec3, u: IVec3, v: IVec3) -> [f32; 4] {
+        let filled = |offset: IVec3| self.is_whole(front + offset);
         [(-u, -v), (u, -v), (-u, v), (u, v)]
             .map(|(a, b)| shade([filled(a), filled(b), filled(a + b)]))
     }
@@ -716,6 +735,7 @@ mod tests {
             flowers: Chance::default(),
             autumn: Chance::default(),
             light: 0,
+            role: Role::Solid,
         };
         let half = Chance {
             part: 0.5,

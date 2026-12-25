@@ -92,6 +92,9 @@ pub type ItemCounts = BTreeMap<String, NonZeroU32>;
 pub struct Block {
     /// Whether players collide with it.
     pub solid: bool,
+    /// Whether such blocks become one smooth [slope](crate::slope) where they are laid as stairs.
+    #[serde(default)]
+    pub slopes: bool,
     /// Without it, the block cannot be dug.
     pub dig: Option<Dig>,
     /// Without one, the client makes up a plain look from the item's ID.
