@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn keys_do_nothing_else_while_the_menu_is_open() {
         use KeyCode::*;
-        let all = [Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit9];
+        let all = [Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit9, KeyT];
         let uses = |typing, pressed| {
             let use_of = |key| use_of(key, pressed, typing, typing.is_none());
             (all.map(use_of).into_iter())
@@ -742,6 +742,7 @@ mod tests {
         assert_eq!(closed[1], (KeyUse::OpenMenu, KeyE));
         assert_eq!(closed[3], (KeyUse::Sound, KeyM));
         assert_eq!(closed[7], (KeyUse::Choose(8), Digit9));
+        assert_eq!(closed[8], (KeyUse::SkipTime, KeyT));
         // Otherwise, letting go of Escape after closing the menu would free the mouse.
         assert!((uses(None, false).iter()).all(|(what, _)| *what == KeyUse::Move));
     }

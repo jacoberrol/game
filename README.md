@@ -16,6 +16,9 @@ press F again, and then goes on from where the camera is. That is a quick way ou
 tunnel. If there is no room for the player, or the land there is not loaded, the player stays
 where they were, and a line at the top left says why.
 
+T goes on to the next sunrise, midday, sunset or midnight, also only in a solo game. Time then goes
+on normally, and the top left says for a moment which one it is.
+
 A day in the world lasts 2 hours, and the season is that of the real date. To see more, let time
 run faster. The date, time and hours of daylight are then on screen:
 

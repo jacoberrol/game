@@ -445,6 +445,11 @@ than that does not undo the move: the server has moved the player, and its next 
 takes the view there. A new connection also ends the
 flight at the player.
 
+T goes on to the next sunrise, midday, sunset or midnight of the date in the world, only in a solo
+game. The client adds the part of a day that was skipped to each clock from its server, which does
+not know about it, so the date stays the same and nothing is saved. A moment less than a minute of
+the world away counts as reached. The status in the corner says which one it is for 2 seconds.
+
 ### Playing on one Mac
 
 Run each of these in its own terminal, and stop the server with Control-C:
