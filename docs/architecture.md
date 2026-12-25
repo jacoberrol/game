@@ -372,7 +372,9 @@ only as a hash.
   steps and jumps of your own are heard at once.
 - `audio.rs` plays them on a thread of its own, which opens the sound device and makes six
   variants of each sound at the start. The window only puts what is heard into a queue. At most 24
-  sounds play at once, and at most 4 of them are steps of others. The nearest go first.
+  sounds play at once, and at most 4 of them are steps of others. The nearest go first. When the
+  sum gets too high for the sound device, `limiter.rs` turns everything down for a moment. No
+  single sound is that loud.
 - Only the window opens the sound device. Without one, the client says so once and stays silent.
   Tests record the sound instead.
 - `--sounds <folder>` saves all sounds as WAV files and exits, with a folder for each material

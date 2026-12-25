@@ -13,6 +13,7 @@ use kira::track::MainTrackBuilder;
 use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, Tween};
 
 use crate::camera::Camera;
+use crate::limiter::Limiter;
 use crate::noise::Noise;
 use crate::random::Random;
 use crate::sound::{RATE, Sound};
@@ -104,7 +105,7 @@ impl Audio {
 fn settings<B: Backend>(backend_settings: B::Settings) -> AudioManagerSettings<B> {
     AudioManagerSettings {
         capacities: Default::default(),
-        main_track_builder: MainTrackBuilder::new().volume(VOLUME),
+        main_track_builder: MainTrackBuilder::new().with_effect(Limiter::new(VOLUME)),
         internal_buffer_size: 128,
         backend_settings,
     }
@@ -313,6 +314,7 @@ mod tests {
     use kira::backend::Renderer;
 
     use super::*;
+    use crate::limiter::{HIGHEST, START};
 
     const HIT: Sound = Sound::Hit(Material::Stone);
     const STEP: Sound = Sound::Step(Material::Stone);
@@ -578,14 +580,76 @@ mod tests {
         assert!(crowd > 0.0 && 1.5 * crowd < digging, "{crowd} {digging}");
     }
 
+    /// The highest value when this many blocks break around the player at the same moment.
+    fn highest_of(recorder: &mut Recorder, material: Material, count: usize) -> f32 {
+        let place = |n| 0.5 + 0.1 * (n / 2) as f32;
+        let side = |n| if n % 2 == 0 { -1.0 } else { 1.0 };
+        let blocks: Vec<_> = (0..count)
+            .map(|n| at(Sound::Break(material), side(n) * place(n)))
+            .collect();
+        recorder.player.playing.clear();
+        recorder.player.play(&blocks, &LISTENER, Instant::now());
+        let sides = recorder.record(Duration::from_millis(500));
+        (sides.iter().flatten()).fold(0.0, |high, sample| high.max(sample.abs()))
+    }
+
     #[test]
-    fn several_blocks_that_break_at_once_are_not_distorted() {
-        let mut recorder = Recorder::new();
+    fn blocks_that_break_at_once_are_never_cut_off() {
         for material in Material::ALL {
-            let blocks = [-2.0, -1.0, 1.0, 2.0].map(|x| at(Sound::Break(material), x));
-            let sides = recorder.play(&blocks);
-            let highest = (sides.iter().flatten()).fold(0.0_f32, |high, s| high.max(s.abs()));
-            assert!(highest < 0.99, "{material:?}: {highest}");
+            let mut recorder = Recorder::new();
+            for count in [2, 3, 4, 8, MOST] {
+                for _ in 0..25 {
+                    let highest = highest_of(&mut recorder, material, count);
+                    assert!(highest < HIGHEST + 1e-5, "{count} {material:?}: {highest}");
+                    assert!(highest > 0.02, "{count} {material:?}: {highest}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_block_is_not_changed_by_the_limit() {
+        for material in Material::ALL {
+            let mut recorder = Recorder::new();
+            for _ in 0..50 {
+                let highest = highest_of(&mut recorder, material, 1);
+                assert!(highest <= START, "{material:?}: {highest}");
+            }
+        }
+    }
+
+    #[test]
+    fn normal_play_is_hardly_turned_down() {
+        // Someone digs and builds while walking next to someone else. All of it falls together
+        // more often than in the game.
+        for material in Material::ALL {
+            let mut recorder = Recorder::new();
+            let start = Instant::now();
+            let pause = Duration::from_millis(250);
+            let mut highest = 0.0_f32;
+            for round in 0..240 {
+                let mut noises = vec![at(Sound::Hit(material), 2.0)];
+                if round % 2 == 0 {
+                    noises.push(Noise::own(Sound::Step(material)));
+                    noises.push(at(Sound::Step(material), -3.0));
+                }
+                match round % 4 {
+                    0 => {
+                        noises.extend([at(Sound::Break(material), 2.0), Noise::own(Sound::PickUp)])
+                    }
+                    2 => noises.push(at(Sound::Place(material), -2.0)),
+                    _ => {}
+                }
+                let now = start + pause * round;
+                recorder.player.play(&noises, &LISTENER, now);
+                let sides = recorder.record(pause);
+                highest = (sides.iter().flatten()).fold(highest, |high, s| high.max(s.abs()));
+            }
+            // How high it was before the limit.
+            let room = HIGHEST - START;
+            let before = START + room * ((highest - START).max(0.0) / room).atanh();
+            let turned_down = 20.0 * (before / highest.max(START)).log10();
+            assert!(turned_down < 2.0, "{material:?}: {turned_down} dB");
         }
     }
 

@@ -12,6 +12,7 @@ mod hair;
 mod hud;
 mod icons;
 mod light;
+mod limiter;
 mod mesh;
 mod network;
 mod noise;

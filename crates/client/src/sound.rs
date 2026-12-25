@@ -89,6 +89,11 @@ impl Sound {
     /// Makes the sound. It differs a little each time.
     pub fn make(self, random: &mut Random) -> Vec<f32> {
         let vary = random.next() - 0.5;
+        self.make_at(vary, random)
+    }
+
+    /// `vary` is the pitch, from -0.5 for the lowest to 0.5 for the highest.
+    fn make_at(self, vary: f32, random: &mut Random) -> Vec<f32> {
         let weight = match self {
             Self::Hit(Material::Stone) | Self::Break(Material::Stone) => HEAVY,
             _ => 1.0,
@@ -715,6 +720,35 @@ mod tests {
             let part = loudness(&samples) / (LOUDNESS * 10_f32.powf(sound.level() / 20.0));
             // Rounding off the peaks takes a little away.
             assert!((0.7..1.05).contains(&part), "{sound:?}: {part}");
+        }
+    }
+
+    /// The average frequency, where only the relation between two sounds means something.
+    fn brightness(samples: &[f32]) -> f32 {
+        let power: f32 = samples.iter().map(|sample| sample * sample).sum();
+        let changes: f32 = samples.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+        (changes / power).sqrt()
+    }
+
+    #[test]
+    fn repeated_sounds_differ_in_pitch_but_things_that_ring_only_slightly() {
+        for sound in Sound::all() {
+            // Compared with the middle pitch made from the same noise.
+            let pitches = (0..12).map(|number| {
+                let random = || Random::from_text(&format!("{number}"));
+                let mut same = random();
+                same.next();
+                brightness(&sound.make(&mut random())) / brightness(&sound.make_at(0.0, &mut same))
+            });
+            let (low, high) = pitches.fold((1.0_f32, 1.0_f32), |(low, high), pitch| {
+                (low.min(pitch), high.max(pitch))
+            });
+            let range = if sound.material().is_some_and(rings) {
+                0.004..0.03
+            } else {
+                0.06..0.2
+            };
+            assert!(range.contains(&(high - low)), "{sound:?}: {low} to {high}");
         }
     }
 
