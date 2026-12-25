@@ -155,7 +155,7 @@ impl Default for Look {
 }
 
 /// How the sides of a block are painted, and for some, its shape. The numbers are known to
-/// the client's shader.
+/// the shader.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pattern {
