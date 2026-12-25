@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error};
+
+use crate::picture::parse_color;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +15,9 @@ pub struct Texture {
     /// Whether pixels may be fully see-through.
     #[serde(default)]
     pub transparent: bool,
+    /// Colors of the raw image that become see-through.
+    #[serde(default, deserialize_with = "colors")]
+    pub clear: Vec<[u8; 3]>,
     /// Whether opposite edges must meet without a seam.
     #[serde(default = "yes")]
     pub tiles: bool,
@@ -20,6 +25,13 @@ pub struct Texture {
 
 fn yes() -> bool {
     true
+}
+
+fn colors<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<[u8; 3]>, D::Error> {
+    Vec::<String>::deserialize(input)?
+        .iter()
+        .map(|text| parse_color(text).map_err(D::Error::custom))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -43,6 +55,11 @@ pub fn parse(text: &str) -> Result<Vec<Texture>, String> {
         }
         if !names.insert(name) {
             return Err(format!("texture {name} is listed twice"));
+        }
+        if !texture.clear.is_empty() && !texture.transparent {
+            return Err(format!(
+                "texture {name} has `clear` colors, so it needs `transparent = true`"
+            ));
         }
     }
     Ok(textures)
@@ -80,5 +97,22 @@ mod tests {
         assert!(parse(&entry("../moss")).is_err());
         assert!(parse(&entry("")).is_err());
         assert!(parse(&(entry("moss") + &entry("moss"))).is_err());
+    }
+
+    #[test]
+    fn clear_colors_must_be_valid_and_allowed() {
+        let entry = |rest: &str| {
+            parse(&format!(
+                "[[texture]]\nname = \"pane\"\nprompt = \"x\"\n{rest}"
+            ))
+        };
+        let textures = entry("transparent = true\nclear = [\"c81e1e\", \"0a0B0c\"]").unwrap();
+        assert_eq!(textures[0].clear, [[200, 30, 30], [10, 11, 12]]);
+        for bad in ["#c81e1e", "c81e1", "red", ""] {
+            let rest = format!("transparent = true\nclear = [\"{bad}\"]");
+            assert!(entry(&rest).is_err(), "{bad:?} was accepted");
+        }
+        let error = entry("clear = [\"c81e1e\"]").unwrap_err();
+        assert!(error.contains("transparent = true"), "{error}");
     }
 }
