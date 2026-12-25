@@ -30,3 +30,4 @@ storage
 extractor
 workshop
 trade_depot
+bedrock

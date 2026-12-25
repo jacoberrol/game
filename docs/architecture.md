@@ -101,7 +101,8 @@ inputs = { ore = 1, coal = 1 }
   save. The protocol uses these numbers, never a fixed list of items. Every ID is listed in
   `data/published_ids.txt`, and a test fails if one disappears.
 - **Items are retired, not deleted.** A retired item can't be crafted, but existing ones
-  still work.
+  still work. The bottom of the world (`bottom` in `data/worldgen.toml`) is retired from the
+  start, which keeps it out of the endless inventory of solo players too.
 - **Recipes can take any item as input,** and an item can have several recipes. The current
   "raw resources only" rule is a design check that can be relaxed without code changes to
   crafting.

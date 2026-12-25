@@ -50,6 +50,20 @@ at = [1005, 40, 1050]
 size = [1, 1, 1]
 block = "lantern"
 
+# A cave at the bottom of the world, with a pit. `--from 1005,4.6,1058 --pitch -25`
+[[fill]]
+at = [1000, 2, 1050]
+size = [10, 4, 10]
+
+[[fill]]
+at = [1002, 1, 1051]
+size = [6, 1, 5]
+
+[[fill]]
+at = [1007, 2, 1050]
+size = [1, 1, 1]
+block = "lantern"
+
 # Rock that sticks out of the hill
 [[build]]
 at = [1006, 61, 1053]

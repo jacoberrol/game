@@ -375,8 +375,8 @@ fn an_endless_inventory_has_all_but_retired_items_and_never_changes() {
     let catalog = Catalog::parse(&items, RECIPES).unwrap();
     let mut bag = Inventory::endless(&catalog);
     let before = bag.clone();
-    let kinds = catalog.items().len() - 1;
-    assert_eq!(bag.counts().count(), kinds);
+    let kinds = (catalog.items().iter()).filter(|item| !item.retired);
+    assert_eq!(bag.counts().count(), kinds.count());
     assert_eq!(bag.room(), Inventory::ENDLESS);
 
     bag.take(&counts(&[("wood", 5000), ("storage", 1)]))
