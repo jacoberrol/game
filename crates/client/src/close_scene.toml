@@ -11,6 +11,11 @@ P = "planks"
 G = "glass"
 R = "rock"
 C = "coal_seam"
+T = "roof_tile"
+F = "cloth_block"
+M = "metal_block"
+O = "lantern"
+B = "storage"
 
 # Level ground for the house, and to stand on
 [[fill]]
@@ -57,7 +62,7 @@ layers = [
 """
 PPS""",
 """
-P_G""",
+O_G""",
 ]
 
 # The house
@@ -81,7 +86,7 @@ layers = [
 .S_____S.
 .S_____S.
 .LSS_SSL.
-.........""",
+.S...BB..""",
 """
 .........
 .LPPPPPL.
@@ -90,7 +95,7 @@ layers = [
 .G_____G.
 .P_____P.
 .LGP_PGL.
-.........""",
+.O.......""",
 """
 .........
 .LPPPPPL.
@@ -99,50 +104,64 @@ layers = [
 .P_____P.
 .P_____P.
 .LPPPPPL.
-.........""",
+...FFF...""",
 """
-S_______S
-SLLLLLLLS
-SP_____PS
-SP_____PS
-SP_____PS
-SP_____PS
-SLLLLLLLS
-S_______S""",
+T_______T
+TLLLLLLLT
+TP_____PT
+TP_____PT
+TP_____PT
+TP_____PT
+TLLLLLLLT
+T_______T""",
 """
-_S_____S_
-_SPPPPPS_
-_S_____S_
-_S_____S_
-_S_____S_
-_S_____S_
-_SPPGPPS_
-_S_____S_""",
+_T_____T_
+_TPPPPPT_
+_T_____T_
+_T_____T_
+_T_____T_
+_T_____T_
+_TPPGPPT_
+_T_____T_""",
 """
-__S___S__
-__SPPPS__
-__S___S__
-__S___S__
-__S___S__
-__S___S__
-__SPPPS__
-__S___S__""",
+__T___T__
+__TPPPT__
+__T___T__
+__T___T__
+__T___T__
+__T___T__
+__TPPPT__
+__T___T__""",
 """
-___S_S___
-___SPS___
-___S_S___
-___S_S___
-___S_S___
-___S_S___
-___SPS___
-___S_S___""",
+___T_T___
+___TPT___
+___T_T___
+___T_T___
+___T_T___
+___T_T___
+___TPT___
+___T_T___""",
 """
-____S____
-____S____
-____S____
-____S____
-____S____
-____S____
-____S____
-____S____""",
+____T____
+____T____
+____T____
+____T____
+____T____
+____T____
+____T____
+____T____""",
+]
+
+# A chimney
+[[build]]
+at = [1001, 66, 1053]
+layers = [
+"""
+M""",
+"""
+M""",
+"""
+M""",
+"""
+M""",
 ]
