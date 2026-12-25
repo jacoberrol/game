@@ -81,6 +81,15 @@ impl Settings {
         )
     }
 
+    /// Width of a player along x and z.
+    pub fn width(&self) -> f64 {
+        self.width
+    }
+
+    pub fn height(&self) -> f64 {
+        self.height
+    }
+
     /// Height of the eyes above the feet.
     pub fn eye_height(&self) -> f64 {
         self.eye_height

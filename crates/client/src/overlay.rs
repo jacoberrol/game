@@ -1,0 +1,166 @@
+//! Text over the scene: the status in a corner, messages, and the names of players.
+
+use egui::{Align2, Color32, FontId, Pos2, Rect};
+use glam::Vec3;
+
+use crate::camera::Camera;
+use crate::render::{Gpu, PlayerBox};
+use crate::session::Message;
+
+/// How far away names can be read, in blocks.
+const NAME_DISTANCE: f32 = 32.0;
+/// Space between a player and the name, in blocks.
+const NAME_GAP: f32 = 0.25;
+
+/// A name and the top of the player it belongs to.
+pub struct Name {
+    pub text: String,
+    position: Vec3,
+}
+
+impl Name {
+    pub fn above(player: &PlayerBox, text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            position: player.feet + Vec3::Y * (player.size.y + NAME_GAP),
+        }
+    }
+}
+
+/// What to show.
+pub struct Contents<'a> {
+    pub camera: &'a Camera,
+    pub status: Vec<String>,
+    pub message: Option<&'a Message>,
+    pub names: &'a [Name],
+}
+
+/// Draws over `target` and returns what egui asks of the window.
+pub fn draw(
+    context: &egui::Context,
+    renderer: &mut egui_wgpu::Renderer,
+    gpu: &Gpu,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    input: egui::RawInput,
+    contents: &Contents,
+) -> egui::PlatformOutput {
+    let Gpu { device, queue, .. } = gpu;
+    let mut output = context.run_ui(input, |ui| {
+        let context = ui.ctx();
+        draw_names(context, contents.camera, contents.names);
+        if !contents.status.is_empty() {
+            egui::Area::new(egui::Id::unique("status"))
+                .fixed_pos((8.0, 8.0))
+                .interactable(false)
+                .show(context, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        // Otherwise lines wrap at the width of the frame before.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        for line in &contents.status {
+                            ui.monospace(line);
+                        }
+                    });
+                });
+        }
+        if let Some(message) = contents.message {
+            egui::Area::new(egui::Id::unique("message"))
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .interactable(false)
+                .show(context, |ui| {
+                    let frame = egui::Frame::popup(ui.style()).inner_margin(16.0);
+                    frame.show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.heading(&message.title);
+                        for line in &message.lines {
+                            ui.label(line);
+                        }
+                    });
+                });
+        }
+    });
+
+    let triangles = context.tessellate(output.shapes, output.pixels_per_point);
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [target.width(), target.height()],
+        pixels_per_point: output.pixels_per_point,
+    };
+    for (id, deltas) in output.textures_delta.set.drain() {
+        for delta in deltas {
+            renderer.update_texture(device, queue, id, &delta);
+        }
+    }
+    // Only paint callbacks return commands to submit, and there are none.
+    renderer.update_buffers(device, queue, encoder, &triangles, &screen);
+    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("overlay"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &target.create_view(&Default::default()),
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    renderer.render(&mut pass.forget_lifetime(), &triangles, &screen);
+    for id in output.textures_delta.free.drain() {
+        renderer.free_texture(&id);
+    }
+    output.platform_output
+}
+
+/// Draws names behind everything else in the overlay.
+fn draw_names(context: &egui::Context, camera: &Camera, names: &[Name]) {
+    let painter = context.layer_painter(egui::LayerId::background());
+    let screen = context.content_rect();
+    for name in names {
+        let Some(position) = on_screen(camera, name.position, screen) else {
+            continue;
+        };
+        let text = painter.layout_no_wrap(
+            name.text.clone(),
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        let place = Align2::CENTER_BOTTOM.anchor_size(position, text.size());
+        painter.rect_filled(place.expand(3.0), 3.0, Color32::from_black_alpha(140));
+        painter.galley(place.min, text, Color32::WHITE);
+    }
+}
+
+/// Where a point is on the screen, or `None` if it is behind the camera or too far away for
+/// a name.
+fn on_screen(camera: &Camera, point: Vec3, screen: Rect) -> Option<Pos2> {
+    if camera.position.distance(point) > NAME_DISTANCE {
+        return None;
+    }
+    let clip = camera.view_projection(screen.aspect_ratio()) * point.extend(1.0);
+    if clip.w <= 0.0 {
+        return None;
+    }
+    let right = (clip.x / clip.w + 1.0) / 2.0;
+    let down = (1.0 - clip.y / clip.w) / 2.0;
+    Some(screen.min + screen.size() * egui::vec2(right, down))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_placed_over_points_ahead_and_near() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let place = |x, y, z| on_screen(&camera, Vec3::new(x, y, z), screen);
+
+        let center = place(0.0, 0.0, -10.0).unwrap();
+        assert!(center.distance(screen.center()) < 0.01, "{center}");
+        let right_and_up = place(1.0, 1.0, -10.0).unwrap();
+        assert!(right_and_up.x > 100.0 && right_and_up.y < 50.0);
+        assert_eq!(place(0.0, 0.0, 10.0), None);
+        assert_eq!(place(0.0, 0.0, -33.0), None);
+    }
+}

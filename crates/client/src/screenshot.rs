@@ -1,14 +1,25 @@
-//! Draws the terrain around spawn to a PNG file without a window.
+//! Draws the terrain around spawn and a sample player to a PNG file without a window.
 
 use std::error::Error;
 use std::path::Path;
 
-use glam::Vec3;
+use game_core::catalog::{Catalog, ItemNumbers};
+use game_core::position::BlockPos;
+use game_core::worldgen::{self, WorldGenerator};
+use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+use glam::{Vec2, Vec3};
 
 use crate::camera::Camera;
-use crate::render::{Gpu, Scene};
-use crate::terrain::{Terrain, VIEW_DISTANCE};
+use crate::overlay::{self, Contents, Name};
+use crate::render::{Gpu, PlayerBox, Scene};
+use crate::terrain::{Terrain, VIEW_DISTANCE, chunk_positions, columns_in_view};
 use crate::world::World;
+
+const ITEMS: &str = include_str!("../../../data/items.toml");
+const RECIPES: &str = include_str!("../../../data/recipes.toml");
+const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
+const MOVEMENT: &str = include_str!("../../../data/movement.toml");
+const SEED: u64 = 1;
 
 const SIZE: wgpu::Extent3d = wgpu::Extent3d {
     width: 1280,
@@ -26,7 +37,7 @@ pub fn save(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Draws the terrain and returns its pixels as sRGB with alpha.
+/// Draws the scene and returns its pixels as sRGB with alpha.
 fn draw() -> Result<Vec<u8>, Box<dyn Error>> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -48,11 +59,43 @@ fn draw() -> Result<Vec<u8>, Box<dyn Error>> {
         mapped_at_creation: false,
     });
 
-    let world = World::load()?;
+    let catalog = Catalog::parse(ITEMS, RECIPES)?;
+    let mut numbers = ItemNumbers::default();
+    numbers.extend(&catalog)?;
+    let settings = worldgen::Settings::parse(WORLDGEN, &catalog)?;
+    let generator = WorldGenerator::new(SEED, &settings, &numbers)?;
+    let entries = numbers
+        .entries()
+        .map(|(number, id)| (number, id.to_owned()));
+    let world = World::parse(ITEMS, RECIPES, MOVEMENT, entries)?;
+
+    let spawn = generator.spawn();
+    let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
     // A little above spawn, turned to show hills, trees and plants.
-    let camera = Camera::new(world.spawn() + Vec3::Y * 8.0, 2.3, -0.15);
+    let camera = Camera::new(spawn + Vec3::Y * 7.5, 2.3, -0.15);
     let mut scene = Scene::new(&gpu, target.format(), &world.textures);
-    let mut terrain = Terrain::new(world, VIEW_DISTANCE);
+    let mut terrain = Terrain::new(world.looks, VIEW_DISTANCE);
+    // Includes the neighbors of everything in view.
+    let reach = VIEW_DISTANCE + 1.5 * CHUNK_SIZE as f32;
+    for column in columns_in_view(camera.position, reach) {
+        let chunks = chunk_positions(column).map(|pos| generator.chunk(pos));
+        terrain.insert(column, chunks.collect());
+    }
+
+    // On the ground, in front of the camera.
+    let (x, z) = (spawn.x + 9.0, spawn.z + 10.0);
+    let is_ground = |y: &i32| {
+        let block = BlockPos::new(x as i32, *y, z as i32).and_then(|pos| terrain.block(pos));
+        world.solid.is_solid(block)
+    };
+    let ground = (0..WORLD_HEIGHT as i32).rev().find(is_ground);
+    let feet = Vec3::new(x, ground.map_or(0, |y| y + 1) as f32, z);
+    let size = Vec2::new(
+        world.movement.width() as f32,
+        world.movement.height() as f32,
+    );
+    let player = PlayerBox::new(1, feet, 0.5, size);
+
     loop {
         scene.update(&gpu, &mut terrain, &camera, usize::MAX);
         if terrain.is_complete() {
@@ -62,7 +105,25 @@ fn draw() -> Result<Vec<u8>, Box<dyn Error>> {
     }
 
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    scene.draw(&gpu, &mut encoder, &target, &camera);
+    scene.draw(&gpu, &mut encoder, &target, &camera, &[player]);
+    let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32);
+    overlay::draw(
+        &egui::Context::default(),
+        &mut egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default()),
+        &gpu,
+        &mut encoder,
+        &target,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            ..Default::default()
+        },
+        &Contents {
+            camera: &camera,
+            status: Vec::new(),
+            message: None,
+            names: &[Name::above(&player, "Player")],
+        },
+    );
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
