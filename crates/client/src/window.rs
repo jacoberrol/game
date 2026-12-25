@@ -5,6 +5,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytemuck::Zeroable;
 use game_core::movement::Input;
 use glam::{Vec2, Vec3};
 use winit::application::ApplicationHandler;
@@ -18,14 +19,14 @@ use crate::camera::Camera;
 use crate::overlay::{self, Contents, Name};
 use crate::render::{Gpu, PlayerBox, Scene};
 use crate::session::Session;
-use crate::world::unknown_texture;
+use crate::world::Material;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
 /// hidden.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Bytes of new terrain to accept in one frame. More could make the frame late.
-const UPLOAD_LIMIT: usize = 512 * 1024;
+const UPLOAD_LIMIT: u64 = 512 * 1024;
 
 /// Opens the window, joins the server and runs until the window is closed.
 pub fn run(server: String, name: String) -> Result<(), Box<dyn Error>> {
@@ -174,7 +175,7 @@ impl GameWindow {
         );
         let mut game = Self {
             // Empty until the server sends the world.
-            scene: Scene::new(&gpu, surface_config.format, &[unknown_texture()]),
+            scene: Scene::new(&gpu, surface_config.format, &[Material::zeroed()]),
             session,
             egui_renderer: egui_wgpu::Renderer::new(
                 &gpu.device,
@@ -241,8 +242,8 @@ impl GameWindow {
 
     /// Takes in news from the server and moves the player. Returns when to do so again.
     fn advance(&mut self, now: Instant) -> Instant {
-        if let Some(textures) = self.session.receive() {
-            self.scene = Scene::new(&self.gpu, self.surface_config.format, &textures);
+        if let Some(materials) = self.session.receive() {
+            self.scene = Scene::new(&self.gpu, self.surface_config.format, &materials);
         }
         if self.session.tick(now, self.controls.input(&self.camera)) {
             self.controls.tapped.clear();

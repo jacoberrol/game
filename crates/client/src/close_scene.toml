@@ -1,0 +1,148 @@
+# The house in the picture that `--screenshot --close` draws. It is not in the game.
+position = [1006.3, 61.6, 1066.4]
+yaw = 0.0
+pitch = 0.1
+
+# In the layers below, a dot keeps what is there and an underscore is air.
+[blocks]
+S = "stone_brick"
+L = "log"
+P = "planks"
+G = "glass"
+R = "rock"
+C = "coal_seam"
+
+# Level ground for the house, and to stand on
+[[fill]]
+at = [994, 61, 1047]
+size = [11, 12, 11]
+
+[[fill]]
+at = [992, 57, 1060]
+size = [26, 2, 12]
+block = "dirt"
+
+[[fill]]
+at = [992, 59, 1060]
+size = [26, 1, 12]
+block = "grass"
+
+[[fill]]
+at = [992, 60, 1060]
+size = [26, 4, 12]
+
+# Rock that sticks out of the hill
+[[build]]
+at = [1006, 61, 1053]
+layers = [
+"""
+RRRRRR.
+RRRRCR.
+RCRRRR.""",
+"""
+.RRRRR.
+.RRRCR.
+..CCRR.""",
+"""
+.RRRR..
+..RCR..""",
+"""
+..RR...""",
+]
+
+# Some blocks placed on their own
+[[build]]
+at = [1003, 61, 1057]
+layers = [
+"""
+PPS""",
+"""
+P_G""",
+]
+
+# The house
+[[build]]
+at = [995, 60, 1048]
+layers = [
+"""
+.........
+.SSSSSSS.
+.SSSSSSS.
+.SSSSSSS.
+.SSSSSSS.
+.SSSSSSS.
+.SSSSSSS.
+.........""",
+"""
+.........
+.LSSSSSL.
+.S_____S.
+.S_____S.
+.S_____S.
+.S_____S.
+.LSS_SSL.
+.........""",
+"""
+.........
+.LPPPPPL.
+.P_____P.
+.G_____G.
+.G_____G.
+.P_____P.
+.LGP_PGL.
+.........""",
+"""
+.........
+.LPPPPPL.
+.P_____P.
+.P_____P.
+.P_____P.
+.P_____P.
+.LPPPPPL.
+.........""",
+"""
+S_______S
+SLLLLLLLS
+SP_____PS
+SP_____PS
+SP_____PS
+SP_____PS
+SLLLLLLLS
+S_______S""",
+"""
+_S_____S_
+_SPPPPPS_
+_S_____S_
+_S_____S_
+_S_____S_
+_S_____S_
+_SPPGPPS_
+_S_____S_""",
+"""
+__S___S__
+__SPPPS__
+__S___S__
+__S___S__
+__S___S__
+__S___S__
+__SPPPS__
+__S___S__""",
+"""
+___S_S___
+___SPS___
+___S_S___
+___S_S___
+___S_S___
+___S_S___
+___SPS___
+___S_S___""",
+"""
+____S____
+____S____
+____S____
+____S____
+____S____
+____S____
+____S____
+____S____""",
+]
