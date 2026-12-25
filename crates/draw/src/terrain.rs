@@ -51,6 +51,18 @@ fn column_of(origin: IVec3) -> Column {
     origin.xz() >> CHUNK_SIZE.ilog2()
 }
 
+/// The lowest corners of all chunks with a block that is up to `far` blocks away from `place`
+/// along each axis. None are above or below the world.
+fn chunks_near(place: IVec3, far: i32) -> impl Iterator<Item = IVec3> {
+    let bits = CHUNK_SIZE.ilog2();
+    let [low, high] = [place - far, place + far].map(|end| end >> bits);
+    let layers = low.y.max(0)..=high.y.min((WORLD_HEIGHT / CHUNK_SIZE) as i32 - 1);
+    layers.flat_map(move |y| {
+        (low.z..=high.z)
+            .flat_map(move |z| (low.x..=high.x).map(move |x| IVec3::new(x, y, z) << bits))
+    })
+}
+
 /// How far a column is from `position` sideways, in blocks. 0 inside the column.
 pub fn distance(column: Column, position: Vec3) -> f32 {
     let start = column.as_vec2() * CHUNK;
@@ -285,21 +297,12 @@ impl Terrain {
     /// `changes_way` is whether the block there now lets more or less light through.
     fn outdate_glow(&mut self, place: IVec3, changes_way: bool) {
         let near = self.sources_around(column_of(place));
-        let bits = CHUNK_SIZE.ilog2();
         // The border of a chunk is part of its light.
-        let far = i32::from(MAX_LIGHT) + 2;
-        let [low, high] = [-far, far].map(|far| (place + far) >> bits);
-        for y in low.y.max(0)..=high.y.min((WORLD_HEIGHT / CHUNK_SIZE) as i32 - 1) {
-            for z in low.z..=high.z {
-                for x in low.x..=high.x {
-                    let origin = IVec3::new(x, y, z) << bits;
-                    if near.iter().any(|source| {
-                        (changes_way || source.0 == place)
-                            && glow::reaches_through(*source, place, origin)
-                    }) {
-                        self.outdate(origin, |change| change.glow = true);
-                    }
-                }
+        for origin in chunks_near(place, i32::from(MAX_LIGHT) + 2) {
+            if near.iter().any(|source| {
+                (changes_way || source.0 == place) && glow::reaches_through(*source, place, origin)
+            }) {
+                self.outdate(origin, |change| change.glow = true);
             }
         }
     }
@@ -325,16 +328,9 @@ impl Terrain {
 
     /// Has all chunks built again that show a change at `place`.
     fn outdate_around(&mut self, place: IVec3) {
-        let bits = CHUNK_SIZE.ilog2();
-        let [low, high] = [-REACH, REACH].map(|reach| (place + reach) >> bits);
-        for y in low.y.max(0)..=high.y.min((WORLD_HEIGHT / CHUNK_SIZE) as i32 - 1) {
-            for z in low.z..=high.z {
-                for x in low.x..=high.x {
-                    let origin = IVec3::new(x, y, z) << bits;
-                    if self.shows_change(origin, place) {
-                        self.outdate(origin, |change| change.mesh = true);
-                    }
-                }
+        for origin in chunks_near(place, REACH) {
+            if self.shows_change(origin, place) {
+                self.outdate(origin, |change| change.mesh = true);
             }
         }
     }
