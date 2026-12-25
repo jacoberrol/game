@@ -96,8 +96,9 @@ are worth competing for.
 - There are sounds for hitting a block while digging, a block breaking, placing, picking something
   up, steps, jumping, landing, and choosing in the item bar.
 - Digging, placing and steps sound like the material: earth, stone, wood, metal, glass, cloth or
-  leaves. They are dull impacts with some grit, not notes. Only metal rings on after a hit, and
-  shoes dampen it **(all chosen by Jake)**.
+  leaves. Digging and placing are dull impacts with some grit, not notes. Only metal rings on
+  after a hit **(all chosen by Jake)**.
+- Steps are subtle: a soft shoe rolls onto the ground and does not hit it **(chosen by Jake)**.
 - Repeated sounds differ a little, so that digging does not sound like a machine.
 - The blocks that others dig and place, and their steps, are heard from their direction and fade
   with distance: blocks up to 32 m away, and steps up to 20 m. The steps of others are quiet, so

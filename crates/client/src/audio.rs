@@ -27,7 +27,7 @@ const NEAR: f32 = 5.0;
 const FAR: f32 = 32.0;
 const FAR_STEPS: f32 = 20.0;
 /// How loud the steps of others are compared with the player's own.
-const STEPS_OF_OTHERS: f32 = 0.4;
+const STEPS_OF_OTHERS: f32 = 0.6;
 
 /// The most sounds at the same time, and how many of them can be steps of others.
 const MOST: usize = 24;
@@ -578,6 +578,29 @@ mod tests {
         let digging = play_often(&[at(HIT, 2.0)], Duration::from_millis(250));
         println!("crowd {crowd}, digging {digging}");
         assert!(crowd > 0.0 && 1.5 * crowd < digging, "{crowd} {digging}");
+    }
+
+    #[test]
+    fn steps_of_others_are_quieter_than_own_ones_but_not_lost() {
+        let mut recorder = Recorder::new();
+        let mut average = |noise| {
+            let one = |_| {
+                // The clock hardly goes on here, so the last one would still count.
+                recorder.player.playing.clear();
+                recorder.play(&[noise]).map(|side| energy(&side))
+            };
+            (0..30)
+                .map(one)
+                .map(|[left, right]| left + right)
+                .sum::<f32>()
+        };
+        let own = average(Noise::own(STEP));
+        let mut part = |distance| average(at(STEP, distance)) / own;
+        let beside = part(1.5);
+        assert!((0.25..0.5).contains(&beside), "{beside}");
+        let (near, far) = (part(8.0), part(15.0));
+        assert!((0.1..0.5).contains(&(near / beside)), "{near} {beside}");
+        assert!((0.001..0.1).contains(&(far / beside)), "{far} {beside}");
     }
 
     /// The highest value when this many blocks break around the player at the same moment.
