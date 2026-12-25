@@ -285,6 +285,32 @@ fn rejects_impossible_digging_and_tools() {
 }
 
 #[test]
+fn storages_are_blocks_with_a_limit() {
+    let parse = |extra: &str| Catalog::parse(&items(&[("box", extra)]), NO_RECIPES);
+    let block = "block = { solid = true }\n";
+    for limit in [1, 1_000_000] {
+        let catalog = parse(&format!("{block}storage = {{ limit = {limit} }}")).unwrap();
+        let storage = catalog.item("box").unwrap().storage.as_ref();
+        assert_eq!(storage.unwrap().limit, limit);
+    }
+    for wrong in [
+        "storage = { limit = 5 }".to_owned(),
+        format!("{block}storage = {{ limit = 0 }}"),
+        format!("{block}storage = {{ limit = 1000001 }}"),
+    ] {
+        let error = parse(&wrong).unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::Storage { item, .. } if item == "box"),
+            "{wrong}: {error}"
+        );
+    }
+    for wrong in ["{}", "{ limit = -1 }", "{ limit = 5, size = 1 }"] {
+        let error = parse(&format!("{block}storage = {wrong}")).unwrap_err();
+        assert!(matches!(error, CatalogError::Items(_)), "{wrong}");
+    }
+}
+
+#[test]
 fn deposits_are_the_only_blocks_that_cannot_be_dug() {
     let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
     for item in catalog.items().iter().filter(|item| item.block.is_some()) {

@@ -3,6 +3,7 @@
 //! The functions read the world through `block_at`, which returns `None` where the chunk is
 //! not loaded.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::Deserialize;
@@ -78,6 +79,8 @@ pub struct BlockRules {
     solid: SolidBlocks,
     /// Indexed by block number. `None` for air and for what is not a block in the catalog.
     blocks: Vec<Option<Block>>,
+    /// By block number, for those that store items.
+    storage_limits: HashMap<u16, u32>,
 }
 
 impl BlockRules {
@@ -88,12 +91,27 @@ impl BlockRules {
             settings,
             solid: SolidBlocks::new(catalog, numbers),
             blocks,
+            storage_limits: (numbers.entries())
+                .filter_map(|(number, id)| {
+                    Some((number, catalog.item(id)?.storage.as_ref()?.limit))
+                })
+                .collect(),
         }
     }
 
     /// How to dig a block, or `None` if it cannot be dug.
     pub fn dig(&self, block: u16) -> Option<&Dig> {
         self.block(block)?.dig.as_ref()
+    }
+
+    /// How many items a block can store, or `None` if it is no storage.
+    pub fn storage_limit(&self, block: u16) -> Option<u32> {
+        self.storage_limits.get(&block).copied()
+    }
+
+    /// Whether a block is within reach of the eyes, in any direction.
+    pub fn reaches(&self, eye: [f64; 3], block: BlockPos) -> bool {
+        self.settings.reaches(eye, block)
     }
 
     fn block(&self, block: u16) -> Option<&Block> {
@@ -180,7 +198,7 @@ impl BlockRules {
         };
         let is_block = |pos| block_at(pos).is_some_and(|block| block != AIR);
         let mut neighbors = SIDES.iter().filter_map(|&side| neighbor(place, side));
-        self.settings.reaches(movement.eye(builder), place)
+        self.reaches(movement.eye(builder), place)
             && block_at(place) == Some(AIR)
             && neighbors.any(is_block)
             && !(kind.solid

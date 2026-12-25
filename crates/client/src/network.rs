@@ -16,9 +16,9 @@ use game_core::movement;
 use game_core::position::BlockPos;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_proto::{
-    ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS, MAX_SERVER_MESSAGE_SIZE,
-    MoveAnswer, MoveRefusal, PROTOCOL_VERSION, Positions, ServerMessage, Vector, Welcome,
-    client_message, move_answer, server_message,
+    BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS,
+    MAX_SERVER_MESSAGE_SIZE, MoveAnswer, MoveRefusal, PROTOCOL_VERSION, Positions, ServerMessage,
+    StorageClosed, StorageContents, Vector, Welcome, client_message, move_answer, server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -84,6 +84,10 @@ pub enum Event {
     ChangedBlocks(Vec<(BlockPos, u16)>),
     /// Everything that the player carries now.
     Inventory(Inventory),
+    /// Everything in a storage that the player opened. The limit is not known here.
+    StorageContents(BlockPos, Inventory),
+    /// The player can no longer use this storage.
+    StorageClosed(BlockPos),
     /// The server's answer to the request with this ID: where the player's feet are now, or why
     /// they stay where they were.
     MoveAnswer {
@@ -448,13 +452,18 @@ fn read_message(
         Message::ChangedBlocks(changed) => {
             check_count(changed.blocks.len(), MAX_CHANGED_BLOCKS, "changed blocks")?;
             let blocks = changed.blocks.iter().map(read_changed_block);
-            let blocks = blocks.collect::<Option<_>>();
-            Ok(Event::ChangedBlocks(
-                blocks.ok_or("a block outside the world")?,
-            ))
+            Ok(Event::ChangedBlocks(blocks.collect::<Result<_, _>>()?))
         }
         Message::Inventory(inventory) => Ok(Event::Inventory(items.read(inventory)?)),
         Message::MoveAnswer(answer) => read_move_answer(answer),
+        Message::StorageContents(StorageContents { position, contents }) => {
+            let pos = read_block(position)?;
+            let contents = items.read(contents.ok_or("a storage without contents")?)?;
+            Ok(Event::StorageContents(pos, contents))
+        }
+        Message::StorageClosed(StorageClosed { position }) => {
+            Ok(Event::StorageClosed(read_block(position)?))
+        }
         Message::Welcome(_) => Err("a second welcome".to_owned()),
         Message::Pong(_) => Err("a pong without a ping".to_owned()),
     }
@@ -529,10 +538,14 @@ fn read_clock(clock: game_proto::Clock) -> Result<ServerClock, &'static str> {
     })
 }
 
-fn read_changed_block(changed: &ChangedBlock) -> Option<(BlockPos, u16)> {
-    let at = changed.position?;
-    let pos = BlockPos::new(at.x, at.y, at.z)?;
-    Some((pos, u16::try_from(changed.block).ok()?))
+fn read_changed_block(changed: &ChangedBlock) -> Result<(BlockPos, u16), &'static str> {
+    let block = u16::try_from(changed.block).map_err(|_| "a block number")?;
+    Ok((read_block(changed.position)?, block))
+}
+
+fn read_block(position: Option<BlockPosition>) -> Result<BlockPos, &'static str> {
+    let BlockPosition { x, y, z } = position.ok_or("a missing block position")?;
+    BlockPos::new(x, y, z).ok_or("a block outside the world")
 }
 
 fn read_column(message: &ChunkColumn) -> Result<Event, String> {
@@ -732,6 +745,38 @@ mod tests {
         for number in [0, 2, 70_000] {
             assert!(read_later(Message::Inventory(inventory([(number, 1)]))).is_err());
         }
+    }
+
+    #[test]
+    fn bad_storages_are_errors() {
+        let read = |x, contents| {
+            let position = Some(BlockPosition { x, y: 2, z: 3 });
+            read_later(Message::StorageContents(StorageContents {
+                position,
+                contents,
+            }))
+        };
+        // A storage can hold more than a player.
+        let Ok(Event::StorageContents(pos, contents)) = read(1, Some(inventory([(1, 9000)])))
+        else {
+            panic!("the contents are valid");
+        };
+        assert_eq!(pos, BlockPos::new(1, 2, 3).unwrap());
+        assert_eq!(contents.count("something new"), 9000);
+        assert!(read(-1, Some(inventory([]))).is_err());
+        assert!(read(1, None).is_err());
+        assert!(read(1, Some(inventory([(2, 1)]))).is_err());
+        let nowhere = StorageContents {
+            position: None,
+            contents: Some(inventory([])),
+        };
+        assert!(read_later(Message::StorageContents(nowhere)).is_err());
+
+        let closed = |position| read_later(Message::StorageClosed(StorageClosed { position }));
+        let position = |y| Some(BlockPosition { x: 1, y, z: 3 });
+        assert!(matches!(closed(position(2)), Ok(Event::StorageClosed(at)) if at == pos));
+        assert!(closed(position(-2)).is_err());
+        assert!(closed(None).is_err());
     }
 
     #[test]

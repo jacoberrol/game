@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use game_core::movement::Input;
+use game_core::position::BlockPos;
 use game_proto::Craft;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -27,8 +28,9 @@ use crate::light::Daylight;
 use crate::menu::Menu;
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
+use crate::page::{self, Change, Page};
 use crate::render::{Gpu, Highlight, Scene};
-use crate::session::{Hands, Session};
+use crate::session::{Hands, Session, StorageUse};
 use crate::solo::Solo;
 use crate::sound::Sound;
 use crate::time_skip::TimeSkip;
@@ -120,7 +122,7 @@ impl ApplicationHandler for App {
                 let pressed = state == ElementState::Pressed;
                 if game.controls.captured {
                     game.controls.mouse(button, pressed);
-                } else if pressed && !for_overlay && game.menu.is_none() {
+                } else if pressed && !for_overlay && game.page.is_none() {
                     // This click only gives the mouse to the game.
                     game.capture_mouse();
                 }
@@ -134,13 +136,13 @@ impl ApplicationHandler for App {
             // Repeats of a held key would press it again after switching the camera.
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
-                    let typing =
-                        (game.menu.as_ref()).map(|_| Menu::is_typing(game.egui_input.egui_ctx()));
+                    let context = game.egui_input.egui_ctx();
+                    let typing = (game.page.as_ref()).map(|page| page.is_typing(context));
                     let pressed = event.state.is_pressed();
                     match use_of(key, pressed, typing, game.controls.captured) {
                         KeyUse::Nothing => {}
-                        KeyUse::OpenMenu => game.open_menu(),
-                        KeyUse::CloseMenu => game.close_menu(),
+                        KeyUse::OpenPage => game.open_page(),
+                        KeyUse::ClosePage => game.close_page(),
                         KeyUse::FreeMouse => game.release_mouse(),
                         KeyUse::Sound => game.audio.toggle(),
                         KeyUse::Fly => {
@@ -148,6 +150,9 @@ impl ApplicationHandler for App {
                             if game.session.game_mut().is_some()
                                 && game.flight.toggle(&game.camera, &mut game.controls)
                             {
+                                if let Some(game) = game.session.game_mut() {
+                                    game.close_storage();
+                                }
                                 let place = game.camera.position;
                                 game.session.move_to(place, Instant::now());
                             }
@@ -202,7 +207,7 @@ struct GameWindow {
     bar: Bar,
     audio: Audio,
     /// While it is open. Then the mouse is free.
-    menu: Option<Menu>,
+    page: Option<Page>,
     /// Of the items in the current game, once there is one.
     icons: Option<Icons>,
     /// When to try again to draw the window, if that failed.
@@ -264,7 +269,7 @@ impl GameWindow {
             time_skip: TimeSkip::new(solo),
             bar: Bar::default(),
             audio: Audio::start(),
-            menu: None,
+            page: None,
             icons: None,
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
@@ -309,27 +314,47 @@ impl GameWindow {
 
     fn release_mouse(&mut self) {
         if self.controls.captured {
-            if let Err(error) = self.window.set_cursor_grab(CursorGrabMode::None) {
-                eprintln!("cannot release the mouse: {error}");
-            }
-            self.window.set_cursor_visible(true);
-            self.controls = Controls::default();
+            self.controls.release();
+            self.show_cursor();
         }
     }
 
-    /// Opens the menu, unless the player flies or is in no game yet. Then the player stops.
-    fn open_menu(&mut self) {
+    fn show_cursor(&self) {
+        if let Err(error) = self.window.set_cursor_grab(CursorGrabMode::None) {
+            eprintln!("cannot release the mouse: {error}");
+        }
+        self.window.set_cursor_visible(true);
+    }
+
+    /// Opens the storage that the player looks at, or otherwise the crafting menu. Nothing
+    /// happens if the player flies or is in no game yet.
+    fn open_page(&mut self) {
         if !self.flight.is_on()
             && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
         {
-            let search = String::new();
-            self.menu = Some(Menu::new(icons, &game.catalog, &game.inventory, search));
-            self.release_mouse();
+            let Camera {
+                position,
+                yaw,
+                pitch,
+                ..
+            } = self.camera;
+            let storage = game.target_storage(position.as_dvec3(), yaw.into(), pitch.into());
+            if let Some(block) = storage {
+                // The page opens once the server has sent the contents.
+                self.controls.open_storage(block);
+                return;
+            }
+            let menu = Menu::new(icons, &game.catalog, &game.inventory, String::new());
+            page::open(&mut self.page, Page::Crafting(menu), &mut self.controls);
+            self.show_cursor();
         }
     }
 
-    fn close_menu(&mut self) {
-        self.menu = None;
+    fn close_page(&mut self) {
+        self.page = None;
+        if let Some(game) = self.session.game_mut() {
+            game.close_storage();
+        }
         self.capture_mouse();
     }
 
@@ -345,8 +370,8 @@ impl GameWindow {
                     renderer.free_texture(&old.texture);
                 }
                 // The items, recipes and pictures can be others now.
-                self.controls.craft = None;
-                if let (Some(menu), Some(icons)) = (&mut self.menu, &self.icons) {
+                (self.controls.craft, self.controls.storage) = (None, None);
+                if let (Some(Page::Crafting(menu)), Some(icons)) = (&mut self.page, &self.icons) {
                     let search = std::mem::take(&mut menu.search);
                     *menu = Menu::new(icons, &game.catalog, &game.inventory, search);
                 }
@@ -356,12 +381,20 @@ impl GameWindow {
             self.flight.finish(moved, &mut self.camera, now);
         }
         let mut item = None;
+        let mut change = Change::Nothing;
         if let Some(game) = self.session.game_mut() {
             self.bar.update(&game.catalog, &game.inventory);
-            if let (Some(menu), Some(icons)) = (&mut self.menu, &self.icons) {
-                menu.follow(icons, &game.catalog, &game.inventory);
+            if let Some(icons) = &self.icons {
+                change = page::follow(&mut self.page, game, icons, &mut self.controls);
             }
             item = (self.bar.item()).and_then(|item| game.numbers.number(item));
+        }
+        match change {
+            Change::Nothing => {}
+            Change::Opened => self.show_cursor(),
+            // The player can be in another window, which must keep the mouse.
+            Change::Closed if self.window.has_focus() => self.capture_mouse(),
+            Change::Closed => {}
         }
         if let Some(look) = self.session.take_first_look() {
             (self.camera.yaw, self.camera.pitch) = (look.yaw as f32, look.pitch as f32);
@@ -449,7 +482,7 @@ impl GameWindow {
                 let in_air = game.is_in_air(feet);
                 players.extend(self.flight.body(look, feet, in_air, now));
             }
-            if let (false, Some(icons)) = (self.flight.is_on() || self.menu.is_some(), &self.icons)
+            if let (false, Some(icons)) = (self.flight.is_on() || self.page.is_some(), &self.icons)
             {
                 let eye = self.camera.position.as_dvec3();
                 let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());
@@ -494,12 +527,10 @@ impl GameWindow {
                 message: self.session.message(now).as_ref(),
                 names: &names,
                 hud: hud.as_ref(),
-                menu: self.menu.as_mut(),
+                page: self.page.as_mut(),
             },
         );
-        if let Some(craft) = self.menu.as_mut().and_then(Menu::take_craft) {
-            self.controls.craft = Some(craft);
-        }
+        self.controls.choose(self.page.as_mut());
         // egui shows the cursor when it changes it, so leave it alone while it is captured.
         if !self.controls.captured {
             self.egui_input
@@ -519,8 +550,8 @@ impl GameWindow {
 #[derive(Debug, PartialEq)]
 enum KeyUse {
     Nothing,
-    OpenMenu,
-    CloseMenu,
+    OpenPage,
+    ClosePage,
     FreeMouse,
     Sound,
     Fly,
@@ -531,21 +562,21 @@ enum KeyUse {
     Move,
 }
 
-/// `typing` is whether the player types in the menu, or `None` while it is closed.
+/// `typing` is whether the player types in the open page, or `None` if there is none.
 fn use_of(key: KeyCode, pressed: bool, typing: Option<bool>, captured: bool) -> KeyUse {
     if let Some(is_typing) = typing {
-        // Everything else is for the menu itself.
+        // Everything else is for the page itself.
         let closes = key == KeyCode::Escape || (key == KeyCode::KeyE && !is_typing);
         return if closes && pressed {
-            KeyUse::CloseMenu
+            KeyUse::ClosePage
         } else {
             KeyUse::Nothing
         };
     }
     match key {
-        // Letting go of the key that closed the menu must not free the mouse again.
+        // Letting go of the key that closed the page must not free the mouse again.
         _ if !pressed => KeyUse::Move,
-        KeyCode::KeyE => KeyUse::OpenMenu,
+        KeyCode::KeyE => KeyUse::OpenPage,
         KeyCode::Escape => KeyUse::FreeMouse,
         KeyCode::KeyM => KeyUse::Sound,
         KeyCode::KeyF => KeyUse::Fly,
@@ -579,11 +610,34 @@ pub struct Controls {
     place_tapped: bool,
     /// What the player chose in the menu since the last tick.
     craft: Option<Craft>,
+    /// The same for a storage.
+    storage: Option<StorageUse>,
     /// What the wheel turned that is not a whole place yet.
     turned: f64,
 }
 
 impl Controls {
+    /// Gives the mouse back, and forgets the pressed keys.
+    pub fn release(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Opens a storage in the next tick.
+    pub fn open_storage(&mut self, block: BlockPos) {
+        self.storage = Some(StorageUse::Open(block));
+    }
+
+    /// Takes over what the player chose in the open page.
+    pub fn choose(&mut self, page: Option<&mut Page>) {
+        match page {
+            Some(Page::Crafting(menu)) => self.craft = menu.take_craft().or(self.craft),
+            Some(Page::Storage(page)) => {
+                self.storage = page.take_move().map(StorageUse::Move).or(self.storage);
+            }
+            None => {}
+        }
+    }
+
     /// Forgets the pressed keys and keeps the mouse.
     pub fn release_keys(&mut self) {
         *self = Self {
@@ -593,10 +647,10 @@ impl Controls {
     }
 
     /// Presses since the last tick no longer count.
-    fn forget_taps(&mut self) {
+    pub fn forget_taps(&mut self) {
         self.tapped.clear();
         (self.dig_tapped, self.place_tapped) = (false, false);
-        self.craft = None;
+        (self.craft, self.storage) = (None, None);
     }
 
     fn mouse(&mut self, button: MouseButton, pressed: bool) {
@@ -623,11 +677,12 @@ impl Controls {
     }
 
     /// What the player does in the next tick with the chosen item.
-    fn hands(&self, item: Option<u16>) -> Hands {
+    pub fn hands(&self, item: Option<u16>) -> Hands {
         Hands {
             dig: self.digging || self.dig_tapped,
             place: item.filter(|_| self.place_tapped),
             craft: self.craft,
+            storage: self.storage,
         }
     }
 
@@ -683,7 +738,11 @@ impl FrameRate {
 
 #[cfg(test)]
 mod tests {
+    use game_core::catalog::Catalog;
+    use game_core::inventory::Inventory;
+
     use super::*;
+    use crate::world::tests::{ITEMS, RECIPES};
 
     #[test]
     fn keys_move_only_while_the_mouse_is_captured() {
@@ -721,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_do_nothing_else_while_the_menu_is_open() {
+    fn keys_do_nothing_else_while_a_page_is_open() {
         use KeyCode::*;
         let all = [Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit9, KeyT];
         let uses = |typing, pressed| {
@@ -731,7 +790,7 @@ mod tests {
                 .filter(|(what, _)| *what != KeyUse::Nothing)
                 .collect::<Vec<_>>()
         };
-        let closes = |key| (KeyUse::CloseMenu, key);
+        let closes = |key| (KeyUse::ClosePage, key);
         assert_eq!(uses(Some(true), true), [closes(Escape)]);
         assert_eq!(uses(Some(false), true), [closes(Escape), closes(KeyE)]);
         for typing in [true, false] {
@@ -739,12 +798,42 @@ mod tests {
         }
 
         let closed = uses(None, true);
-        assert_eq!(closed[1], (KeyUse::OpenMenu, KeyE));
+        assert_eq!(closed[1], (KeyUse::OpenPage, KeyE));
         assert_eq!(closed[3], (KeyUse::Sound, KeyM));
         assert_eq!(closed[7], (KeyUse::Choose(8), Digit9));
         assert_eq!(closed[8], (KeyUse::SkipTime, KeyT));
         // Otherwise, letting go of Escape after closing the menu would free the mouse.
         assert!((uses(None, false).iter()).all(|(what, _)| *what == KeyUse::Move));
+    }
+
+    #[test]
+    fn a_player_stops_walking_and_digging_when_a_page_opens() {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let icons = Icons::not_drawn(&catalog);
+        let menu = Menu::new(&icons, &catalog, &Inventory::new(9), String::new());
+        let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let mut controls = Controls {
+            captured: true,
+            ..Controls::default()
+        };
+        controls.key(KeyCode::KeyW, true);
+        controls.mouse(MouseButton::Left, true);
+        controls.forget_taps();
+        assert_eq!(controls.input(&camera).forward, 1.0);
+        assert!(controls.hands(None).dig);
+        controls.key(KeyCode::Space, true);
+
+        let mut page = None;
+        page::open(&mut page, Page::Crafting(menu), &mut controls);
+
+        assert!(page.is_some());
+        assert!(!controls.captured);
+        // Although the key is still down.
+        assert_eq!(controls.input(&camera), Input::default());
+        assert_eq!(controls.hands(None), Hands::default());
+        // Also after closing the page, until it is pressed again.
+        controls.captured = true;
+        assert_eq!(controls.input(&camera), Input::default());
     }
 
     #[test]
@@ -777,7 +866,7 @@ mod tests {
         let both = Hands {
             dig: true,
             place: Some(3),
-            craft: None,
+            ..Hands::default()
         };
         assert_eq!(controls.hands(Some(3)), both);
         assert_eq!(controls.hands(None).place, None);

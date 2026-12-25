@@ -27,6 +27,8 @@ message ServerMessage {
     ChangedBlocks changed_blocks = 7;
     Inventory inventory = 8;
     MoveAnswer move_answer = 9;
+    StorageContents storage_contents = 10;
+    StorageClosed storage_closed = 11;
   }
 }
 
@@ -100,6 +102,12 @@ message Input {
     BlockPosition dig = 7;
     Place place = 8;
     Craft craft = 9;
+    // Opens the storage looked at, instead of the one that was open. The answer is its
+    // StorageContents. If they have not arrived before the positions with this input, it was
+    // not opened.
+    BlockPosition open_storage = 10;
+    MoveItems move_items = 11;
+    CloseStorage close_storage = 12;
   }
 }
 
@@ -117,6 +125,21 @@ message Craft {
   // How many times to craft it at once. Never 0.
   uint32 times = 2;
 }
+
+// Moves items of one kind between the player and the open storage: all of them or nothing.
+message MoveItems {
+  // Must be the open one.
+  BlockPosition storage = 1;
+  // The number of the item.
+  uint32 item = 2;
+  // Never 0.
+  uint32 count = 3;
+  // From the player into the storage, instead of out of it.
+  bool put_in = 4;
+}
+
+// The player no longer wants to know what is in the open storage.
+message CloseStorage {}
 
 message BlockPosition {
   int32 x = 1;
@@ -224,6 +247,19 @@ message ChangedBlock {
 message Inventory {
   // How many of each item there are, by item number. None is 0.
   map<uint32, uint32> items = 1;
+}
+
+// Everything in the storage that the receiver has open. Sent when it opens and after each
+// change, whoever made it.
+message StorageContents {
+  BlockPosition position = 1;
+  Inventory contents = 2;
+}
+
+// The server closed the storage that the receiver had open, because it is gone or out of
+// reach.
+message StorageClosed {
+  BlockPosition position = 1;
 }
 
 message Ping {

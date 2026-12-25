@@ -24,11 +24,13 @@ use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::light::Daylight;
 use crate::menu::Menu;
-use crate::notices::Notices;
+use crate::notices::{Notices, Refusal};
 use crate::overlay::{self, Contents, Name};
+use crate::page::Page;
 use crate::people::PEOPLE;
 use crate::pose::Walk;
 use crate::render::{Gpu, Highlight, Scene};
+use crate::storage::StoragePage;
 use crate::terrain::{Terrain, VIEW_DISTANCE, chunk_positions, columns_in_view};
 use crate::world::World;
 
@@ -129,6 +131,22 @@ pub struct Options {
         num_args = 1
     )]
     pointer: Option<Vec<f32>>,
+    /// Show the page of a storage block, which is this item
+    #[arg(
+        long,
+        value_name = "ITEM",
+        requires = "building",
+        conflicts_with = "menu"
+    )]
+    storage: Option<String>,
+    /// How many made-up items are stored in it
+    #[arg(
+        long,
+        value_name = "COUNT",
+        requires = "storage",
+        default_value_t = 1240
+    )]
+    stored: u32,
     /// Let the player carry as much as possible
     #[arg(long, requires = "building")]
     full: bool,
@@ -218,6 +236,10 @@ pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     if let Some(search) = &options.menu {
         studio.use_menu(search, options)?;
     }
+    if options.storage.is_some() {
+        // How far there is to scroll is only known after drawing once.
+        studio.draw()?;
+    }
     let Some(motion) = options.motion else {
         return write(path, &studio.draw()?);
     };
@@ -267,7 +289,7 @@ struct Studio {
     /// Shown above the players, if any.
     name: Option<&'static str>,
     hud: Option<Hud>,
-    menu: Option<Menu>,
+    page: Option<Page>,
     /// What the pointer does in the next picture.
     events: Vec<egui::Event>,
     /// Pixels for each point of the overlay.
@@ -392,7 +414,7 @@ impl Studio {
         scene.start_world(&gpu, &world.materials);
         let mut overlay =
             egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default());
-        let (mut hud, mut menu) = (None, None);
+        let (mut hud, mut page) = (None, None);
         if let Some(progress) = options.building {
             let settings = building::Settings::parse(BUILDING)?;
             let limit = settings.carry_limit();
@@ -414,20 +436,35 @@ impl Studio {
                 notices.carries(&Inventory::new(limit), &picked_up, |_| false, now);
             }
             if options.full {
-                notices.is_full(now);
+                notices.refused(Refusal::Full, now);
             }
             hud = Some(sample_hud(&catalog, &icons, progress, &notices));
-            menu = options.menu.as_ref().map(|search| {
+            page = options.menu.as_ref().map(|search| {
                 let inventory = sample_inventory(&catalog, limit, options.full);
-                Menu::new(&icons, &catalog, &inventory, search.clone())
+                Page::Crafting(Menu::new(&icons, &catalog, &inventory, search.clone()))
             });
+            if let Some(item) = &options.storage {
+                let item = catalog.item(item).ok_or("there is no such item")?;
+                let inventory = sample_inventory(&catalog, limit, options.full);
+                let limit = item
+                    .storage
+                    .as_ref()
+                    .ok_or("this item is no storage")?
+                    .limit;
+                let stored = sample_stored(&catalog, limit, options.stored);
+                let block = BlockPos::new(0, 0, 0).expect("the world starts there");
+                let (name, items) = (&item.name, &inventory);
+                let storage =
+                    StoragePage::new(&icons, &catalog, &numbers, block, name, items, &stored);
+                page = Some(Page::Storage(storage));
+            }
         }
         Ok(Self {
             scene,
             context: egui::Context::default(),
             overlay,
             hud,
-            menu,
+            page,
             events: Vec::new(),
             scale: options.scale,
             gpu,
@@ -529,7 +566,7 @@ impl Studio {
                 message: None,
                 names: &names.collect::<Vec<_>>(),
                 hud: self.hud.as_ref(),
-                menu: self.menu.as_mut(),
+                page: self.page.as_mut(),
             },
         );
         encoder.copy_texture_to_buffer(
@@ -584,6 +621,23 @@ fn sample_inventory(catalog: &Catalog, limit: u32, full: bool) -> Inventory {
         items[6].1 += limit - total;
     }
     Inventory::with_items(limit, items).expect("the counts are small")
+}
+
+/// Many kinds of items, `total` together.
+fn sample_stored(catalog: &Catalog, limit: u32, total: u32) -> Inventory {
+    let raw = catalog.items().iter().filter(|item| item.raw);
+    let made = catalog.recipes().iter().map(|recipe| &recipe.output.item);
+    let mut left = total;
+    let mut items: Vec<_> = (raw.map(|item| &item.id).chain(made))
+        .zip([25, 30, 8, 5, 12, 9, 4, 1, 2, 1, 1])
+        .map(|(item, percent)| {
+            let count = (u64::from(total) * percent / 100) as u32;
+            left -= count;
+            (item.clone(), count)
+        })
+        .collect();
+    items[0].1 += left;
+    Inventory::with_items(limit, items).expect("all of them together are a u32")
 }
 
 /// The text of the items and recipes, with some that are made up.

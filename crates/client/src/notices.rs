@@ -1,4 +1,4 @@
-//! What to tell the player for a short time: what was picked up, and that nothing more fits.
+//! What to tell the player for a short time: what was picked up, and why a block was not dug.
 
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,8 @@ const FADING: Duration = Duration::from_millis(400);
 pub struct Notices {
     /// In the order they were first picked up.
     gained: Vec<Gained>,
-    /// When something last did not fit.
-    full: Option<Instant>,
+    /// Why a block was last not dug, and when.
+    refusal: Option<(Refusal, Instant)>,
 }
 
 struct Gained {
@@ -23,26 +23,35 @@ struct Gained {
     at: Instant,
 }
 
+/// Why the server did not let the player have a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The player cannot carry what it gives.
+    Full,
+    /// This item stores something.
+    NotEmpty { item: String },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice<'a> {
     Gained { item: &'a str, count: u32 },
-    Full,
+    Refused(&'a Refusal),
 }
 
 impl Notices {
     /// The player carries something else now. Only what there is more of is told, and not what
-    /// `is_crafted`. The same item adds up while it is still shown.
+    /// `is_expected`. The same item adds up while it is still shown.
     pub fn carries(
         &mut self,
         before: &Inventory,
         after: &Inventory,
-        is_crafted: impl Fn(&str) -> bool,
+        is_expected: impl Fn(&str) -> bool,
         now: Instant,
     ) {
         self.gained.retain(|gained| strength(gained.at, now) > 0.0);
         for (item, count) in after.counts() {
             let more = count.saturating_sub(before.count(item));
-            if more == 0 || is_crafted(item) {
+            if more == 0 || is_expected(item) {
                 continue;
             }
             match self.gained.iter_mut().find(|gained| gained.item == item) {
@@ -59,13 +68,14 @@ impl Notices {
         }
     }
 
-    /// Something does not fit.
-    pub fn is_full(&mut self, now: Instant) {
-        self.full = Some(now);
+    /// A block was not dug.
+    pub fn refused(&mut self, why: Refusal, now: Instant) {
+        self.refusal = Some((why, now));
     }
 
     pub fn shows_full(&self, now: Instant) -> bool {
-        self.full.is_some_and(|at| strength(at, now) > 0.0)
+        (self.refusal.as_ref())
+            .is_some_and(|(why, at)| *why == Refusal::Full && strength(*at, now) > 0.0)
     }
 
     /// What to show, and how strongly, from 0 to 1.
@@ -74,8 +84,9 @@ impl Notices {
             let count = *count;
             (Notice::Gained { item, count }, *at)
         });
-        let full = self.full.map(|at| (Notice::Full, at));
-        (gained.chain(full))
+        let refusal = self.refusal.as_ref();
+        let refusal = refusal.map(|(why, at)| (Notice::Refused(why), *at));
+        (gained.chain(refusal))
             .map(move |(notice, at)| (notice, strength(at, now)))
             .filter(|(_, strength)| *strength > 0.0)
     }

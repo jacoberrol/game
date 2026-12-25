@@ -296,6 +296,17 @@ fn places_only_blocks_in_empty_places_next_to_others() {
 }
 
 #[test]
+fn only_blocks_with_the_behavior_are_storages() {
+    let items = "[[item]]\nid = \"stone\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"\n\
+                 block = { solid = true }\nstorage = { limit = 7 }\n";
+    let catalog = Catalog::parse(items, "recipe = []").unwrap();
+    let numbers = ItemNumbers::from_entries((1..).zip(NAMES.map(str::to_owned))).unwrap();
+    let rules = BlockRules::new(settings(), &catalog, &numbers);
+    let limits = [AIR, STONE, PLANT, GONE, 99].map(|block| rules.storage_limit(block));
+    assert_eq!(limits, [None, Some(7), None, None, None]);
+}
+
+#[test]
 fn places_at_the_edge_of_the_world() {
     assert!(can_place(STONE, pos(0, 10, 0), [1.5, 10.0, 0.5], &[]));
 }

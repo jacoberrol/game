@@ -19,9 +19,9 @@ use crate::overlay::{INK, PAPER};
 /// Behind what can be made now.
 const READY: Color32 = Color32::from_rgb(255, 230, 172);
 /// For text that matters less.
-const PALE_INK: Color32 = Color32::from_rgb(118, 97, 98);
+pub const PALE_INK: Color32 = Color32::from_rgb(118, 97, 98);
 /// For what is missing.
-const MISSING: Color32 = Color32::from_rgb(168, 58, 38);
+pub const MISSING: Color32 = Color32::from_rgb(168, 58, 38);
 
 /// Sizes in points.
 const LARGEST: Vec2 = vec2(940.0, 640.0);
@@ -166,36 +166,13 @@ fn offers(catalog: &Catalog, recipe: &Recipe, inventory: &Inventory) -> (Vec<Non
     (offers, lacks_room)
 }
 
-/// Draws the page over everything.
+/// Draws the crafting page over everything.
 pub fn draw(ui: &mut Ui, screen: Rect, menu: &mut Menu) {
-    let painter = ui.painter().clone();
-    painter.rect_filled(screen, 0.0, INK.gamma_multiply(0.45));
-    let around = if screen.size().min_elem() < 480.0 {
-        10.0
-    } else {
-        26.0
-    };
-    let size = LARGEST.min(screen.size() - Vec2::splat(2.0 * around));
-    let page = Align2::CENTER_CENTER.align_size_within_rect(size, screen);
-    let shadow = page.translate(vec2(0.0, 5.0)).expand(1.0);
-    painter.rect_filled(shadow, 21.0, INK.gamma_multiply(0.35));
-    paper(&painter, page, 20.0, PAPER, 2.8, 1);
-
-    *ui.visuals_mut() = visuals();
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
-    let is_wide = size.x >= WIDE;
-    // Lists go on to the edge of the page, but not over its line.
-    let list_end = page.bottom() - 3.0;
-    let inner = page.shrink2(vec2(if is_wide { 26.0 } else { 16.0 }, 16.0));
+    let (inner, list_end, is_wide) = draw_page(ui, screen);
     let recipes = if is_wide {
         let (left, right) = inner.split_left_right_at_x(inner.left() + CARRIED_WIDTH);
         draw_carried(ui, left.with_max_y(list_end), menu);
-        let fold = left.right() + 23.0;
-        let points = (0..=60).map(|step| {
-            let y = egui::lerp(inner.top() + 6.0..=inner.bottom() - 6.0, step as f32 / 60.0);
-            pos2(fold + (y * 0.05).sin() + (y * 0.021).sin(), y)
-        });
-        painter.add(Shape::line(points.collect(), faint_line()));
+        draw_fold(ui.painter(), left.right() + 23.0, inner);
         right.with_min_x(right.left() + 46.0)
     } else {
         inner
@@ -215,6 +192,39 @@ pub fn draw(ui: &mut Ui, screen: Rect, menu: &mut Menu) {
         craft
     });
     menu.craft = craft.or(menu.craft);
+}
+
+/// Draws an empty page over everything. Returns the room inside, where lists end, and whether
+/// the page is wide enough for two parts next to each other.
+pub fn draw_page(ui: &mut Ui, screen: Rect) -> (Rect, f32, bool) {
+    let painter = ui.painter();
+    painter.rect_filled(screen, 0.0, INK.gamma_multiply(0.45));
+    let around = if screen.size().min_elem() < 480.0 {
+        10.0
+    } else {
+        26.0
+    };
+    let size = LARGEST.min(screen.size() - Vec2::splat(2.0 * around));
+    let page = Align2::CENTER_CENTER.align_size_within_rect(size, screen);
+    let shadow = page.translate(vec2(0.0, 5.0)).expand(1.0);
+    painter.rect_filled(shadow, 21.0, INK.gamma_multiply(0.35));
+    paper(painter, page, 20.0, PAPER, 2.8, 1);
+
+    *ui.visuals_mut() = visuals();
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let is_wide = size.x >= WIDE;
+    let inner = page.shrink2(vec2(if is_wide { 26.0 } else { 16.0 }, 16.0));
+    // Lists go on to the edge of the page, but not over its line.
+    (inner, page.bottom() - 3.0, is_wide)
+}
+
+/// Draws the line between two parts of a page.
+pub fn draw_fold(painter: &Painter, x: f32, inner: Rect) {
+    let points = (0..=60).map(|step| {
+        let y = egui::lerp(inner.top() + 6.0..=inner.bottom() - 6.0, step as f32 / 60.0);
+        pos2(x + (y * 0.05).sin() + (y * 0.021).sin(), y)
+    });
+    painter.add(Shape::line(points.collect(), faint_line()));
 }
 
 fn visuals() -> Visuals {
@@ -238,7 +248,7 @@ fn visuals() -> Visuals {
     visuals
 }
 
-fn faint_line() -> Stroke {
+pub fn faint_line() -> Stroke {
     Stroke::new(1.5, INK.gamma_multiply(0.35))
 }
 
@@ -272,7 +282,7 @@ fn draw_header(ui: &mut Ui, area: Rect, search: &mut String) -> f32 {
 }
 
 /// Shows something in a place that may be too small for it.
-fn scroll<R>(ui: &mut Ui, area: Rect, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn scroll<R>(ui: &mut Ui, area: Rect, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let builder = UiBuilder::new().max_rect(area);
     let scope = ui.scope_builder(builder, |ui| {
         let style = &mut ui.spacing_mut().scroll;
@@ -329,13 +339,13 @@ fn fade(painter: &Painter, end: f32, inward: f32, area: Rect) {
     painter.add(mesh);
 }
 
-fn carried_text(menu: &Menu) -> String {
-    let [total, limit] = [menu.inventory.total(), menu.inventory.limit()].map(thousands);
+pub fn total_text(inventory: &Inventory) -> String {
+    let [total, limit] = [inventory.total(), inventory.limit()].map(thousands);
     format!("{total} / {limit} items")
 }
 
 /// `1234567` becomes `1,234,567`.
-fn thousands(number: u32) -> String {
+pub fn thousands(number: u32) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -352,7 +362,7 @@ fn draw_carried(ui: &mut Ui, area: Rect, menu: &Menu) {
     let at = area.left_top() + vec2(0.0, 17.0);
     write(ui.painter(), at, "Inventory", strong(22.0), area.width());
     let at = area.left_top() + vec2(0.0, 43.0);
-    let (text, style) = (carried_text(menu), plain(14.0).colored(PALE_INK));
+    let (text, style) = (total_text(&menu.inventory), plain(14.0).colored(PALE_INK));
     write(ui.painter(), at, &text, style, area.width());
     scroll(ui, area.with_min_y(area.top() + 60.0), "carried", |ui| {
         for slot in &menu.carried {
@@ -378,7 +388,13 @@ fn draw_carried_together(ui: &mut Ui, menu: &Menu) {
     let end = write(&painter, at, "Inventory", strong(17.0), row.width());
     let at = pos2(end + 12.0, at.y + 1.0);
     let style = plain(14.0).colored(PALE_INK);
-    write(&painter, at, &carried_text(menu), style, row.right() - at.x);
+    write(
+        &painter,
+        at,
+        &total_text(&menu.inventory),
+        style,
+        row.right() - at.x,
+    );
     let texts: Vec<_> = (menu.carried.iter())
         .map(|slot| {
             (
@@ -570,13 +586,24 @@ fn draw_entry(ui: &mut Ui, texture: egui::TextureId, entry: &Entry) -> Option<Cr
 /// Draws the button that makes a recipe once or as often as possible, and returns whether it was
 /// clicked.
 fn draw_button(ui: &mut Ui, rect: Rect, text: &str, recipe: u32, is_once: bool) -> bool {
-    let id = Id::unique((recipe, is_once));
+    let (rect, is_clicked) = press(ui, rect, Id::unique((recipe, is_once)), recipe, is_once);
+    let painter = ui.painter();
+    let style = strong(15.0);
+    let left = rect.center().x - width(painter, text, style) / 2.0;
+    let at = pos2(left, rect.center().y);
+    write(painter, at, text, style, f32::INFINITY);
+    is_clicked
+}
+
+/// Draws a button without anything on it. Returns where it is now and whether it was clicked.
+/// The `seed` is for the shape of its edge.
+pub fn press(ui: &mut Ui, rect: Rect, id: Id, seed: u32, is_main: bool) -> (Rect, bool) {
     let response =
         (ui.interact(rect, id, Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
     let is_pressed = response.is_pointer_button_down_on();
     let is_hovered = response.hovered() || response.has_focus();
     // Rises to the pointer, and is pushed down into the page.
-    let (fill, line, up) = match (is_pressed, is_hovered, is_once) {
+    let (fill, line, up) = match (is_pressed, is_hovered, is_main) {
         (true, _, true) => (Color32::from_rgb(226, 170, 80), 2.0, -2.0),
         (true, _, false) => (Color32::from_rgb(222, 199, 160), 2.0, -2.0),
         (_, true, true) => (Color32::from_rgb(255, 222, 122), 2.8, 1.5),
@@ -590,15 +617,11 @@ fn draw_button(ui: &mut Ui, rect: Rect, text: &str, recipe: u32, is_once: bool) 
         painter.rect_filled(shadow, 12.0, INK.gamma_multiply(0.35));
     }
     let rect = rect.translate(vec2(0.0, -up));
-    paper(painter, rect, 11.0, fill, line, recipe);
-    let style = strong(15.0);
-    let left = rect.center().x - width(painter, text, style) / 2.0;
-    let at = pos2(left, rect.center().y);
-    write(painter, at, text, style, f32::INFINITY);
-    response.clicked()
+    paper(painter, rect, 11.0, fill, line, seed);
+    (rect, response.clicked())
 }
 
-fn show_picture(
+pub fn show_picture(
     painter: &Painter,
     texture: egui::TextureId,
     slot: &Slot,
@@ -611,14 +634,14 @@ fn show_picture(
 
 /// How text looks.
 #[derive(Clone, Copy)]
-struct Style {
+pub struct Style {
     size: f32,
     color: Color32,
     /// Drawn twice, like in the bar.
     strong: bool,
 }
 
-fn plain(size: f32) -> Style {
+pub fn plain(size: f32) -> Style {
     Style {
         size,
         color: INK,
@@ -626,7 +649,7 @@ fn plain(size: f32) -> Style {
     }
 }
 
-fn strong(size: f32) -> Style {
+pub fn strong(size: f32) -> Style {
     Style {
         strong: true,
         ..plain(size)
@@ -634,7 +657,7 @@ fn strong(size: f32) -> Style {
 }
 
 impl Style {
-    fn colored(self, color: Color32) -> Self {
+    pub fn colored(self, color: Color32) -> Self {
         Self { color, ..self }
     }
 }
@@ -647,7 +670,7 @@ fn layout(painter: &Painter, text: &str, style: Style, room: f32) -> std::sync::
     painter.layout_job(job)
 }
 
-fn width(painter: &Painter, text: &str, style: Style) -> f32 {
+pub fn width(painter: &Painter, text: &str, style: Style) -> f32 {
     let bold = if style.strong {
         bold_width(painter, style.size)
     } else {
@@ -658,7 +681,7 @@ fn width(painter: &Painter, text: &str, style: Style) -> f32 {
 }
 
 /// Writes a line that starts at the middle of its left side, and returns where it ends.
-fn write(painter: &Painter, at: Pos2, text: &str, style: Style, room: f32) -> f32 {
+pub fn write(painter: &Painter, at: Pos2, text: &str, style: Style, room: f32) -> f32 {
     let bold = bold_width(painter, style.size);
     let room = if style.strong { room - bold } else { room };
     let galley = layout(painter, text, style, room);
@@ -676,22 +699,35 @@ pub mod tests {
     use egui::{RawInput, TouchPhase};
 
     use super::*;
+    use crate::page;
     use crate::world::tests::{ITEMS, RECIPES};
 
-    /// The menu without a window.
+    /// A page without a window.
     pub struct Page {
         context: Context,
-        size: Vec2,
-        pub menu: Menu,
+        pub size: Vec2,
+        pub page: page::Page,
     }
 
     impl Page {
         pub fn new(catalog: &Catalog, inventory: &Inventory, search: &str) -> Self {
             let icons = Icons::not_drawn(catalog);
+            let menu = Menu::new(&icons, catalog, inventory, search.to_owned());
+            Self::of(page::Page::Crafting(menu))
+        }
+
+        pub fn of(page: page::Page) -> Self {
             Self {
                 context: Context::default(),
                 size: vec2(1280.0, 720.0),
-                menu: Menu::new(&icons, catalog, inventory, search.to_owned()),
+                page,
+            }
+        }
+
+        pub fn menu(&mut self) -> &mut Menu {
+            match &mut self.page {
+                page::Page::Crafting(menu) => menu,
+                page::Page::Storage(_) => panic!("this is a storage"),
             }
         }
 
@@ -705,9 +741,7 @@ pub mod tests {
                 events,
                 ..RawInput::default()
             };
-            let mut output = self
-                .context
-                .run_ui(input, |ui| draw(ui, screen, &mut self.menu));
+            let mut output = self.context.run_ui(input, |ui| self.page.draw(ui, screen));
             output.textures_delta.clear();
             let mut texts = Vec::new();
             for clipped in output.shapes {
@@ -736,16 +770,20 @@ pub mod tests {
             self.texts().iter().any(|(shown, _)| shown == text)
         }
 
-        fn click_at(&mut self, at: Pos2) {
+        pub fn click_at(&mut self, at: Pos2) {
             self.draw(vec![Event::PointerMoved(at)]);
             for pressed in [true, false] {
-                self.draw(vec![Event::PointerButton {
-                    pos: at,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::default(),
-                }]);
+                self.button(at, pressed);
             }
+        }
+
+        pub fn button(&mut self, at: Pos2, pressed: bool) {
+            self.draw(vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            }]);
         }
 
         /// Clicks the first place with this text.
@@ -754,6 +792,25 @@ pub mod tests {
             let found = texts.iter().find(|(shown, _)| shown == text);
             let (_, at) = found.unwrap_or_else(|| panic!("no {text}: {texts:?}"));
             self.click_at(at.center());
+        }
+
+        /// Scrolls through a page to check that every text can be read.
+        pub fn assert_nothing_overlaps(&mut self) {
+            let wide = self.size.x;
+            for _ in 0..12 {
+                let texts = self.texts();
+                assert!(texts.len() > 5);
+                for (index, (text, rect)) in texts.iter().enumerate() {
+                    let inside = Rect::from_min_size(Pos2::ZERO, self.size).shrink(12.0);
+                    assert!(inside.contains_rect(*rect), "{wide}: {text} at {rect:?}");
+                    for (other, at) in &texts[..index] {
+                        // Lines have a little space above and below the letters.
+                        let overlaps = at.shrink(2.0).intersects(rect.shrink(2.0));
+                        assert!(!overlaps, "{wide}: {text} over {other}");
+                    }
+                }
+                self.scroll(150.0);
+            }
         }
 
         fn scroll(&mut self, down: f32) {
@@ -799,18 +856,18 @@ pub mod tests {
         let mut page = Page::new(&catalog, &bag(1000, &[("stone", 21), ("coal", 6)]), "glass");
         for (button, times) in [("Craft 4", 1), ("Craft 20", 5)] {
             page.click(button);
-            assert_eq!(page.menu.take_craft(), Some(Craft { recipe, times }));
+            assert_eq!(page.menu().take_craft(), Some(Craft { recipe, times }));
             // Once for each click.
             page.draw(Vec::new());
-            assert_eq!(page.menu.take_craft(), None);
+            assert_eq!(page.menu().take_craft(), None);
         }
 
         // It follows what the player carries, and keeps the search and what was chosen.
         page.click("Craft 4");
         let icons = Icons::not_drawn(&catalog);
         let now = bag(1000, &[("stone", 7), ("coal", 6)]);
-        page.menu.follow(&icons, &catalog, &now);
-        assert_eq!(page.menu.take_craft(), Some(Craft { recipe, times: 1 }));
+        page.menu().follow(&icons, &catalog, &now);
+        assert_eq!(page.menu().take_craft(), Some(Craft { recipe, times: 1 }));
         assert!(page.has("Craft 4") && !page.has("Craft 20") && !page.has("Planks"));
         assert!(page.has("13 / 1,000 items"));
     }
@@ -844,9 +901,9 @@ pub mod tests {
         page.click("Search");
         assert!(Menu::is_typing(&page.context));
         let mut names = |search: &str| {
-            page.menu.search.clear();
+            page.menu().search.clear();
             page.draw(vec![Event::Text(search.to_owned())]);
-            assert_eq!(page.menu.search, search);
+            assert_eq!(page.menu().search, search);
             let texts = page.texts();
             let items = catalog.items().iter().filter(|item| !item.raw);
             let shown = |name: &str| texts.iter().any(|(text, _)| text == name);
@@ -912,7 +969,7 @@ pub mod tests {
                 recipe: 200,
                 times: 1,
             };
-            assert_eq!(page.menu.take_craft(), Some(craft));
+            assert_eq!(page.menu().take_craft(), Some(craft));
         }
     }
 
@@ -940,20 +997,7 @@ pub mod tests {
         ] {
             let mut page = Page::new(&catalog, &bag(1000, &carried), "");
             page.size = vec2(wide, high);
-            for _ in 0..12 {
-                let texts = page.texts();
-                assert!(texts.len() > 5);
-                for (index, (text, rect)) in texts.iter().enumerate() {
-                    let inside = Rect::from_min_size(Pos2::ZERO, page.size).shrink(12.0);
-                    assert!(inside.contains_rect(*rect), "{wide}: {text} at {rect:?}");
-                    for (other, at) in &texts[..index] {
-                        // Lines have a little space above and below the letters.
-                        let overlaps = at.shrink(2.0).intersects(rect.shrink(2.0));
-                        assert!(!overlaps, "{wide}: {text} over {other}");
-                    }
-                }
-                page.scroll(150.0);
-            }
+            page.assert_nothing_overlaps();
         }
     }
 
