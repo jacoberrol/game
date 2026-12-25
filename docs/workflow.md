@@ -23,7 +23,7 @@ description for the measurements in it, so it does not inherit the worker's assu
 `ready` -> `in-progress` -> `in-review` -> merged and closed, or `blocked`
 
 1. The coordinator picks up to 3 `ready` issues in different areas and labels them. Only
-   the coordinator assigns work, so two agents cannot claim the same task. At most 2
+   the coordinator assigns work, so two agents cannot claim the same task. At most 3
    workers and reviewers run at once, because builds slow each other down. Speed measurements and
    series of pictures run one at a time, with a lock that all agents share.
 2. The context agent posts its brief.
