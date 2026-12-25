@@ -21,6 +21,7 @@ mod screenshot;
 mod server_clock;
 mod session;
 mod solo;
+mod strollers;
 mod terrain;
 mod window;
 mod world;
@@ -32,6 +33,8 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use game_server::{ClockOptions, Config};
+
+use crate::session::Session;
 
 /// The game client. Joins a server and opens a window, unless asked for a screenshot.
 #[derive(Parser)]
@@ -51,6 +54,10 @@ struct Args {
     /// Number the solo world is generated from
     #[arg(long, requires = "solo", default_value_t = Config::default().seed)]
     seed: u64,
+    /// Let people walk around in the solo world, up to 20, for testing the graphics
+    #[arg(long, value_name = "N", requires = "solo",
+        value_parser = clap::value_parser!(u8).range(1..=i64::from(strollers::MAX_COUNT)))]
+    people: Option<u8>,
     #[command(flatten)]
     clock: ClockOptions,
     /// Name that other players see, up to 24 characters
@@ -89,5 +96,9 @@ fn play(args: Args) -> Result<(), Box<dyn Error>> {
     } else {
         args.server
     };
-    window::run(server, args.name, args.solo)
+    let session = Session::new(server.clone(), args.name.clone())?;
+    if let Some(count) = args.people {
+        strollers::start(server, session.position(), &args.name, count)?;
+    }
+    window::run(session, args.solo)
 }

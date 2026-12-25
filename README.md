@@ -7,7 +7,9 @@ You need [Rust](https://rustup.rs). From anywhere in this folder:
 
     cargo solo     # play alone, without a server
 
-There, F switches a flying camera on and off, for testing graphics. Fly with W, A, S and D, go
+`cargo solo --people 12` adds people who walk around near you, up to 20, for testing graphics.
+
+In a solo game, F switches a flying camera on and off. Fly with W, A, S and D, go
 up with space and down with Shift, and faster with Control. The player stays behind.
 
 A day in the world lasts 2 hours, and the season is that of the real date. To see more, let time

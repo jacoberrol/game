@@ -70,7 +70,7 @@ pub struct Options {
     eye: bool,
     /// Draw people instead of one sample player
     #[arg(long, requires = "screenshot", conflicts_with_all = ["close", "eye"])]
-    people: Option<Group>,
+    figures: Option<Group>,
     /// The month and day, such as 06-21
     #[arg(
         long,
@@ -224,7 +224,7 @@ impl Studio {
 
         let spawn = generator.spawn();
         let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
-        let built = match options.people {
+        let built = match options.figures {
             Some(Group::LineUp | Group::Walking) => Some(LINE_UP),
             _ => options.close.then_some(CLOSE_SCENE),
         };
@@ -261,7 +261,7 @@ impl Studio {
             Vec3::new(x, ground.map_or(0, |y| y + 1) as f32, z)
         };
         let mut name = None;
-        let players = match options.people {
+        let players = match options.figures {
             Some(Group::Landscape) => {
                 camera.position = on_ground(spawn.x + 5.0, spawn.z + 5.0) + Vec3::Y * 1.7;
                 (camera.yaw, camera.pitch) = (2.2, -0.13);

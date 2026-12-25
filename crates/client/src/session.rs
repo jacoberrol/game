@@ -7,8 +7,9 @@ use std::time::Instant;
 use game_core::clock::Clock as WorldClock;
 use game_core::movement::{Input, Settings, SolidBlocks};
 use game_core::position::BlockPos;
-use glam::{DVec3, Vec3};
+use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
+use tokio::sync::watch;
 
 use crate::figure::Figure;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
@@ -27,6 +28,8 @@ pub struct Session {
     clock: Clock,
     /// The current game, or the last one after losing the connection.
     game: Option<Game>,
+    /// The player's newest position along x and z.
+    position: watch::Sender<Option<DVec2>>,
 }
 
 enum Status {
@@ -72,7 +75,13 @@ impl Session {
             status: Status::Connecting,
             clock: Clock::new(Instant::now()),
             game: None,
+            position: watch::Sender::new(None),
         })
+    }
+
+    /// Always holds the player's newest position along x and z, or `None` before the first.
+    pub fn position(&self) -> watch::Receiver<Option<DVec2>> {
+        self.position.subscribe()
     }
 
     pub fn game_mut(&mut self) -> Option<&mut Game> {
@@ -109,6 +118,8 @@ impl Session {
         }
         if let (Some(update), Some(game)) = (newest_update, &mut self.game) {
             game.update_positions(&update, Instant::now());
+            let [x, _, z] = update.body.position;
+            self.position.send_replace(Some(DVec2::new(x, z)));
         }
         new_materials
     }
@@ -539,6 +550,81 @@ mod tests {
         play_until(&mut ben, "Ann", |ben| sees(ben, "Ann")).await;
         drop(ben);
         play_until(&mut ann, "Ben leaving", |ann| !sees(ann, "Ben")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn people_walk_around_in_a_solo_world() {
+        let url = crate::solo::start(1, ClockOptions::default()).unwrap();
+        // One of the names that they would use.
+        let mut session = Session::new(url.clone(), " Fern ".to_owned()).unwrap();
+        crate::strollers::start(url, session.position(), " Fern ", 3).unwrap();
+
+        let positions = |session: &Session| -> HashMap<String, Vec3> {
+            let others = session
+                .game
+                .iter()
+                .flat_map(|game| game.others(Instant::now()));
+            others
+                .map(|(figure, name)| (name.to_owned(), figure.feet))
+                .collect()
+        };
+        let all_here = |session: &Session| positions(session).len() == 3;
+        play_until(&mut session, "three people", all_here).await;
+
+        let before = positions(&session);
+        assert!(!before.contains_key("Fern"), "{before:?}");
+        play_until(&mut session, "everyone walking", |session| {
+            let now = positions(session);
+            before
+                .iter()
+                .all(|(name, at)| now[name].distance(*at) > 1.0)
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn people_go_to_where_the_player_is_even_out_of_sight() {
+        let server = start_server().await;
+        let mut session = join(server, "Player");
+        let has_position = |session: &Session| session.position().borrow().is_some();
+        play_until(&mut session, "a position", has_position).await;
+        let start = session.position().borrow().unwrap();
+        let eyes = session.eyes(Instant::now()).unwrap().as_dvec3();
+        assert!(start.distance(DVec2::new(eyes.x, eyes.z)) < 0.01);
+
+        // They believe this and not what the server shows them.
+        let told = watch::Sender::new(Some(start + DVec2::new(400.0, 0.0)));
+        crate::strollers::start(format!("ws://{server}/play"), told.subscribe(), "Player", 2)
+            .unwrap();
+        // Farther than anyone strolls around the real player.
+        let on_the_way = |session: &Session| {
+            let others = (session.game.iter()).flat_map(|game| game.others(Instant::now()));
+            let far = others.filter(|(figure, _)| f64::from(figure.feet.x) > start.x + 25.0);
+            far.count() == 2
+        };
+        play_until(&mut session, "both on the way", on_the_way).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strollers_who_lose_the_connection_join_again() {
+        let server = start_server().await;
+        let (listener, address) = listen().await;
+        let relay = start_relay(listener, server, Duration::ZERO);
+        let mut session = join(server, "Player");
+        let url = format!("ws://{address}/play");
+        crate::strollers::start(url, session.position(), "Player", 2).unwrap();
+        let seen = |session: &Session| {
+            (session.game.as_ref()).map_or(0, |game| game.others(Instant::now()).count())
+        };
+        play_until(&mut session, "two people", |session| seen(session) == 2).await;
+
+        relay.abort();
+        play_until(&mut session, "both leaving", |session| seen(session) == 0).await;
+        assert_eq!(session.message(Instant::now()), None);
+
+        let listener = TcpListener::bind(address).await.unwrap();
+        start_relay(listener, server, Duration::ZERO);
+        play_until(&mut session, "both back", |session| seen(session) == 2).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
