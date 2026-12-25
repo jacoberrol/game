@@ -101,18 +101,24 @@ impl Sound {
         }
     }
 
-    /// Makes the sound. It differs a little each time. `drier` is a second version of metal and
-    /// glass to choose from: lower, and almost without a ring.
+    /// Makes the sound. It differs a little each time. `drier` is a second version to
+    /// choose from: lower stone, and lower metal and glass almost without a ring.
     pub fn make(self, random: &mut Random, drier: bool) -> Vec<f32> {
         let vary = random.next() - 0.5;
+        let weight = match self {
+            Self::Hit(Material::Stone) | Self::Break(Material::Stone) if drier => HEAVIER,
+            Self::Hit(Material::Stone) | Self::Break(Material::Stone) => HEAVY,
+            _ => 1.0,
+        };
         let tune = if self.material().is_some_and(Material::rings) {
             (1.0 + 0.02 * vary) * if drier { 0.85 } else { 1.0 }
         } else {
-            2_f32.powf(vary * 0.2)
+            2_f32.powf(vary * 0.2) / weight
         };
         let mut canvas = Canvas {
             samples: Vec::new(),
             tune,
+            weight,
             ring: if drier { 0.45 } else { 1.0 },
             random,
         };
@@ -160,6 +166,8 @@ struct Canvas<'a> {
     samples: Vec<f32>,
     /// All frequencies are multiplied by this.
     tune: f32,
+    /// More than 1 gives stone more body and less grit.
+    weight: f32,
     /// How strongly metal and glass ring, where 1 is freely.
     ring: f32,
     random: &'a mut Random,
@@ -188,8 +196,15 @@ impl Canvas<'_> {
                 );
                 let again = at + self.between([0.006, 0.014]);
                 self.body(again, 0.004, &[(900.0, 0.8), (1800.0, 0.8)], 0.5 * gain);
-                self.noise(at, 0.002, 0.012, [180.0, 600.0], 0.45 * gain);
-                self.grains(at + 0.008, 0.07, 12, [1200.0, 4200.0], 0.003, 0.55 * gain);
+                self.noise(at, 0.002, 0.012, [180.0, 600.0], 0.45 * gain * self.weight);
+                self.grains(
+                    at + 0.008,
+                    0.07,
+                    12,
+                    [1200.0, 4200.0],
+                    0.003,
+                    0.55 * gain / self.weight,
+                );
             }
             Material::Wood => {
                 self.body(
@@ -240,9 +255,10 @@ impl Canvas<'_> {
             }
             Material::Stone => {
                 self.noise(0.0, 0.005, 0.03, [120.0, 450.0], 0.6);
-                self.noise(0.005, 0.01, 0.06, [350.0, 2200.0], 0.5);
-                self.tumble(material, 6, 0.26, [0.8, 1.5], 0.6);
-                self.grains(0.03, 0.26, 30, [900.0, 3800.0], 0.005, 0.5);
+                // Mostly clacks. More of this dull noise would sound like earth.
+                self.noise(0.005, 0.01, 0.06, [350.0, 2200.0], 0.3);
+                self.tumble(material, 6, 0.26, [0.8, 1.5], 0.75);
+                self.grains(0.03, 0.26, 30, [900.0, 3800.0], 0.005, 0.5 / self.weight);
             }
             Material::Wood => {
                 // A short crack of fibres, then pieces that fall.
@@ -629,6 +645,10 @@ fn actions(material: Material, drier: bool) -> [(&'static str, Vec<f32>); 3] {
     ]
 }
 
+/// How much lower and heavier stone is when dug than when walked on, in two versions.
+const HEAVY: f32 = 1.34;
+const HEAVIER: f32 = 1.72;
+
 /// Seconds from one step to the next at full speed.
 const STEP_TIME: f32 = 0.267;
 
@@ -643,13 +663,18 @@ pub fn save(folder: &Path) -> Result<(), Box<dyn Error>> {
     for (name, samples) in demos() {
         std::fs::write(folder.join(name).with_extension("wav"), wav(&samples))?;
     }
-    let drier = [(Material::Metal, true), (Material::Glass, true)];
+    let drier =
+        [Material::Metal, Material::Glass, Material::Stone].map(|material| (material, true));
     for (material, drier) in Material::ALL
         .map(|material| (material, false))
         .into_iter()
         .chain(drier)
     {
-        let ending = if drier { "-drier" } else { "" };
+        let ending = match (drier, material) {
+            (false, _) => "",
+            (true, Material::Stone) => "-lower",
+            (true, _) => "-drier",
+        };
         let folder = folder.join(format!("{material:?}{ending}").to_lowercase());
         std::fs::create_dir_all(&folder)?;
         for (name, samples) in actions(material, drier) {
