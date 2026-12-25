@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 
 work=$(mktemp -d)
 box=game-server-test-$$
-trap 'docker rm --force --volumes "$box" >/dev/null 2>&1; rm -rf "$work"' EXIT
+trap 'docker rm --force --volumes "$box" >/dev/null 2>&1; docker rmi game-server-test >/dev/null 2>&1; rm -rf "$work"' EXIT
 
 cargo build --locked -p game-bot
 tools/server/build.sh >/dev/null
@@ -63,6 +63,16 @@ answers() {
     -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
     -H 'Sec-WebSocket-Key: Z2FtZS1oZWFsdGgtY2hrIQ==' http://127.0.0.1:8000/play)" = 101 ]
 }
+# Makes a version from a program, as if somebody had built it.
+fake() {
+  mkdir -p "$work/$1/tools"
+  cp -R tools/server "$work/$1/tools/"
+  printf '#!/bin/sh\necho game-server\n' >"$work/$1/tools/server/build.sh"
+  cat >"$work/$1/game-server"
+  chmod +x "$work/$1/game-server"
+  git -C "$work/$1" init --quiet
+  git -C "$work/$1" -c user.name=test -c user.email= commit --quiet --allow-empty --message "$1"
+}
 is_booted() { on systemctl show --property SystemState | grep -E 'running|degraded'; }
 
 step "Set up and deploy"
@@ -101,27 +111,22 @@ build_something
 on sudo game-admin restore "$backup"
 [ "$(world)" = "$saved" ] || die "the restored world is different"
 build_something
+[ "$(world)" != "$saved" ] || die "the game does not use the restored world"
+[ "$(on stat --format %a /var/lib/game)" = 750 ] || die "everyone can read the world"
 saved=$(world)
 
 step "A broken version gives way to the one before, with its world"
-# A copy of the scripts whose build is a program that changes the world and then ends.
-mkdir -p "$work/broken/tools"
-cp -R tools/server "$work/broken/tools/"
-cat >"$work/broken/tools/server/build.sh" <<'BUILD'
-#!/usr/bin/env bash
-echo broken/game-server
-BUILD
-mkdir "$work/broken/broken"
-cat >"$work/broken/broken/game-server" <<'BROKEN'
+fake broken <<'BROKEN'
 #!/usr/bin/env bash
 [ "$1" != --version ] || exit 0
 sqlite3 /var/lib/game/world.db 'DROP TABLE players; PRAGMA user_version = 99'
 exit 1
 BROKEN
-chmod +x "$work/broken/broken/game-server"
-git -C "$work/broken" init --quiet
-git -C "$work/broken" -c user.name=test -c user.email= commit --quiet --allow-empty --message broken
-if "$work/broken/tools/server/deploy.sh" box; then die "a broken version was deployed"; fi
+if "$work/broken/tools/server/deploy.sh" box >"$work/output" 2>&1; then die "a broken version was deployed"; fi
+cat "$work/output"
+for text in '^Backup: ' '^NOT DEPLOYED: ' '^The world that was there' '^Version .* runs again'; do
+  grep -q "$text" "$work/output" || die "the output has no line with $text"
+done
 [ "$(version)" = "$first" ] || die "the version from before does not run"
 [ "$(world)" = "$saved" ] || die "the world was not put back"
 build_something
@@ -132,4 +137,45 @@ tools/server/deploy.sh box
 [ "$(version)" != "$first" ] || die "the new version does not run"
 [ "$(world)" = "$saved" ] || die "the world changed"
 build_something
+
+step "The machine stops while a version with a newer world is checked"
+saved=$(world)
+good=$(version)
+fake hanging <<'HANGING'
+#!/usr/bin/env bash
+[ "$1" != --version ] || exit 0
+sqlite3 /var/lib/game/world.db 'CREATE TABLE newer (x); PRAGMA user_version = 99'
+exec sleep 1000
+HANGING
+"$work/hanging/tools/server/deploy.sh" box &
+deploying=$!
+is_newer() { world | grep 'TABLE newer'; }
+wait_until is_newer
+docker kill "$box" >/dev/null
+! wait "$deploying" || die "an interrupted deploy succeeded"
+docker start "$box" >/dev/null
+wait_until is_booted
+! on systemctl is-active --quiet game || die "the unchecked version runs"
+if on sudo game-admin release "$(basename "$good")"; then die "an old version met a newer world"; fi
+if on sudo game-admin restore "$backup"; then die "a restore ran with the unchecked version"; fi
+! on systemctl is-active --quiet game || die "the game runs"
+on sudo game-admin undo
+[ "$(version)" = "$good" ] || die "the version from before does not run"
+[ "$(world)" = "$saved" ] || die "the world was not put back"
+build_something
+[ "$(world)" != "$saved" ] || die "the game does not use the world that was put back"
+
+step "Backups and restores leave space for the game on a small disk"
+on bash -c 'systemctl stop game && cp -a /var/lib/game /tmp/copy &&
+  mount -t tmpfs -o size=100m tmpfs /var/lib/game && cp -a /tmp/copy/. /var/lib/game/ && systemctl start game'
+wait_until answers
+before=$(on ls /var/lib/game/backups)
+if on sudo game-admin restore "$backup" >"$work/output" 2>&1; then die "a restore filled the disk"; fi
+cat "$work/output"
+grep -q "Too little space" "$work/output" || die "a restore does not say what is wrong"
+if on sudo game-admin backup; then die "a backup filled the disk"; fi
+[ "$(on ls /var/lib/game/backups)" = "$before" ] || die "half a copy is left"
+saved=$(world)
+build_something
+[ "$(world)" != "$saved" ] || die "the game cannot save"
 echo "Everything works"

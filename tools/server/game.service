@@ -2,12 +2,17 @@
 Description=Game server
 # Exists only while a restore puts another world in place. Starting then would make a new world.
 ConditionPathExists=!/var/lib/game/restoring
+# A release was interrupted by a restart of the machine. "sudo game-admin undo" goes back. One of
+# these two has to be true.
+ConditionPathExists=|!/opt/game/unfinished
+ConditionPathExists=|/run/game-releasing
 # Never gives up restarting.
 StartLimitIntervalSec=0
 
 [Service]
 User=game
 StateDirectory=game
+StateDirectoryMode=0750
 EnvironmentFile=/etc/game.env
 ExecStart=/opt/game/current/game-server --listen ${GAME_LISTEN} --world /var/lib/game/world.db
 Restart=always

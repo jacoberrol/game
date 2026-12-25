@@ -10,10 +10,10 @@ trap 'rm -rf "$work"' EXIT
 export HOST=$work/host SQLITE=$(command -v sqlite3) PATH=$work/bin:$PATH
 state=$HOST/var/lib/game
 world=$state/world.db
-mkdir -p "$work/bin" "$work/repo/tools" "$state/backups" "$HOST/var/log" "$HOST/etc/systemd/system"
+mkdir -p "$work/bin" "$work/repo/tools" "$state/backups" "$HOST"/{run,var/log,etc/systemd/system}
 cp -R tools/server "$work/repo/tools/"
 # The scripts name absolute paths on the server.
-sed -E "s#(/opt/game|/var/l|/etc/)#$HOST\1#g" tools/server/game-admin >"$work/repo/tools/server/game-admin"
+sed -E "s#(/opt/game|/var/l|/etc/|/run/)#$HOST\1#g" tools/server/game-admin >"$work/repo/tools/server/game-admin"
 echo GAME_LISTEN=0.0.0.0:8000 >"$HOST/etc/game.env"
 
 stub() {
@@ -26,10 +26,11 @@ stub runuser <<<'shift 3; exec "$@"'
 stub id <<<'echo 0'
 stub git <<<'echo "$VERSION"'
 stub sleep </dev/null
+stub sync </dev/null
 stub journalctl </dev/null
 stub systemd-run <<'STUB'
 while [[ $1 != /* ]]; do shift; done
-"$@" >"$HOST/var/log/game-admin.log" 2>&1
+"$@" >>"$HOST/var/log/game-admin.log" 2>&1
 STUB
 # "Builds" a game that changes the world when it starts, like a new version may.
 stub docker <<'STUB'
@@ -49,9 +50,13 @@ stub systemctl <<'STUB'
 case "$*" in
   start*)
     echo start >>"$HOST/events"
-    [ -e "$HOST/var/lib/game/restoring" ] || "$HOST/opt/game/current/game-server"
+    # The conditions in game.service.
+    [ -e "$HOST/var/lib/game/restoring" ] && exit
+    [ -e "$HOST/opt/game/unfinished" ] && [ ! -e "$HOST/run/game-releasing" ] && exit
+    "$HOST/opt/game/current/game-server"
     ;;
   stop*) echo stop >>"$HOST/events" && rm -f "$HOST/running" ;;
+  is-active*game-admin) exit 1 ;;
   is-active*) [ -e "$HOST/running" ] ;;
   show*) echo 42 ;;
 esac
@@ -74,6 +79,19 @@ if [[ $* == *VACUUM* ]]; then
   esac
 fi
 exec "$SQLITE" "$@"
+STUB
+
+# With DISK=full, a copy ends in the middle. With DISK=low, there is little space.
+stub cp <<'STUB'
+if [ "${DISK:-}" = full ] && [[ $* == *.partial ]]; then
+  echo half >"${!#}"
+  exit 1
+fi
+exec /bin/cp "$@"
+STUB
+stub df <<'STUB'
+[ "${DISK:-}" = low ] && free=90000 || free=900000
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted\ndisk 1000000 1 %s 1%% /\n' $free
 STUB
 
 failed=0
@@ -116,6 +134,7 @@ for version in crashing deaf; do
   check "the version from before runs instead of the $version one" two "$(running)"
   check "it has the world from before" "valuable two" "$(seen "$world")"
   check "the world of the $version version is kept" "valuable $version" "$(seen "$state"/replaced/*/world.db)"
+  check "nothing is left to undo" 1 "$(admin undo >/dev/null; echo $?)"
 done
 
 "$SQLITE" "$world" "UPDATE world SET seen = 'ruined'"
@@ -127,18 +146,60 @@ echo damaged >"$state/backups/damaged.db"
 admin restore damaged.db >/dev/null
 check "a damaged backup is refused" "1 ruined two" "$? $(seen "$world") $(running)"
 rm "$state/backups/damaged.db"
+for disk in low full; do
+  before=$(ls "$state/backups")
+  rm -f "$HOST/events"
+  DISK=$disk admin restore "$backup" >/dev/null
+  check "a restore needs space, disk $disk" 1 $?
+  check "the game does not stop for it" "ruined two" "$(seen "$world") $(running)$(cat "$HOST/events" 2>/dev/null)"
+  check "no half copy is left, disk $disk" "$before" "$(ls "$state/backups")"
+done
+check "a backup leaves space for the game" "Too little space" "$(DISK=low admin backup | cut -c 1-16)"
+before=$(ls "$HOST/opt/game/releases")
+check "so does a new version" "failed:" "$(DISK=low deploy three)"
+check "nothing of it is copied" "$before" "$(ls "$HOST/opt/game/releases")"
 touch "$world-wal"
 admin restore "$backup" >/dev/null
 check "a restore works" 0 $?
+check "it stops the game first" "stop start" "$(tr '\n' ' ' <"$HOST/events" | sed 's/ $//')"
 check "the world of the backup is back" "new one two" "$(seen "$world")"
 check "the replaced world is kept" ruined "$(seen "$state"/replaced/*/world.db)"
 check "its newest changes moved with it" 0 "$(find "$state" -maxdepth 1 -name '*-wal' | wc -l | tr -d ' ')"
 
 # A power failure in the middle of a restore leaves this.
-mv "$world" "$world.restored" && touch "$state/restoring"
+mv "$world" "$state/backups/restored.partial" && touch "$state/restoring"
 check "nothing is deployed after half a restore" "failed:" "$(deploy three)"
 admin restore "$backup" >/dev/null
 check "the restore can be repeated" "0 new one two" "$? $(seen "$world")"
+
+# The machine stops while a new version is checked.
+stub curl <<'STUB'
+[ "$(cat "$HOST/running")" != three ] || { kill -KILL $(cat "$HOST/release") && sleep 1; }
+printf 101
+STUB
+stub systemd-run <<'STUB'
+while [[ $1 != /* ]]; do shift; done
+"$@" >>"$HOST/var/log/game-admin.log" 2>&1 &
+echo $! >"$HOST/release"
+wait $!
+STUB
+check "a release is interrupted" "failed: stop backup start" "$(deploy three)"
+rm -rf "$HOST/running" "$HOST/run/"* "$state/replaced"
+systemctl start game
+check "the unchecked version does not start after that" "" "$(cat "$HOST/running" 2>/dev/null)"
+"$SQLITE" "$world" "UPDATE world SET seen = seen || ' built'"
+check "nothing else is deployed" "failed:" "$(deploy two)"
+check "it says what to do" "Nothing was changed now. First run: sudo game-admin undo" "$(tail -n 1 "$work/output")"
+check "nothing is restored" "First run: sudo game-admin undo" "$(admin restore "$backup" | grep -o 'First.*')"
+DISK=full admin undo >/dev/null
+check "an undo that fails" "1 " "$? $(cat "$HOST/running" 2>/dev/null)"
+admin undo >"$work/output"
+check "can be repeated" "0 two" "$? $(running)"
+check "it brings the world back" "new one two" "$(seen "$world" | cut -c 1-11)"
+check "that has nothing of the version" 0 "$(seen "$world" | grep -c three)"
+check "what was built is kept" 1 "$(seen "$state"/replaced/*/world.db | grep -c 'three built')"
+check "it says where" 1 "$(grep -c "$state/replaced/" "$work/output")"
+check "the next version can come" "deployed: stop backup start" "$(deploy four)"
 
 # Hourly backups of 20 days, from before today, and 12 deploys.
 rm "$state/backups"/*

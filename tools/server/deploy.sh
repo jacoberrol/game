@@ -18,7 +18,13 @@ echo "Copying version $version"
 # The first two settings keep macOS from adding things of its own.
 COPYFILE_DISABLE=1 tar -cz --no-xattrs -C "$(dirname "$server")" "$(basename "$server")" \
   -C "$PWD/tools/server" game-admin game.service game-backup.service game-backup.timer |
-  ssh "$host" "sudo -n install -d -m 755 $folder && sudo -n tar -xz --no-same-owner -C $folder"
+  ssh "$host" "
+    if [ \$(df -Pk /opt/game | awk 'NR == 2 { print \$4 }') -lt 204800 ]; then
+      echo 'Less than 200 MB are free on the server. Nothing was changed' >&2
+      exit 1
+    fi
+    sudo -n install -d -m 755 $folder &&
+      { sudo -n tar -xz --no-same-owner -C $folder || { sudo -n rm -r $folder; exit 1; }; }"
 
 echo "Starting it. This usually takes less than a minute"
 ssh "$host" "sudo -n $folder/game-admin release $version"

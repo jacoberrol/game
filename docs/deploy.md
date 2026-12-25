@@ -39,12 +39,23 @@ keeps running while the new version is built and copied. Then the script stops t
 backup, starts the new version and checks it for a few seconds: it has to stay up and let players
 connect. Players are disconnected for that time.
 
-If anything fails, the last line starts with `NOT DEPLOYED` and says what runs now. Usually that is
-the version from before, with the world from the backup. The world that the new version may have
-changed is kept in `/var/lib/game/replaced`.
+If the new version cannot start, the script says `NOT DEPLOYED`, and the last line says what runs
+now. Usually that is the version from before, with the world from the backup. The world that the new
+version may have changed is kept in `/var/lib/game/replaced`.
 
 If the connection breaks, the server finishes on its own. `ssh game cat /var/log/game-admin.log`
 shows how it went.
+
+### If the server stops during a deploy
+
+If the machine stops or restarts while a new version is checked, the game does not start again, because
+nobody knows whether that version works. `deploy.sh` and `game-admin` then refuse to do anything else
+and say so.
+
+1. Go back: `ssh game sudo game-admin undo`. The version from before runs again with the world from the
+   backup. If this fails, for example because the disk is full, solve that and repeat it.
+2. The output says where the world of the interrupted version is kept. Usually nobody played in it.
+3. Deploy again.
 
 ## Backups
 
@@ -63,6 +74,8 @@ ssh game sudo journalctl -u game-backup -n 20   # whether the last ones worked
 A restore replaces the whole world for everyone. The world from before moves to
 `/var/lib/game/replaced`; nothing there is ever deleted, so remove old ones by hand. If the machine
 stops in the middle of a restore, the game does not start again until you repeat the restore.
+
+Backups, restores and deploys refuse to start if less than 100 MB would be left for the game to save.
 
 **Backups are only on the server itself.** If its disk is lost, so are they. A copy in S3 comes
 later and needs a bucket from Jake's `jacoberrol/infrastructure` repository. Until then, copy one

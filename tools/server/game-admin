@@ -5,6 +5,7 @@
 #   sudo game-admin backups             list the backups
 #   sudo game-admin restore <backup>    go back to the world of a backup
 #   sudo game-admin release <version>   run another version; tools/server/deploy.sh does this
+#   sudo game-admin undo                go back after a release that was interrupted
 set -euo pipefail
 
 releases=/opt/game/releases
@@ -13,6 +14,13 @@ units=/etc/systemd/system
 state=/var/lib/game
 world=$state/world.db
 backups=$state/backups
+restored=$backups/restored.partial
+# Holds the new version, the one before and the backup, from before a release starts the new
+# version until that is healthy or undone. The game does not start while this is there, unless
+# the other file is there too, which a restart of the machine removes. So no version that was
+# never healthy runs after a restart, and none meets the world of another.
+unfinished=/opt/game/unfinished
+releasing=/run/game-releasing
 log=/var/log/game-admin.log
 self=$(readlink -f "$0")
 
@@ -33,6 +41,14 @@ check() {
     fail "$1 is not a complete world"
 }
 
+# Fails unless there is space for a copy of these files, and 100 MB more for the game to save.
+check_space() {
+  local needed free
+  needed=$(($({ du -ck "$@" 2>/dev/null || true; } | tail -n 1 | cut -f 1) / 1024 + 101))
+  free=$(($(df -Pk "$state" | awk 'NR == 2 { print $4 }') / 1024))
+  [ "$free" -ge "$needed" ] || fail "Too little space: this needs $needed MB, and $free MB are free"
+}
+
 # Copies the world, also while the game runs, and prints the name of the copy. A file with the
 # final name is always complete.
 back_up() {
@@ -40,6 +56,7 @@ back_up() {
   [ -f "$world" ] || fail "There is no world to back up"
   # Left by one that was killed.
   find "$backups" -name '*.partial' -mmin +600 -delete
+  check_space "$world" "$world-wal"
   name=$(date -u +%Y%m%dT%H%M%SZ)-$kind.db
   partial=$backups/$name.partial
   # The path is filled in now, because the variable is gone by then.
@@ -106,12 +123,18 @@ answers() {
   [ "$status" = 101 ]
 }
 
-# Copies a backup next to the world, which needs the space for it but changes nothing yet.
+# Copies the backup that will replace the world, which changes nothing yet. Without a name, there
+# will be no world.
 prepare_world() {
+  rm -f "$restored"
+  [ -n "$1" ] || return 0
   [ -f "$backups/$1" ] || fail "There is no backup $1. See: sudo game-admin backups"
   check "$backups/$1"
-  cp "$backups/$1" "$world.restored"
-  sync "$world.restored"
+  check_space "$backups/$1"
+  trap 'rm -f "$restored"' EXIT
+  cp "$backups/$1" "$restored"
+  sync "$restored"
+  trap - EXIT
 }
 
 # Puts the prepared world in place, while the game is stopped. The world from before moves to
@@ -126,18 +149,21 @@ replace_world() {
   for file in "$world" "$world-wal" "$world-shm"; do
     [ ! -e "$file" ] || mv "$file" "$old/"
   done
-  mv "$world.restored" "$world"
+  [ ! -e "$restored" ] || mv "$restored" "$world"
   sync "$old" "$state"
   rm "$state/restoring"
-  echo "The world from before is in $old"
+  echo "The world that was there until now is kept in $old"
 }
 
-# Makes a version the one that runs, with its own service files.
+# Makes a version the one that runs, with its own service files. All of it is on the disk before
+# and after.
 use() {
-  cp "$releases/$1"/game*.service "$releases/$1"/game*.timer "$units/" &&
+  sync &&
+    cp "$releases/$1"/game*.service "$releases/$1"/game*.timer "$units/" &&
     ln -sfn "$releases/$1" "$current" &&
     systemctl daemon-reload &&
-    systemctl enable --quiet game game-backup.timer
+    systemctl enable --quiet game game-backup.timer &&
+    sync
 }
 
 start() {
@@ -149,10 +175,18 @@ stop() {
   systemctl stop game-backup.timer game-backup.service game
 }
 
+# Refuses to go on from a release that was interrupted.
+check_finished() {
+  [ ! -e "$unfinished" ] || fail "The release of $(head -n 1 "$unfinished") was interrupted.
+Nothing was changed now. First run: sudo game-admin undo"
+}
+
 release() {
   local version=$1 previous='' backup='' began name
-  "$releases/$version/game-server" --version || fail "This version cannot run here. Nothing was changed"
+  check_finished
   [ ! -e "$state/restoring" ] || fail "A restore did not finish. Do that first. Nothing was changed"
+  runuser -u game -- "$releases/$version/game-server" --version ||
+    fail "This version cannot run here. Nothing was changed"
   [ ! -L "$current" ] || previous=$(basename "$(readlink "$current")")
 
   [ -z "$previous" ] || stop
@@ -164,8 +198,16 @@ release() {
     echo "Backup: $backup"
   fi
 
+  printf '%s\n' "$version" "$previous" "$backup" >"$unfinished.new"
+  sync "$unfinished.new"
+  mv "$unfinished.new" "$unfinished"
+  sync "$(dirname "$unfinished")"
+  touch "$releasing"
   began=$(date +%s)
   if use "$version" && start && healthy; then
+    rm "$unfinished"
+    sync
+    rm "$releasing"
     echo "Version $version runs"
     # Five versions are enough to go back to.
     find "$releases" -mindepth 1 -maxdepth 1 | sort -r | tail -n +6 | while read -r name; do
@@ -174,27 +216,43 @@ release() {
     return
   fi
 
-  echo "Version $version is not healthy. Its last messages:"
+  echo "NOT DEPLOYED: version $version is not healthy. Its last messages:"
   journalctl --unit game --since "@$began" --lines 20 --no-pager --output cat || true
-  stop
+  undo
+  exit 1
+}
+
+# Goes back to the version and the world from before a release. It can be repeated until it works.
+undo() {
+  local version previous backup
+  [ -e "$unfinished" ] || fail "No release was interrupted, so there is nothing to undo"
+  { read -r version && read -r previous && read -r backup; } <"$unfinished"
+  rm -f "$releasing"
+  # Fails too if the first release ever was interrupted before the services existed.
+  stop || ! systemctl is-active --quiet game || fail "The game does not stop"
+  as_game prepare-world "$backup" ||
+    fail "The game is stopped, and version $version is NOT UNDONE. Solve this, then: sudo game-admin undo"
   if [ -n "$previous" ]; then
     use "$previous"
   else
-    systemctl disable --quiet game game-backup.timer
-    rm "$current"
+    systemctl disable --quiet game game-backup.timer || true
   fi
-  if [ -n "$backup" ]; then
-    as_game prepare-world "$backup" && as_game replace-world ||
-      fail "NOT DEPLOYED, and the game is stopped: the world of $backup could not be put back"
+  as_game replace-world
+  rm "$unfinished"
+  sync
+  if [ -z "$previous" ]; then
+    rm -f "$current"
+    echo "There is no version from before $version, so the game is stopped"
+    return
   fi
-  [ -n "$previous" ] || fail "NOT DEPLOYED: there is no version from before, so the game is stopped"
   start
-  healthy || fail "NOT DEPLOYED, and version $previous is not healthy either. See: journalctl -u game"
-  fail "NOT DEPLOYED: version $previous runs again, with the world from before"
+  healthy || fail "Version $previous is back, but it is not healthy either. See: journalctl -u game"
+  echo "Version $previous runs again, with the world from before version $version"
 }
 
 restore() {
   [ -L "$current" ] || fail "There is no version of the game yet. Deploy first"
+  check_finished
   as_game prepare-world "$1"
   stop
   as_game replace-world
@@ -207,8 +265,10 @@ restore() {
 # and only one at a time. The log keeps what the last one printed.
 apart() {
   local code=0
+  ! systemctl is-active --quiet game-admin || fail "Another command is still running"
+  : >"$log"
   systemd-run --quiet --collect --wait --unit game-admin \
-    --property "StandardOutput=truncate:$log" --property "StandardError=append:$log" \
+    --property "StandardOutput=append:$log" --property "StandardError=append:$log" \
     "$self" "$@" || code=$?
   cat "$log"
   return "$code"
@@ -220,11 +280,13 @@ case "${1:-} $#" in
   'backups 1') ls -lh "$backups" ;;
   'restore 2') apart restore-now "$2" ;;
   'release 2') apart release-now "$2" ;;
+  'undo 1') apart undo-now ;;
   # Parts of the others, and the hourly backup.
   'backup-now 1') as_game backup manual ;;
   'backup 2') back_up "$2" ;;
   'restore-now 2') restore "$2" ;;
   'release-now 2') release "$2" ;;
+  'undo-now 1') undo ;;
   'prepare-world 2') prepare_world "$2" ;;
   'replace-world 1') replace_world ;;
   *) sed -n '2,/^set/s/^# \{0,1\}//p' "$0" >&2 && exit 2 ;;
