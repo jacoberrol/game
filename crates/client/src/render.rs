@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
-use glam::{I16Vec3, IVec3, Mat4, Vec3, Vec4};
+use glam::{IVec3, Mat4, Vec3, Vec4};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use crate::body::{self, Corner};
@@ -41,8 +41,7 @@ const SIMPLE: f32 = 0.5;
 
 /// How far outlines stick out at most, in blocks. Those far away are the widest.
 const OUTLINE_REACH: f32 = 0.5;
-/// The part of the view distance from where outlines cannot be seen. The same as in
-/// `outline_in_air` in `common.wgsl`.
+/// The part of the view distance from where outlines cannot be seen. Also for the shaders.
 const OUTLINE_END: f32 = 0.95;
 
 const LIGHT_SHADER: &str = include_str!("common.wgsl");
@@ -121,11 +120,6 @@ impl Piece {
     fn new(device: &wgpu::Device, origin: IVec3, mesh: &Mesh) -> Self {
         let origin = origin.as_vec3();
         let position = origin.extend(0.0);
-        let (low, high) = (mesh.vertices.iter())
-            .map(|vertex| I16Vec3::from(vertex.position))
-            .fold((I16Vec3::MAX, I16Vec3::MIN), |(low, high), at| {
-                (low.min(at), high.max(at))
-            });
         let vertices: &[u8] = bytemuck::cast_slice(&mesh.vertices);
         let contents: [&[u8]; 4] = [
             bytemuck::bytes_of(&position),
@@ -152,7 +146,7 @@ impl Piece {
         buffer.unmap();
         Self {
             origin,
-            bounds: [low, high].map(|corner| origin + corner.as_vec3() / Vertex::STEPS),
+            bounds: mesh.bounds().map(|corner| origin + corner),
             buffer,
             indices: ORIGIN_SIZE + vertices.len() as u64,
             solid_count: mesh.indices.len() as u32,
@@ -174,11 +168,6 @@ impl Piece {
     fn top(&self) -> Vec3 {
         let middle = self.origin + CHUNK_SIZE as f32 / 2.0;
         middle.with_y(self.bounds[1].y)
-    }
-
-    fn has_outlines(&self, camera: Vec3) -> bool {
-        let nearest = camera.clamp(self.bounds[0], self.bounds[1]);
-        nearest.distance(camera) - OUTLINE_REACH < OUTLINE_END * VIEW_DISTANCE
     }
 
     /// Always the same order for pieces that are equally far away.
@@ -680,7 +669,7 @@ impl Scene {
         pass.set_pipeline(&self.sky);
         pass.draw(0..3, 0..1);
         pass.set_pipeline(&self.blocks.outline);
-        for piece in (pieces.iter()).filter(|piece| piece.has_outlines(camera.position)) {
+        for piece in (pieces.iter()).filter(|piece| has_outlines(piece.bounds, camera.position)) {
             piece.draw(&mut pass, piece.solid());
         }
         if let Some(players) = &players {
@@ -691,6 +680,12 @@ impl Scene {
             piece.draw(&mut pass, piece.glass());
         }
     }
+}
+
+/// Whether outlines can be seen on something with these bounds.
+fn has_outlines([low, high]: [Vec3; 2], camera: Vec3) -> bool {
+    let nearest = camera.clamp(low, high);
+    nearest.distance(camera) - OUTLINE_REACH < OUTLINE_END * VIEW_DISTANCE
 }
 
 /// How many chunks a straight line from the camera to a chunk passes at least. A chunk that
@@ -773,10 +768,15 @@ fn create_pipeline(
     })
 }
 
+/// The whole source of a shader.
+fn with_light(source: &str) -> String {
+    format!("const OUTLINE_END = {OUTLINE_END:?};\n{LIGHT_SHADER}{source}")
+}
+
 fn create_shader(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl([LIGHT_SHADER, source].concat().into()),
+        source: wgpu::ShaderSource::Wgsl(with_light(source).into()),
     })
 }
 
@@ -883,9 +883,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn outlines_are_drawn_up_to_where_they_have_faded() {
+        let camera = Vec3::new(1000.0, 60.0, -3000.0);
+        for direction in [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::ONE.normalize(),
+        ] {
+            let is_drawn = |part: f32| {
+                // Only the nearest corner or side counts.
+                let near = camera + direction * part * VIEW_DISTANCE;
+                let far = near + direction * 16.0;
+                has_outlines([near.min(far), near.max(far)], camera)
+            };
+            assert!(is_drawn(0.0) && is_drawn(0.5) && is_drawn(0.949));
+            assert!(!is_drawn(0.96) && !is_drawn(1.1));
+        }
+        assert!(has_outlines([camera - 300.0, camera + 300.0], camera));
+    }
+
+    #[test]
     fn shaders_are_valid() {
         for source in [BLOCK_SHADER, PLAYER_SHADER, SKY_SHADER] {
-            let source = [LIGHT_SHADER, source].concat();
+            let source = with_light(source);
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
             let mut validator = naga::valid::Validator::new(
