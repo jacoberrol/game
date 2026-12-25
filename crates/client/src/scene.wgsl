@@ -270,19 +270,21 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> vec4f {
             } else if side == DOWN {
                 color = c;
             } else {
-                // Blades that hang over the soil.
-                let x = q.x * 5.0 + 0.8 * noise(vec2f(p.x * 1.3, input.block.y));
-                let blade = abs(fract(x) * 2.0 - 1.0);
-                let long = 0.12 + 0.22 * hash2(vec2f(floor(x), input.block.y));
-                let blades = 1.0 - smoothstep(0.04, 0.16, pixel);
-                let hang = mix(0.35, 0.20 + long * (1.0 - blade * blade), blades);
+                // Grass that hangs over the soil. Its edge comes from the place in the world, so
+                // that it runs on around corners.
+                let along = xz + 7.3 * input.block.y;
+                let wave = noise_at(along * 0.8, pixel * 0.8) * 0.25
+                    + noise_at(along * 2.3 + 20.0, pixel * 2.3) * 0.5
+                    + noise_at(along * 4.3 + 40.0, pixel * 4.3) * 0.25;
+                let hang = 0.33 + 0.18 * (wave - 0.5);
                 let down = 1.0 - face.y;
                 let dark = patches(0.58, p * vec2f(1.2, 3.0), pixel * 3.0);
                 let soil = mix(c, c * 0.82, dark) * (1.0 + wash(p, pixel));
                 let under = down - hang;
                 let soft = clamp(0.7 * fwidth(under), 0.006, 0.2);
-                color = mix(green, soil, soft_step(0.0, under, soft));
-                ink = pen(under, p, 0.013, max(pixel, soft)) * 0.8;
+                let shade = 0.22 * smoothstep(0.09, 0.0, under) * near;
+                color = mix(green, soil * (1.0 - shade), soft_step(0.0, under, soft));
+                ink = pen_line(under, along, 0.010, max(pixel, soft)) * 0.4;
             }
         }
         case DIRT: {
