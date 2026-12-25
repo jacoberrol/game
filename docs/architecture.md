@@ -523,7 +523,8 @@ cargo play --server <url>                          # join from then on
 - Sounds are made in code (`sound.rs`) from filtered noise. `noise.rs` finds out what there is to
   hear from what the client knows already: changed blocks, the inventory and movement. The server
   sends nothing for it. So a block breaks or is placed when the server says so, while hits,
-  steps and landings of your own are heard at once.
+  steps and landings of your own are heard at once. Only a landing in a hole that the server knew of
+  before the client is heard when its next position arrives.
 - `audio.rs` plays them on a thread of its own, which opens the sound device and makes six
   variants of each sound at the start. The window only puts what is heard into a queue. At most 24
   sounds play at once, and the nearest go first. When the sum gets too high for the sound device,

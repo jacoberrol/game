@@ -97,4 +97,4 @@ second belongs to the check, and time that no command covers is Claude thinking 
 Do not commit the logs or this output.
 
 `./check.sh` prints how long each check took. They run at the same time, so the slowest one
-decides.
+decides. Only the tests wait until they are built, and then run in groups beside each other.

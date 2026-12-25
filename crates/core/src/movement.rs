@@ -109,6 +109,10 @@ impl Settings {
         self.eye_height
     }
 
+    pub fn gravity(&self) -> f64 {
+        self.gravity
+    }
+
     /// Where the eyes of a player at `position` are.
     pub fn eye(&self, position: [f64; 3]) -> [f64; 3] {
         let [x, y, z] = position;

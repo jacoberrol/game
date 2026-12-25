@@ -990,6 +990,15 @@ pub mod tests {
         assert!(meshes.contains_key(&center));
     }
 
+    #[test]
+    fn chunks_near_the_ends_of_the_world_are_in_it() {
+        let near = |y| chunks_near(IVec3::new(40, y, 40), 2).collect::<Vec<_>>();
+        let top = WORLD_HEIGHT as i32;
+        assert_eq!(near(top - 1), [IVec3::new(32, top - 32, 32)]);
+        assert_eq!(near(0), [IVec3::new(32, 0, 32)]);
+        assert_eq!(near(top - 33).len(), 2);
+    }
+
     /// What is drawn of a chunk: its pieces and its light.
     type Drawn = (Vec<Mesh>, Vec<Brick>);
 

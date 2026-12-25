@@ -34,7 +34,6 @@ start() {
 start format cargo fmt --all --check
 # Lint has its own target directory so it does not wait for the test build.
 start lint cargo clippy --workspace --all-targets --locked --target-dir target/lint -- -D warnings
-start test cargo test --workspace --locked
 start tools tools/test-secret.sh
 start commands tools/test-commands.sh
 start times tools/test-agent-times.sh
@@ -48,6 +47,18 @@ graphics() {
   grep -q "$test ... ok" <<<"$output" || { echo "No test ran that is named $test" && return 1; }
 }
 if [ "$(uname)" = Darwin ]; then start graphics graphics; fi
+
+# Tests that depend on time do not run beside this.
+start build cargo test --workspace --locked --no-run
+if wait "$!"; then
+  # Groups that take about as long. All name the workspace, because the packages it builds for
+  # one alone are different. Each test program in `tests/` is in one of the last two.
+  start test-lib cargo test --workspace --locked --lib
+  start test-bins cargo test --workspace --locked --bins
+  start test-doc cargo test --workspace --locked --doc
+  start test-b cargo test --workspace --locked --test 'b*'
+  start test-others cargo test --workspace --locked --test '[!b]*'
+fi
 
 failed=0
 for i in "${!names[@]}"; do

@@ -367,9 +367,6 @@ mod tests {
             ),
             (level, odd(dirt.into(), None)),
             (level, odd(dirt.into(), none(-1))),
-            // Not the place that the player looks at, and where something is.
-            (level, place(dirt, beside(in_front, 0, 1, 0))),
-            (level, place(dirt, wall)),
         ];
         for (index, (look, action)) in tries.into_iter().enumerate() {
             for _ in 0..30 {
@@ -397,6 +394,12 @@ mod tests {
         // Ann is still connected, and once Ben is gone, there is room.
         client.read();
         game.player(&other).body.position[0] -= 1.0;
+        // But not in another place than the one that the player looks at.
+        for elsewhere in [beside(in_front, 0, 1, 0), wall] {
+            let action = place(dirt, elsewhere);
+            assert!(!game.act(&mut client, Input { action, ..level }, in_front));
+        }
+        assert!(land(&game) == land_before);
         assert!(game.act(
             &mut client,
             Input {
