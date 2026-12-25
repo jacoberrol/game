@@ -1547,14 +1547,14 @@ mod tests {
             ..hit
         };
         let picked_up = Noise::own(Sound::PickUp);
-        let heard = take(&mut session);
-        assert_eq!(heard[..4], [hit, hit, broken, picked_up]);
+        // By then, the player can have hit the next block or landed.
+        let (heard, mut later): (Vec<_>, Vec<_>) = (take(&mut session).into_iter())
+            .partition(|noise| noise.at == hit.at || *noise == picked_up);
+        assert_eq!(heard, [hit, hit, broken, picked_up]);
         let game = session.game.as_ref().unwrap();
         let (item, _) = game.inventory.counts().next().unwrap();
         let gained = Notice::Gained { item, count: 1 };
         assert_eq!(notices(&session, Instant::now()), [gained]);
-        // The next block may have been hit before the button was let go.
-        assert!(heard[4..].iter().all(|noise| noise.at != hit.at));
 
         // The player falls into the hole without a jump of the view.
         let landed = |session: &Session| {
@@ -1564,7 +1564,9 @@ mod tests {
         let (_, fastest) = hold(&mut session, down, Hands::default(), landed).await;
         assert!(fastest < 0.2, "{fastest}");
         Walk::settle(&mut session).await;
-        let [landing] = take(&mut session)[..] else {
+        later.retain(|noise| noise.at.is_none());
+        later.extend(take(&mut session));
+        let [landing] = later[..] else {
             panic!("not one sound");
         };
         assert!(matches!(landing.sound, Sound::Step(_)), "{landing:?}");
