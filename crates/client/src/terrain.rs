@@ -3,7 +3,7 @@
 //!
 //! The world comes in columns: all chunks above each other.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,7 +14,7 @@ use game_core::position::{BlockPos, ChunkPos};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 
-use crate::mesh::{self, Looks, Neighborhood, Vertex};
+use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh};
 
 const CHUNK: f32 = CHUNK_SIZE as f32;
 /// How far to see sideways, in blocks.
@@ -22,9 +22,19 @@ pub const VIEW_DISTANCE: f32 = 8.0 * CHUNK;
 /// How much farther than the view distance a mesh can be before it is dropped, so that
 /// moving back and forth does not build it again.
 const SLACK: f32 = 2.0 * CHUNK;
+/// Columns closer than the first are built with the most detail, and so on.
+const DETAIL_DISTANCES: [f32; MAX_DETAIL as usize] = [24.0, 80.0];
+/// How much farther or closer than that a column must be before it is built again with
+/// another level of detail.
+const DETAIL_SLACK: f32 = 8.0;
 /// Jobs handed out per thread, including results that are not taken yet. Few, so that the
 /// nearest columns go first when the camera moves, but enough to keep the threads busy.
 const JOBS_PER_THREAD: usize = 4;
+
+/// Most bytes that the mesh of a column can have.
+const COLUMN_LIMIT: usize = CHUNK_LIMIT * (WORLD_HEIGHT / CHUNK_SIZE) as usize;
+/// Most bytes for all meshes that are being built or wait to be taken.
+const WAITING_LIMIT: usize = 8 * COLUMN_LIMIT;
 
 /// A column of the world, counted in chunks along x and z.
 pub type Column = IVec2;
@@ -38,35 +48,64 @@ pub fn distance(column: Column, position: Vec3) -> f32 {
     nearest.distance(position.xz())
 }
 
-/// What to draw for one column.
-pub struct ColumnMesh {
-    pub column: Column,
-    /// Chunks with something to draw, by the position of their lowest corner in blocks.
-    pub chunks: Vec<(IVec3, Vec<Vertex>)>,
-}
-
-impl ColumnMesh {
-    /// Size of the vertices in bytes.
-    pub fn size(&self) -> usize {
-        let vertices = self.chunks.iter().map(|(_, vertices)| vertices.len());
-        vertices.sum::<usize>() * size_of::<Vertex>()
+/// The level of detail for a column at a distance, if it has the level `now`.
+fn detail(distance: f32, now: Option<u8>) -> u8 {
+    let level = |distance: f32| {
+        let levels = DETAIL_DISTANCES.iter().filter(|limit| distance < **limit);
+        levels.count() as u8
+    };
+    match now {
+        None => level(distance),
+        Some(now) => now.clamp(
+            level(distance + DETAIL_SLACK),
+            level(distance - DETAIL_SLACK),
+        ),
     }
 }
 
-/// Has the chunks of the 3 x 3 columns around this one, or `None` outside the world.
-struct Job(Column, [Option<Chunks>; 9]);
+/// What to draw for one column.
+pub struct ColumnMesh {
+    pub column: Column,
+    pub detail: u8,
+    /// Pieces of limited size, with the position of the lowest corner of their chunk in
+    /// blocks. A chunk can have any number of them.
+    pub pieces: Vec<(IVec3, Mesh)>,
+}
+
+impl ColumnMesh {
+    /// In bytes.
+    fn size(&self) -> usize {
+        self.pieces.iter().map(|(_, mesh)| mesh.size()).sum()
+    }
+}
+
+struct Job {
+    column: Column,
+    detail: u8,
+    /// The chunks of the 3 x 3 columns around this one, or `None` outside the world.
+    around: [Option<Chunks>; 9],
+}
+
+/// A column whose mesh is built or being built.
+#[derive(Clone, Copy)]
+struct Meshed {
+    detail: u8,
+    running: bool,
+}
 
 /// Keeps the blocks and builds the meshes around the camera, nearest first.
 pub struct Terrain {
     view_distance: f32,
     /// Everything that was inserted and not removed.
     columns: HashMap<Column, Chunks>,
-    /// Columns whose mesh is built or being built.
-    meshed: HashSet<Column>,
+    meshed: HashMap<Column, Meshed>,
     /// Meshes that are built but not taken yet.
     ready: VecDeque<ColumnMesh>,
     /// Jobs handed out that have not come back.
     running: usize,
+    /// Whether some jobs were held back because there are enough for now.
+    held_back: bool,
+    waiting_limit: usize,
     threads: Vec<JoinHandle<()>>,
     /// Only `None` while dropping.
     channels: Option<(Sender<Job>, Receiver<ColumnMesh>)>,
@@ -90,9 +129,11 @@ impl Terrain {
         Self {
             view_distance,
             columns: HashMap::new(),
-            meshed: HashSet::new(),
+            meshed: HashMap::new(),
             ready: VecDeque::new(),
             running: 0,
+            held_back: false,
+            waiting_limit: WAITING_LIMIT,
             threads,
             channels: Some((jobs, results)),
         }
@@ -122,8 +163,8 @@ impl Terrain {
             .all(|column| self.columns.contains_key(column) || !in_world(*column))
     }
 
-    /// Starts building what the camera at `position` can see and is not built yet. Returns
-    /// columns that are now too far away and must no longer be drawn.
+    /// Starts building what the camera at `position` can see and is not built yet, or not with
+    /// the right detail. Returns columns that are now too far away and must no longer be drawn.
     pub fn update(&mut self, position: Vec3) -> Vec<Column> {
         while let Some((_, results)) = &self.channels
             && let Ok(done) = results.try_recv()
@@ -133,7 +174,8 @@ impl Terrain {
 
         let limit = self.view_distance + SLACK;
         let far = |column: &Column| distance(*column, position) > limit;
-        let dropped = self.meshed.extract_if(far).collect();
+        let dropped = self.meshed.extract_if(|column, _| far(column));
+        let dropped = dropped.map(|(column, _)| column).collect();
         self.ready.retain(|mesh| !far(&mesh.column));
 
         self.hand_out_jobs(position);
@@ -147,12 +189,14 @@ impl Terrain {
 
     /// Whether everything in view that could be built at the last update is built and taken.
     pub fn is_complete(&self) -> bool {
-        self.running == 0 && self.ready.is_empty()
+        self.running == 0 && self.ready.is_empty() && !self.held_back
     }
 
-    /// Waits until another job is done. There must be one running.
+    /// Waits until another job is done, if one is running.
     pub fn wait(&mut self) {
-        if let Some((_, results)) = &self.channels {
+        if self.running > 0
+            && let Some((_, results)) = &self.channels
+        {
             let done = results.recv().expect("the terrain threads have stopped");
             self.finish(done);
         }
@@ -161,18 +205,28 @@ impl Terrain {
     fn finish(&mut self, mesh: ColumnMesh) {
         self.running -= 1;
         // It may be too far away by now.
-        if self.meshed.contains(&mesh.column) {
+        if let Some(meshed) = self.meshed.get_mut(&mesh.column) {
+            *meshed = Meshed {
+                detail: mesh.detail,
+                running: false,
+            };
             self.ready.push_back(mesh);
         }
     }
 
     fn hand_out_jobs(&mut self, position: Vec3) {
         let limit = self.threads.len() * JOBS_PER_THREAD;
+        let waiting: usize = self.ready.iter().map(ColumnMesh::size).sum();
+        self.held_back = false;
         for column in columns_in_view(position, self.view_distance) {
-            if self.running + self.ready.len() >= limit {
-                return;
+            // One at a time for each column, so that the newest mesh is the last to come.
+            let meshed = self.meshed.get(&column);
+            if meshed.is_some_and(|meshed| meshed.running) {
+                continue;
             }
-            if self.meshed.contains(&column) {
+            let now = meshed.map(|meshed| meshed.detail);
+            let detail = detail(distance(column, position), now);
+            if now == Some(detail) {
                 continue;
             }
             let around = around(column);
@@ -180,8 +234,19 @@ impl Terrain {
             let complete = (around.iter().zip(&chunks))
                 .all(|(column, chunks)| chunks.is_some() || !in_world(*column));
             if complete {
-                self.meshed.insert(column);
-                self.start(Job(column, chunks));
+                // Nobody knows the size of a mesh before it is built.
+                let most = waiting + (self.running + 1) * COLUMN_LIMIT;
+                if self.running + self.ready.len() >= limit || most > self.waiting_limit {
+                    self.held_back = true;
+                    return;
+                }
+                let running = true;
+                self.meshed.insert(column, Meshed { detail, running });
+                self.start(Job {
+                    column,
+                    detail,
+                    around: chunks,
+                });
             }
         }
     }
@@ -209,11 +274,10 @@ impl Drop for Terrain {
 fn work(looks: &Looks, jobs: &Mutex<Receiver<Job>>, results: &Sender<ColumnMesh>) {
     loop {
         // The lock is only held while waiting for a job, not while doing it.
-        let Ok(Ok(Job(column, chunks))) = jobs.lock().map(|jobs| jobs.recv()) else {
+        let Ok(Ok(job)) = jobs.lock().map(|jobs| jobs.recv()) else {
             return;
         };
-        let done = build_mesh(looks, column, &chunks);
-        if results.send(done).is_err() {
+        if results.send(build_mesh(looks, &job)).is_err() {
             return;
         }
     }
@@ -228,18 +292,21 @@ pub fn in_world(column: Column) -> bool {
     chunk_positions(column).next().is_some()
 }
 
-fn build_mesh(looks: &Looks, column: Column, around: &[Option<Chunks>; 9]) -> ColumnMesh {
-    let mut chunks = Vec::new();
+fn build_mesh(looks: &Looks, job: &Job) -> ColumnMesh {
+    let &Job { column, detail, .. } = job;
+    let mut pieces = Vec::new();
     for y in 0..(WORLD_HEIGHT / CHUNK_SIZE) as i32 {
         let origin = IVec3::new(column.x, y, column.y) * CHUNK_SIZE as i32;
-        let blocks = Neighborhood::new(|pos| block(column, around, origin + pos));
-        let quads = mesh::build(&blocks, looks);
-        if !quads.is_empty() {
-            let vertices = quads.iter().flat_map(mesh::Quad::vertices).collect();
-            chunks.push((origin, vertices));
-        }
+        let meshes = mesh::build(looks, origin, detail, |pos| {
+            block(column, &job.around, origin + pos)
+        });
+        pieces.extend(meshes.into_iter().map(|mesh| (origin, mesh)));
     }
-    ColumnMesh { column, chunks }
+    ColumnMesh {
+        column,
+        detail,
+        pieces,
+    }
 }
 
 /// The block at a position in the world, in one of the 3 x 3 columns around `column`.
@@ -278,24 +345,25 @@ pub fn columns_in_view(position: Vec3, view_distance: f32) -> Vec<Column> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use game_core::position::LocalPos;
 
     use super::*;
-    use crate::mesh::BlockLook;
-    use crate::world::unknown_texture;
+    use crate::mesh::{BlockLook, Chance, Shape};
 
     const VIEW: f32 = 1.5 * CHUNK;
 
     fn terrain() -> Terrain {
-        let unknown = BlockLook {
-            look: unknown_texture().look,
-            layer: 0,
+        let look = BlockLook {
+            shape: Shape::Cube,
+            rounding: 0.1,
+            lumps: 0,
+            tufts: 0.0,
+            flowers: Chance::default(),
+            autumn: Chance::default(),
         };
-        let looks = Looks {
-            unknown,
-            by_number: Vec::new(),
-        };
-        Terrain::new(looks, VIEW)
+        Terrain::new(Looks(vec![look]), VIEW)
     }
 
     /// A column with one block, whose place and number depend on the column.
@@ -314,20 +382,28 @@ mod tests {
     }
 
     /// Builds everything in view. Returns the new meshes and the dropped columns.
-    fn build(terrain: &mut Terrain, position: Vec3) -> (HashSet<Column>, HashSet<Column>) {
-        let mut meshes = HashSet::new();
+    fn build(
+        terrain: &mut Terrain,
+        position: Vec3,
+    ) -> (HashMap<Column, ColumnMesh>, HashSet<Column>) {
+        let mut meshes = HashMap::new();
         let mut dropped = HashSet::new();
         loop {
             dropped.extend(terrain.update(position));
             for mesh in std::iter::from_fn(|| terrain.next_mesh()) {
-                assert!(mesh.size() > 0);
-                assert!(meshes.insert(mesh.column), "built twice");
+                assert_eq!(mesh.pieces.len(), 1);
+                let earlier = meshes.insert(mesh.column, mesh);
+                assert!(earlier.is_none(), "built twice");
             }
             if terrain.is_complete() {
                 return (meshes, dropped);
             }
             terrain.wait();
         }
+    }
+
+    fn columns(meshes: &HashMap<Column, ColumnMesh>) -> HashSet<Column> {
+        meshes.keys().copied().collect()
     }
 
     fn in_view(position: Vec3) -> HashSet<Column> {
@@ -355,27 +431,80 @@ mod tests {
         let start = Vec3::new(1000.0, 50.0, 1000.0);
         insert_around(&mut terrain, start);
 
-        let (near, dropped) = build(&mut terrain, start);
+        let (meshes, dropped) = build(&mut terrain, start);
+        let near = columns(&meshes);
         assert_eq!(near, in_view(start));
         assert!(dropped.is_empty());
 
         // Moving back and forth a little builds nothing again.
-        let beside = start + Vec3::X * CHUNK;
+        let beside = start + Vec3::X * 0.9 * DETAIL_SLACK;
         insert_around(&mut terrain, beside);
-        let (_, dropped) = build(&mut terrain, beside);
-        assert!(dropped.is_disjoint(&near));
+        let (meshes, dropped) = build(&mut terrain, beside);
+        assert!(columns(&meshes).is_disjoint(&near) && dropped.is_empty());
         let (meshes, dropped) = build(&mut terrain, start);
-        assert!(meshes.is_empty() && dropped.is_disjoint(&near));
+        assert!(meshes.is_empty() && dropped.is_empty());
 
         let far = start + Vec3::X * 500.0;
         insert_around(&mut terrain, far);
         let (meshes, dropped) = build(&mut terrain, far);
-        assert_eq!(meshes, in_view(far));
+        assert_eq!(columns(&meshes), in_view(far));
         assert!(dropped.is_superset(&near));
 
         // The blocks were kept, so the meshes can come back.
         let (meshes, _) = build(&mut terrain, start);
-        assert!(meshes.is_superset(&near));
+        assert!(columns(&meshes).is_superset(&near));
+    }
+
+    #[test]
+    fn detail_follows_the_player_and_does_not_flicker() {
+        assert_eq!(detail(0.0, None), MAX_DETAIL);
+        assert_eq!(detail(VIEW_DISTANCE, None), 0);
+        for limit in DETAIL_DISTANCES {
+            let (near, far) = (detail(limit - 1.0, None), detail(limit + 1.0, None));
+            assert_eq!(near, far + 1);
+            // A step across the limit changes nothing, and a longer walk does.
+            assert_eq!(detail(limit + 1.0, Some(near)), near);
+            assert_eq!(detail(limit - 1.0, Some(far)), far);
+            assert_eq!(detail(limit + DETAIL_SLACK, Some(near)), far);
+            assert_eq!(detail(limit - DETAIL_SLACK - 1.0, Some(far)), near);
+        }
+
+        let mut terrain = terrain();
+        let start = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, start);
+        build(&mut terrain, start);
+        let there = start + Vec3::X * CHUNK;
+        insert_around(&mut terrain, there);
+        // Everything that came closer or fell behind is built again, once.
+        let (meshes, dropped) = build(&mut terrain, there);
+        assert!(dropped.is_empty());
+        let details: HashSet<_> = meshes.values().map(|mesh| mesh.detail).collect();
+        assert_eq!(details, HashSet::from([1, 2]));
+        assert!(build(&mut terrain, there).0.is_empty());
+    }
+
+    #[test]
+    fn meshes_do_not_depend_on_what_was_loaded_first() {
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        let mut at_once = terrain();
+        insert_around(&mut at_once, position);
+        let (at_once, _) = build(&mut at_once, position);
+
+        let mut slowly = terrain();
+        let mut meshes = HashMap::new();
+        for column in columns_in_view(position, VIEW + 1.5 * CHUNK)
+            .into_iter()
+            .rev()
+        {
+            slowly.insert(column, chunks(column));
+            meshes.extend(build(&mut slowly, position).0);
+        }
+
+        assert_eq!(columns(&meshes), columns(&at_once));
+        for (column, mesh) in at_once {
+            assert_eq!(mesh.detail, meshes[&column].detail);
+            assert_eq!(mesh.pieces, meshes[&column].pieces);
+        }
     }
 
     #[test]
@@ -389,12 +518,12 @@ mod tests {
 
         assert!(!terrain.has_land_around(position));
         let (meshes, _) = build(&mut terrain, position);
-        assert!(!meshes.is_empty() && !meshes.contains(&center));
+        assert!(!meshes.is_empty() && !meshes.contains_key(&center));
 
         terrain.insert(missing, chunks(missing));
         assert!(terrain.has_land_around(position));
         let (meshes, _) = build(&mut terrain, position);
-        assert!(meshes.contains(&center));
+        assert!(meshes.contains_key(&center));
     }
 
     #[test]
@@ -403,12 +532,33 @@ mod tests {
         insert_around(&mut terrain, Vec3::ZERO);
 
         let (meshes, _) = build(&mut terrain, Vec3::ZERO);
-        assert_eq!(meshes, in_view(Vec3::ZERO));
-        assert!(meshes.contains(&IVec2::ZERO));
+        assert_eq!(columns(&meshes), in_view(Vec3::ZERO));
+        assert!(meshes.contains_key(&IVec2::ZERO));
         assert!(terrain.has_land_around(Vec3::ZERO));
 
         let (meshes, _) = build(&mut terrain, Vec3::splat(-1000.0));
         assert!(meshes.is_empty());
+    }
+
+    #[test]
+    fn meshes_that_wait_have_a_limit() {
+        let mut terrain = terrain();
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, position);
+        // One job at a time, until the meshes that are not taken have a few bytes.
+        terrain.waiting_limit = COLUMN_LIMIT + 3000;
+        for _ in 0..100 {
+            terrain.update(position);
+            assert!(terrain.running <= 1);
+            terrain.wait();
+        }
+
+        let waiting: usize = terrain.ready.iter().map(ColumnMesh::size).sum();
+        assert!(waiting > 3000 && waiting < 10_000, "{waiting}");
+        assert!(!terrain.is_complete());
+        // The others follow once these are taken.
+        let (meshes, _) = build(&mut terrain, position);
+        assert_eq!(columns(&meshes), in_view(position));
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use game_core::catalog::{AIR, Catalog, CatalogError, ItemNumbers, ItemNumbersError, Look};
+use game_core::catalog::{
+    AIR, Catalog, CatalogError, Color, ItemNumbers, ItemNumbersError, Look, Lumps, Pattern,
+    Sprinkle,
+};
 
 const ITEMS: &str = include_str!("../../../data/items.toml");
 const RECIPES: &str = include_str!("../../../data/recipes.toml");
@@ -114,22 +117,72 @@ fn parses_behaviors_and_recipes() {
     assert_eq!(first.inputs["mud"].get(), 3);
 }
 
-#[test]
-fn blocks_look_opaque_unless_the_data_says_otherwise() {
-    let look = |block: &str| {
-        let text = items(&[("mud", &format!("block = {{ solid = true{block} }}"))]);
-        Catalog::parse(&text, NO_RECIPES)
-            .map(|catalog| catalog.item("mud").unwrap().block.as_ref().unwrap().look)
-    };
+fn parse_look(look: &str) -> Result<Option<Look>, CatalogError> {
+    let text = items(&[("mud", &format!("block = {{ solid = true{look} }}"))]);
+    let catalog = Catalog::parse(&text, NO_RECIPES)?;
+    Ok(catalog.item("mud").unwrap().block.clone().unwrap().look)
+}
 
-    assert_eq!(look("").unwrap(), Look::Opaque);
-    assert_eq!(look(", look = \"opaque\"").unwrap(), Look::Opaque);
-    assert_eq!(look(", look = \"cutout\"").unwrap(), Look::Cutout);
-    assert_eq!(look(", look = \"cross\"").unwrap(), Look::Cross);
-    assert!(matches!(
-        look(", look = \"shiny\"").unwrap_err(),
-        CatalogError::Items(_)
-    ));
+#[test]
+fn looks_are_optional_and_so_are_their_parts() {
+    assert_eq!(parse_look("").unwrap(), None);
+    assert_eq!(parse_look(", look = {}").unwrap(), Some(Look::default()));
+
+    let look = parse_look(
+        ", look = { pattern = \"rock\", colors = [\"#0a0B0c\"], rounding = 0.4, tufts = 1.0, \
+         lumps = { count = 8, color = \"#ffffff\" }, \
+         flowers = { chance = 0.5, colors = [\"#000000\", \"#010203\"] } }",
+    );
+    let expected = Look {
+        pattern: Pattern::Rock,
+        colors: vec![Color([10, 11, 12])],
+        rounding: 0.4,
+        lumps: Some(Lumps {
+            count: 8,
+            color: Color([255; 3]),
+        }),
+        tufts: 1.0,
+        flowers: Some(Sprinkle {
+            chance: 0.5,
+            colors: vec![Color([0; 3]), Color([1, 2, 3])],
+        }),
+        autumn: None,
+    };
+    assert_eq!(look.unwrap(), Some(expected));
+}
+
+#[test]
+fn rejects_looks_that_cannot_be_drawn() {
+    let color = "\"#ffffff\"";
+    for look in [
+        format!("colors = [{color}, {color}, {color}, {color}]"),
+        "rounding = 0.41".to_owned(),
+        "rounding = -0.1".to_owned(),
+        "rounding = nan".to_owned(),
+        "tufts = inf".to_owned(),
+        format!("lumps = {{ count = 0, color = {color} }}"),
+        format!("lumps = {{ count = 9, color = {color} }}"),
+        format!("flowers = {{ chance = 1.1, colors = [{color}] }}"),
+        "autumn = { chance = 0.1, colors = [] }".to_owned(),
+    ] {
+        let error = parse_look(&format!(", look = {{ {look} }}")).unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::Look { item, .. } if item == "mud"),
+            "{look}: {error}"
+        );
+    }
+    for look in [
+        "pattern = \"shiny\"",
+        "colors = [\"ffffff\"]",
+        "colors = [\"#fffff\"]",
+        "colors = [\"#+fffff\"]",
+        "colors = [\"#ééé\"]",
+        "lumps = { count = 300, color = \"#ffffff\" }",
+        "shine = 1",
+    ] {
+        let error = parse_look(&format!(", look = {{ {look} }}")).unwrap_err();
+        assert!(matches!(error, CatalogError::Items(_)), "{look}: {error}");
+    }
 }
 
 #[test]

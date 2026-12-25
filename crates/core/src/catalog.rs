@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use serde::Deserialize;
 
 /// One kind of thing in the game. An item with a `block` behavior can exist in the world.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
     /// Permanent text ID.
@@ -28,26 +28,138 @@ pub struct Item {
 }
 
 /// Behavior of an item that can be placed in the world.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Block {
     /// Whether players collide with it.
     pub solid: bool,
-    #[serde(default)]
-    pub look: Look,
+    /// Without one, the client makes up a plain look from the item's ID.
+    pub look: Option<Look>,
 }
 
-/// How a block is drawn.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
+/// How a block is drawn. Every part is optional.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Look {
+    pub pattern: Pattern,
+    /// Up to 3. [`Pattern`] says what they are for. The client works out missing ones.
+    pub colors: Vec<Color>,
+    /// Radius of the outer edges in blocks, from 0 to 0.4.
+    pub rounding: f32,
+    /// Lumps that stick out of each side.
+    pub lumps: Option<Lumps>,
+    /// The part of these blocks, from 0 to 1, with a small tuft on top.
+    pub tufts: f32,
+    /// The part of these blocks with a flower on top. Each has one of the colors.
+    pub flowers: Option<Sprinkle>,
+    /// The part of the trees whose leaves have turned. Each has one of the colors.
+    pub autumn: Option<Sprinkle>,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            pattern: Pattern::default(),
+            colors: Vec::new(),
+            rounding: 0.06,
+            lumps: None,
+            tufts: 0.0,
+            flowers: None,
+            autumn: None,
+        }
+    }
+}
+
+/// How the sides of a block are painted, and for some, its shape. The numbers are known to
+/// the client's shader.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Look {
-    /// A full cube that hides what is behind it.
+pub enum Pattern {
+    /// Main color, light patches and dark dots.
     #[default]
-    Opaque,
-    /// A full cube with see-through pixels.
-    Cutout,
-    /// Two crossed upright squares with see-through pixels, for plants.
-    Cross,
+    Plain = 0,
+    /// Two greens on top that hang over the soil, which has the third color.
+    Grass = 1,
+    /// Main color, light patches and dark stones.
+    Dirt = 2,
+    /// Main color, light and dark patches, and cracks.
+    Rock = 3,
+    /// Two colors of bark, and the wood at the ends.
+    Log = 4,
+    /// Rounded clumps: the middle, the top and the bottom. The clumps can stick out of the
+    /// block by up to half a block.
+    Leaves = 5,
+    /// A small plant: two colors of leaves, and the heads.
+    Plant = 6,
+    /// Two colors of boards. The third color is not used.
+    Planks = 7,
+    /// Two colors of bricks, and a third for a few of them.
+    Brick = 8,
+    /// A frame with holes to see through: the glare and the frame. The third color is not
+    /// used.
+    Glass = 9,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lumps {
+    /// On each side, from 1 to 8.
+    pub count: u8,
+    pub color: Color,
+}
+
+/// Something that only some places get.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sprinkle {
+    /// From 0 to 1.
+    pub chance: f32,
+    /// From 1 to 3.
+    pub colors: Vec<Color>,
+}
+
+/// Red, green and blue in sRGB, written as `"#rrggbb"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Color(pub [u8; 3]);
+
+impl TryFrom<String> for Color {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let digits = (text.strip_prefix('#'))
+            .filter(|digits| digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()));
+        let number = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok());
+        let [_, r, g, b] = number
+            .ok_or_else(|| format!("color {text:?} is not like \"#rrggbb\""))?
+            .to_be_bytes();
+        Ok(Self([r, g, b]))
+    }
+}
+
+/// Most colors in one list.
+pub const MAX_COLORS: usize = 3;
+
+impl Look {
+    /// What is wrong with the numbers, if anything. They can come from an untrusted server.
+    fn problem(&self) -> Option<&'static str> {
+        // Not a number is in no range.
+        let is_part = |part: f32| (0.0..=1.0).contains(&part);
+        let sprinkles = || self.flowers.iter().chain(&self.autumn);
+        if self.colors.len() > MAX_COLORS {
+            Some("it has more than 3 colors")
+        } else if !(0.0..=0.4).contains(&self.rounding) {
+            Some("rounding must be from 0 to 0.4")
+        } else if (self.lumps.iter()).any(|lumps| !(1..=8).contains(&lumps.count)) {
+            Some("the count of lumps must be from 1 to 8")
+        } else if !is_part(self.tufts) || sprinkles().any(|s| !is_part(s.chance)) {
+            Some("tufts and chances must be from 0 to 1")
+        } else if sprinkles().any(|s| !(1..=MAX_COLORS).contains(&s.colors.len())) {
+            Some("flowers and autumn need 1 to 3 colors")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -103,10 +215,24 @@ impl Catalog {
             recipes,
             index,
         };
+        catalog.check_looks()?;
         catalog.check_references()?;
         catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
         Ok(catalog)
+    }
+
+    fn check_looks(&self) -> Result<(), CatalogError> {
+        for item in &self.items {
+            let look = item.block.as_ref().and_then(|block| block.look.as_ref());
+            if let Some(problem) = look.and_then(Look::problem) {
+                return Err(CatalogError::Look {
+                    item: item.id.clone(),
+                    problem,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn check_references(&self) -> Result<(), CatalogError> {
@@ -179,6 +305,11 @@ pub enum CatalogError {
     /// This includes counts of zero.
     Recipes(toml::de::Error),
     DuplicateItem(String),
+    /// A number in the look of a block is out of range.
+    Look {
+        item: String,
+        problem: &'static str,
+    },
     UnknownItem {
         output: String,
         item: String,
@@ -198,6 +329,7 @@ impl fmt::Display for CatalogError {
             Self::Items(error) => write!(f, "invalid items: {error}"),
             Self::Recipes(error) => write!(f, "invalid recipes: {error}"),
             Self::DuplicateItem(id) => write!(f, "item ID \"{id}\" is used twice"),
+            Self::Look { item, problem } => write!(f, "invalid look of \"{item}\": {problem}"),
             Self::UnknownItem { output, item } => {
                 write!(
                     f,

@@ -46,91 +46,151 @@ id = "grass"
 name = "Grass"
 category = "terrain"
 texture = "grass"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "grass"
+colors = ["#a8b864", "#bfc877", "#c9966a"]
+rounding = 0.11
+tufts = 0.08
+flowers = { chance = 0.02, colors = ["#fbf3e1", "#e7866f"] }
 
 [[item]]
 id = "dirt"
 name = "Dirt"
 category = "terrain"
 texture = "dirt"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
 
 [[item]]
 id = "rock"
 name = "Rock"
 category = "terrain"
 texture = "rock"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "rock"
+colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
+rounding = 0.1
 
 [[item]]
 id = "coal_seam"
 name = "Coal seam"
 category = "terrain"
 texture = "coal_seam"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "rock"
+colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
+rounding = 0.1
+lumps = { count = 4, color = "#4a4a58" }
 
 [[item]]
 id = "ore_vein"
 name = "Ore vein"
 category = "terrain"
 texture = "ore_vein"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "rock"
+colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
+rounding = 0.1
+lumps = { count = 4, color = "#e59a45" }
 
 [[item]]
 id = "log"
 name = "Log"
 category = "terrain"
 texture = "log"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "log"
+colors = ["#9a6e52", "#b1866a", "#e6c897"]
+rounding = 0.28
 
 [[item]]
 id = "leaves"
 name = "Leaves"
 category = "terrain"
 texture = "leaves"
-block = { solid = true, look = "cutout" }
+block.solid = true
+[item.block.look]
+pattern = "leaves"
+colors = ["#6f9e63", "#9dba6a", "#4d7d64"]
+autumn = { chance = 0.2, colors = ["#eebb73"] }
 
 [[item]]
 id = "fiber_plant"
 name = "Fiber plant"
 category = "terrain"
 texture = "fiber_plant"
-block = { solid = false, look = "cross" }
+block.solid = false
+[item.block.look]
+pattern = "plant"
+colors = ["#6f9e63", "#9dba6a", "#fbeed0"]
 
 [[item]]
 id = "wood_deposit"
 name = "Wood deposit"
 category = "terrain"
 texture = "wood_deposit"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
+lumps = { count = 4, color = "#dcae74" }
 
 [[item]]
 id = "stone_deposit"
 name = "Stone deposit"
 category = "terrain"
 texture = "stone_deposit"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
+lumps = { count = 4, color = "#d9d1c0" }
 
 [[item]]
 id = "ore_deposit"
 name = "Ore deposit"
 category = "terrain"
 texture = "ore_deposit"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
+lumps = { count = 4, color = "#e59a45" }
 
 [[item]]
 id = "fiber_deposit"
 name = "Fiber deposit"
 category = "terrain"
 texture = "fiber_deposit"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
+lumps = { count = 4, color = "#fbeed0" }
 
 [[item]]
 id = "coal_deposit"
 name = "Coal deposit"
 category = "terrain"
 texture = "coal_deposit"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
+lumps = { count = 4, color = "#4a4a58" }
 
 # Crafted items
 
@@ -139,21 +199,33 @@ id = "planks"
 name = "Planks"
 category = "building"
 texture = "planks"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "planks"
+colors = ["#dcae74", "#e8c491"]
+rounding = 0.04
 
 [[item]]
 id = "stone_brick"
 name = "Stone brick"
 category = "building"
 texture = "stone_brick"
-block = { solid = true }
+block.solid = true
+[item.block.look]
+pattern = "brick"
+colors = ["#c8bfae", "#d9d1c0", "#938b82"]
+rounding = 0.04
 
 [[item]]
 id = "glass"
 name = "Glass"
 category = "building"
 texture = "glass"
-block = { solid = true, look = "cutout" }
+block.solid = true
+[item.block.look]
+pattern = "glass"
+colors = ["#bcdcd8", "#fffaf0"]
+rounding = 0.03
 
 [[item]]
 id = "roof_tile"

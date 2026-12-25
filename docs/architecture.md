@@ -22,7 +22,7 @@ later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
 ```
 proto/game.proto     network protocol
 data/                blocks, recipes, world generation, economy numbers
-assets/              finished textures and their prompts
+assets/              the saved pixel art set: finished textures and their prompts
 crates/core/         chunks, world generation, movement, recipes, economy; no I/O
 crates/proto/        generated protocol code
 crates/server/       simulation loop, network, SQLite
@@ -46,6 +46,17 @@ texture = "lantern"
 block = { solid = true }
 light = 12
 
+[[item]]
+id = "stone_brick"
+name = "Stone brick"
+category = "building"
+texture = "stone_brick"
+block.solid = true
+[item.block.look]
+pattern = "brick"
+colors = ["#c8bfae", "#d9d1c0", "#938b82"]
+rounding = 0.04
+
 [[recipe]]
 output = { item = "lantern", count = 1 }
 inputs = { ore = 1, coal = 1 }
@@ -53,13 +64,22 @@ inputs = { ore = 1, coal = 1 }
 
 - **Behaviors are building blocks.** An item combines behaviors that exist in code, such as
   `block`, `light`, `door`, `tool`, `storage`, `extractor` and `workshop`. A new item using
-  existing behaviors needs only data and a texture. A new kind of behavior needs code once,
-  and then any item can use it.
-- **How a block is drawn is part of `block`.** `look` is `opaque` (the default), `cutout` for
-  a cube with see-through pixels, or `cross` for plants.
-- **The server sends the catalog, including any textures the client lacks, when a player
-  joins.** New items therefore appear without a client update. The crafting menu, market
-  and workshops are all built from the catalog.
+  existing behaviors needs only data. A new kind of behavior needs code once, and then any
+  item can use it.
+- **How a block is drawn is part of `block`.** Every part of `look` is optional:
+  - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick` or
+    `glass`. `leaves` also makes round clumps, `plant` a small plant, and `glass` a frame with
+    holes.
+  - `colors`: up to 3. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
+  - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
+  - `lumps`: how many stick out of each side, and their color, as for coal and ore.
+  - `tufts` and `flowers`: the part of the blocks that have one on top.
+  - `autumn`: the part of the trees whose leaves have turned, and to which colors.
+- **A block without `look`** is plain, in colors worked out from its ID.
+- **`texture`** names the item's picture in the saved pixel art set. The client does not use it
+  now.
+- **The server sends the catalog when a player joins.** New items therefore appear without a
+  client update. The crafting menu, market and workshops are all built from the catalog.
 - **IDs are permanent.** Items have text IDs. Each world saves its own mapping from text ID
   to the compact number stored in chunks, so adding or reordering items never corrupts a
   save. The protocol uses these numbers, never a fixed list of items. Every ID is listed in
@@ -69,8 +89,8 @@ inputs = { ore = 1, coal = 1 }
 - **Recipes can take any item as input,** and an item can have several recipes. The current
   "raw resources only" rule is a design check that can be relaxed without code changes to
   crafting.
-- **CI checks the catalog:** every reference and texture exists, no published ID has
-  disappeared, and no recipe creates free coin through NPC trades.
+- **CI checks the catalog:** every reference exists, no published ID has disappeared, and no
+  recipe creates free coin through NPC trades.
 
 Catalog changes take effect when the server restarts.
 
@@ -150,11 +170,23 @@ only as a hash.
 
 ## Client
 
-- Chunks are 32 x 32 x 32 blocks. Meshes are built on background threads, merging
-  matching faces. A chunk needs the blocks of all neighbors that touch it first, so the
-  world is loaded in whole columns, nearest first, up to 8 chunks away.
-- Textures are one array, read from `assets/textures/`. A missing one gets a generated
-  placeholder. There are no model files. Players are simple textured boxes built in code.
+- Chunks are 32 x 32 x 32 blocks. Meshes are built on background threads. A chunk needs the
+  blocks of all neighbors that touch it first, so the world is loaded in whole columns,
+  nearest first, up to 8 chunks away.
+- Blocks are cubes of 1 m for building and collision, and only look rounded. The mesh rounds
+  the edges where no other block follows. Leaves can stick out of their block by half a metre.
+  Random details depend on the place in the world, never on the chunk or the loading order.
+- There are no textures or model files. The shader paints each pattern from the position in
+  the world and the item's colors.
+- Columns have three levels of detail, by distance from the player: nearer than 24 m, nearer
+  than 80 m, and beyond. They change 8 m later than that in either direction, so that a column
+  does not switch back and forth. The old mesh is drawn until the new one is ready.
+- The mesh of a chunk is at most 16 MB, whatever players build. A chunk that would need more
+  gets less detail, then loses lumps, tufts and flowers, and at last has sharp cubes. New
+  meshes are only started while those being built or waiting stay below 512 MB.
+- Meshes come in pieces of limited size, and each frame uploads only about 512 KB of them, so
+  new land does not make a frame late.
+- Players are boxes built in code.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
 - Your own movement is immediate, using the same movement code as the server. Each position
@@ -166,7 +198,8 @@ only as a hash.
   shows why and joins again after 1, 2, and then every 5 seconds. A player who comes back
   starts at spawn. If the server refuses the client (close code 1008), it does not try again.
 - `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
-  look at graphics changes.
+  look at graphics changes. With `--close`, it shows a small house from close up, which is
+  placed by `crates/client/src/close_scene.toml`.
 
 ### Playing on one Mac
 
@@ -191,7 +224,11 @@ cargo play --server ws://127.0.0.1:7100/play
 
 ## Assets
 
-Finished 16 px textures are tiny, so they live in git next to the code that uses them.
+**The pixel art set is a saved option.** The game had this look before Jake chose the
+Storybook look, which needs no images. The client does not read these files and has no switch
+for them. The set and its tool stay here in case we want them again.
+
+Finished 16 px textures are tiny, so they live in git.
 Large raw AI images do not. They go to a private S3 bucket.
 
 1. Add an entry with a prompt to `assets/manifest.toml`.
@@ -232,8 +269,7 @@ cost stay in `assets/raw/`, which git ignores. After a paid run, copy them to th
 aws s3 sync assets/raw/retro-diffusion s3://game-images-220580890051-us-east-1/retro-diffusion
 ```
 
-The provider is swappable. We will compare several on the same 10 blocks before choosing.
-Until then, generated placeholder textures are used, so art never blocks code.
+The provider is swappable.
 
 ## Hosting
 

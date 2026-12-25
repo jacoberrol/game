@@ -13,7 +13,7 @@ use crate::network::{self, EVENT_QUEUE, Event, Joined, OtherPlayer, Problem, Upd
 use crate::players::Players;
 use crate::prediction::{Clock, Prediction};
 use crate::terrain::{Terrain, VIEW_DISTANCE};
-use crate::textures::Texture;
+use crate::world::Material;
 
 pub struct Session {
     url: String,
@@ -71,12 +71,12 @@ impl Session {
         self.game.as_mut()
     }
 
-    /// Takes in what arrived. Returns the block textures if a new game started.
+    /// Takes in what arrived. Returns the colors of the blocks if a new game started.
     ///
     /// A server can send faster than this runs, so each call takes a limited number of
     /// events and corrects the movement only once.
-    pub fn receive(&mut self) -> Option<Vec<Texture>> {
-        let mut new_textures = None;
+    pub fn receive(&mut self) -> Option<Vec<Material>> {
+        let mut new_materials = None;
         let mut newest_update = None;
         for _ in 0..EVENT_QUEUE {
             let Ok(event) = self.events.try_recv() else {
@@ -89,23 +89,23 @@ impl Session {
                         // It was about the game before.
                         newest_update = None;
                     }
-                    new_textures = self.handle(event).or(new_textures);
+                    new_materials = self.handle(event).or(new_materials);
                 }
             }
         }
         if let (Some(update), Some(game)) = (newest_update, &mut self.game) {
             game.update_positions(&update, Instant::now());
         }
-        new_textures
+        new_materials
     }
 
-    fn handle(&mut self, event: Event) -> Option<Vec<Texture>> {
+    fn handle(&mut self, event: Event) -> Option<Vec<Material>> {
         match event {
             Event::Joined(joined) => {
-                let (game, textures) = Game::new(*joined);
+                let (game, materials) = Game::new(*joined);
                 self.game = Some(game);
                 self.status = Status::Playing;
-                return Some(textures);
+                return Some(materials);
             }
             Event::Disconnected { problem, retry_in } => {
                 self.status = Status::Disconnected {
@@ -184,7 +184,7 @@ impl Session {
 }
 
 impl Game {
-    fn new(joined: Joined) -> (Self, Vec<Texture>) {
+    fn new(joined: Joined) -> (Self, Vec<Material>) {
         let world = joined.world;
         let game = Self {
             terrain: Terrain::new(world.looks, VIEW_DISTANCE),
@@ -197,7 +197,7 @@ impl Game {
             #[cfg(test)]
             corrections: Vec::new(),
         };
-        (game, world.textures)
+        (game, world.materials)
     }
 
     fn receive(&mut self, event: Event) {

@@ -1,6 +1,7 @@
 //! The game client.
 
 mod camera;
+mod decorations;
 mod mesh;
 mod network;
 mod overlay;
@@ -10,7 +11,6 @@ mod render;
 mod screenshot;
 mod session;
 mod terrain;
-mod textures;
 mod window;
 mod world;
 
@@ -37,12 +37,15 @@ struct Args {
     /// Draw a fixed scene to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
+    /// Draw a small house from close up instead
+    #[arg(long, requires = "screenshot")]
+    close: bool,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
     let result = match &args.screenshot {
-        Some(path) => screenshot::save(path),
+        Some(path) => screenshot::save(path, args.close),
         None => window::run(args.server, args.name),
     };
     match result {
