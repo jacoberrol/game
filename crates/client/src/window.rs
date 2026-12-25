@@ -30,7 +30,7 @@ use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Change, Page};
 use crate::render::{Gpu, Highlight, Scene};
-use crate::session::{Hands, Session, StorageUse};
+use crate::session::{Game, Hands, Session, StorageUse};
 use crate::solo::Solo;
 use crate::sound::Sound;
 use crate::time_skip::TimeSkip;
@@ -332,21 +332,7 @@ impl GameWindow {
         if !self.flight.is_on()
             && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
         {
-            let Camera {
-                position,
-                yaw,
-                pitch,
-                ..
-            } = self.camera;
-            let (eye, yaw, pitch) = (position.as_dvec3(), yaw.into(), pitch.into());
-            if let Some(door) = game.target_door(eye, yaw, pitch) {
-                self.controls.door = Some(door);
-                return;
-            }
-            let storage = game.target_storage(eye, yaw, pitch);
-            if let Some(block) = storage {
-                // The page opens once the server has sent the contents.
-                self.controls.open_storage(block);
+            if self.controls.use_target(game, &self.camera) {
                 return;
             }
             let menu = Menu::new(icons, &game.catalog, &game.inventory, String::new());
@@ -627,6 +613,21 @@ impl Controls {
     /// Gives the mouse back, and forgets the pressed keys.
     pub fn release(&mut self) {
         *self = Self::default();
+    }
+
+    /// Turns the door or opens the storage that the camera looks at in the next tick. Returns
+    /// whether there is one. The page of a storage opens once the server has sent the contents.
+    pub fn use_target(&mut self, game: &Game, camera: &Camera) -> bool {
+        let eye = camera.position.as_dvec3();
+        let (yaw, pitch) = (camera.yaw.into(), camera.pitch.into());
+        if let Some(door) = game.target_door(eye, yaw, pitch) {
+            self.door = Some(door);
+        } else if let Some(block) = game.target_storage(eye, yaw, pitch) {
+            self.open_storage(block);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Opens a storage in the next tick.

@@ -996,6 +996,35 @@ mod tests {
         }
     }
 
+    /// The shader finds the side with the lock of a storage by what the vertices say.
+    #[test]
+    fn a_cube_shows_its_front_on_the_side_that_it_faces() {
+        let shader = include_str!("scene.wgsl");
+        let after = |start: &str, end: char| {
+            let (_, rest) = shader.split_once(start).unwrap();
+            rest.split_once(end).unwrap().0
+        };
+        let south = after("const SOUTH = ", ';');
+        let fronts: Vec<usize> = after("const FRONT = array(", ')')
+            .split(',')
+            .map(|side| side.trim().replace("SOUTH", south))
+            .map(|side| side.trim_end_matches('u').parse().unwrap())
+            .collect();
+        assert_eq!(fronts.len(), 4);
+        for facing in Facing::ALL {
+            let block = BlockState {
+                facing,
+                ..BlockState::of(BRICK)
+            };
+            let mesh = build_blocks(&[([10, 10, 10], block.value())]);
+            assert!(!mesh.vertices.is_empty());
+            for vertex in &mesh.vertices {
+                let (u, v) = CUBE[fronts[(vertex.packed >> 26 & 3) as usize]];
+                assert_eq!(u.cross(v).as_vec3(), front_of(facing), "{facing:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_ladder_is_at_the_back_of_its_block() {
         for facing in Facing::ALL {

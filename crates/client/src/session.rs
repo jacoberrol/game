@@ -2170,6 +2170,14 @@ mod tests {
             self.until("some time", |_| Instant::now() > end).await;
         }
 
+        /// What E does if no page is open. Returns whether it is not the crafting menu.
+        fn press_e(&mut self) -> bool {
+            let game = self.session.game_mut().unwrap();
+            let eye = game.movement.eye(game.prediction.body().position);
+            self.camera.position = DVec3::from(eye).as_vec3();
+            self.controls.use_target(game, &self.camera)
+        }
+
         async fn open(&mut self, block: BlockPos) {
             self.controls.captured = true;
             self.controls.open_storage(block);
@@ -2238,6 +2246,16 @@ mod tests {
         let block = ann.target().unwrap();
         assert_eq!(ben.target(), Some(block));
         ann.game().take_noises();
+
+        // E opens it, and the crafting menu for someone who looks at the sky.
+        ann.camera.pitch = 1.5;
+        assert!(!ann.press_e());
+        assert_eq!(ann.controls.hands(None), Hands::default());
+        ann.camera.pitch = -0.5;
+        assert!(ann.press_e());
+        let used = ann.controls.hands(None);
+        assert_eq!(used.storage, Some(StorageUse::Open(block)));
+        assert_eq!(used.door, None);
 
         // The mouse is free as soon as the page opens, and the player stops.
         ann.controls.captured = true;
@@ -2442,13 +2460,10 @@ mod tests {
         };
         // What the key does.
         let turn = |ann: &mut Front| {
-            let (yaw, pitch) = (ann.camera.yaw.into(), ann.camera.pitch.into());
-            let game = ann.game();
-            let eye = game.movement.eye(game.prediction.body().position);
-            let turned = game.target_door(eye.into(), yaw, pitch).unwrap();
+            assert!(ann.press_e());
+            let turned = ann.controls.door.unwrap();
             assert_eq!(turned.position, Some(position(door)));
-            assert_eq!(ann.target(), None);
-            ann.controls.door = Some(turned);
+            assert_eq!(ann.controls.hands(None).storage, None);
         };
         let mut walk = Walk::default();
         let north = Input {
