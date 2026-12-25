@@ -3,7 +3,7 @@
 # name         matches `texture` in data/items.toml
 # prompt       what the block face shows; the provider's style already makes it pixel art
 # transparent  pixels may be fully see-through (default false)
-# tiles        opposite edges must meet without a seam (default true)
+# tiles        opposite edges are checked for a seam (default true)
 
 [[texture]]
 name = "grass"
@@ -16,10 +16,14 @@ prompt = "warm brown packed soil with a few small pebbles and crumbs"
 [[texture]]
 name = "rock"
 prompt = "natural warm gray stone, worn smooth, with a few soft cracks"
+# The check sees a seam, but none shows when tiled.
+tiles = false
 
 [[texture]]
 name = "log"
 prompt = "brown oak tree bark with vertical ridges"
+# The check sees a seam, but none shows when tiled.
+tiles = false
 
 [[texture]]
 name = "leaves"

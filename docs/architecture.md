@@ -190,8 +190,12 @@ A run stops when an image it paid for cannot be used. The provider's reply is ke
 `assets/raw/`. An image that only breaks a rule, such as tiling, is skipped, and the next paid
 run buys a new one.
 
-It also draws every finished texture on `assets/raw/sheet.png`. Until the bucket exists, raw
-images and what each one cost stay in `assets/raw/`, which git ignores.
+It also draws every finished texture on `assets/raw/sheet.png`. Raw images and what each one
+cost stay in `assets/raw/`, which git ignores. After a paid run, copy them to the bucket:
+
+```
+aws s3 sync assets/raw/retro-diffusion s3://game-images-220580890051-us-east-1/retro-diffusion
+```
 
 The provider is swappable. We will compare several on the same 10 blocks before choosing.
 Until then, generated placeholder textures are used, so art never blocks code.
