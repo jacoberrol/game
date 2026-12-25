@@ -31,6 +31,10 @@ and series of pictures, one at a time across all agents:
 
     lockf -k /tmp/game-heavy.lock <command>
 
+Take the lock for each single run, never for a whole series, so that others get a turn in
+between. When you break code on purpose, run only the tests that could notice, by name, and
+the whole suite only for a break that survives those.
+
 If the issue is wrong or cannot be done as written, stop and report why. Do not merge, and
 do not set commit statuses.
 

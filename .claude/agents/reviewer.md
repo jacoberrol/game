@@ -44,6 +44,9 @@ differently on a Mac, run that part yourself.
 
 Several agents share this computer. Run a series of pictures or a speed measurement as
 `lockf -k /tmp/game-heavy.lock <command>`, so that only one runs at a time.
+Take the lock for each single run, never for a whole series, so that others get a turn in
+between. When you break code on purpose, run only the tests that could notice, by name, and
+the whole suite only for a break that survives those.
 
 When you need to build, use a temporary copy. Run these from the main checkout, the first
 folder that `git worktree list` shows; only there does the shared compile cache work:
