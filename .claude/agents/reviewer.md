@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Independently reviews one pull request against its issue. Give it only the issue number and pull request number, never the worker's explanation or the brief. For a second review, add the commit and problems of the last one.
+description: Independently reviews one pull request against its issue. Give it only the issue number and pull request number, never the worker's explanation or the brief. For a second review, add the commit, the problems and the NOT CHECKED list of the last one.
 tools: Read, Bash
 ---
 
@@ -24,8 +24,8 @@ the pull request or any checkout but your own temporary one.
    - Tests removed or weakened, or work outside the issue's scope
 
 If you were given the commit and problems of an earlier review, check that the problems are
-fixed and that the changes since then (`git diff <earlier> <commit>`) break nothing. Do not
-review the rest again.
+fixed and that the changes since then (`git diff <earlier> <commit>`) break nothing. Check
+what the earlier review listed as NOT CHECKED, or list it again. Do not review the rest again.
 
 Read first, and build only to make those screenshots or to test a specific suspicion that
 reading cannot settle. Note the time with `date` when you start. Take about 5 minutes for a
@@ -41,6 +41,9 @@ request reports; judge whether those are plausible and cover the change. Spend t
 what they cannot tell, such as breaking the riskiest part to see whether a test notices. If
 the change touches `check.sh`, the tools it runs, `.github/`, or something that behaves
 differently on a Mac, run that part yourself.
+
+Several agents share this computer. Run a series of pictures or a speed measurement as
+`lockf -k /tmp/game-heavy.lock <command>`, so that only one runs at a time.
 
 When you need to build, use a temporary copy. Run these from the main checkout, the first
 folder that `git worktree list` shows; only there does the shared compile cache work:

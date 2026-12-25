@@ -15,8 +15,8 @@ through a shared conversation.
 | **Worker** | Issue, brief, own git worktree | A pull request |
 | **Reviewer** (changes only its own temporary copy) | Issue, diff, files it touches, relevant doc | Pass, or specific problems |
 
-The reviewer never sees the worker's reasoning or the brief, so it cannot inherit their
-assumptions.
+The reviewer never sees the brief, and judges the code before it reads the pull request's
+description for the measurements in it, so it does not inherit the worker's assumptions.
 
 ## Task flow
 
@@ -35,7 +35,7 @@ assumptions.
    minutes for a small change and 10 for a large one, and lists what it did not check.
    Changes to saving, items, coin, trade, the protocol or what the server accepts from
    clients have no time limit. Problems go back to the worker, and the next review covers
-   only the fix.
+   only the fix and what was not checked before.
 5. After 3 failed rounds, the issue becomes `blocked` with a summary for Jake.
 6. When both checks are green, the pull request is squash-merged.
 

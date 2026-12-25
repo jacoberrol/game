@@ -30,15 +30,16 @@ When a review and a new issue are both waiting, start the review first.
    first picture, show it to Jake, and send the worker on once Jake likes the direction.
 4. Change the label to `in-review`. Start `reviewer` with the issue and pull request
    numbers and nothing else, while CI runs.
-5. Record the verdict on the exact commit reviewed:
+5. Read what the review lists as NOT CHECKED, also when it passed. If that could hide a fault
+   that matters, have a new reviewer check that part before you record a success. Then record
+   the verdict on the exact commit reviewed:
 
        gh api repos/jacoberrol/game/statuses/<commit> -f context=agent-review \
          -f state=<success|failure> -f description="<short reason>"
 
 6. On fail, or if CI fails, send the problems to a worker, then use a **new** reviewer.
-   Give that one the commit and problems of the last review too, so that it checks only the
-   fix. Merge the pull request only if what it lists as not checked is acceptable; otherwise
-   have that part checked.
+   Give that one the commit, the problems and the NOT CHECKED list of the last review too, so
+   that it checks only the fix and what is still open.
    After 3 failed rounds, label the issue `blocked`, comment with a summary, and tell Jake.
 7. On pass with CI green, merge. Run the check command by itself: piping it hides its
    exit code. GitHub deletes the remote branch.
