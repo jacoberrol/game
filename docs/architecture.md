@@ -64,7 +64,7 @@ inputs = { ore = 1, coal = 1 }
 ```
 
 - **Behaviors are building blocks.** An item combines behaviors that exist in code, such as
-  `block`, `light`, `door`, `tool`, `storage`, `extractor` and `workshop`. A new item using
+  `block`, `light`, `door`, `ladder`, `tool`, `storage`, `extractor` and `workshop`. A new item using
   existing behaviors needs only data. A new kind of behavior needs code once, and then any
   item can use it.
 - **How a block is dug is part of `block`:** `dig = { seconds = 3.0, gives = { ore = 2 } }`. A
@@ -74,12 +74,16 @@ inputs = { ore = 1, coal = 1 }
 - **`tool = { speed = 3.0 }`** makes digging faster for whoever carries the item.
 - **`storage = { limit = 5000 }`** makes a block hold up to that many items, all kinds together.
   The limit can be from 1 to 1,000,000.
+- **`door = true`** makes a block that players open and close. Closed, it fills its whole block, and
+  open, nothing. It cannot be a storage or a ladder too.
+- **`ladder = true`** makes a block that players climb. It must not be solid.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
   - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick`,
-    `glass`, `tiles`, `cloth`, `plates`, `lamp` or `chest`. `leaves` also makes one soft surface
+    `glass`, `tiles`, `cloth`, `plates`, `lamp`, `chest`, `door` or `ladder`. `leaves` also makes one soft surface
     around leaves that touch, `plant` a small plant, and `glass` a frame with holes. On top,
     `tiles` point to an open edge, where the roof goes down. The panes of a `lamp` stay bright in
-    the dark, but only `light` lights what is around it. A `chest` has its lock on the south side.
+    the dark, but only `light` lights what is around it. A `chest` has its lock at the
+    front. A `door` is at the front of its block, and a `ladder` at the back.
   - `colors`: up to 3. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
   - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
   - `lumps`: how many stick out of each side, and their color, as for coal and ore.
@@ -120,6 +124,16 @@ Catalog changes take effect when the server restarts.
   from one to the other happens completely or not at all.
 - A storage block that holds something cannot be dug. If its item loses the `storage` behavior or
   leaves the catalog, the contents are kept, but nobody can open it.
+- **A block value** is 16 bits: the item number in the lowest 13, the way the front faces in 2
+  (0 south, 1 east, 2 north, 3 west), and whether a door is open in the highest. A plain item
+  number is that block facing south and closed, so nothing changed for older worlds. Item numbers
+  end at 8190, so that 65535 never is an item.
+- **Split a block value with `BlockState::of` before looking up what it is.** A lookup with the
+  whole value works for most blocks and fails silently for turned ones.
+- The server works out how a block faces from the look of the player and the side that was
+  clicked. The client only names the item.
+- Door blocks of the same item above each other that face the same way are one door. The rules
+  and the client both find that out from the blocks, and nothing about it is saved.
 - Digging counts inputs. A block is gone after enough inputs in a row that dig it. The row starts
   again when the block or the place looked at changes, or when an input does something else.
   `Inventory::dig_steps` says how many it takes with the tools carried at the end.
@@ -170,6 +184,8 @@ Catalog changes take effect when the server restarts.
   room.
 - **Digging and placing are part of an input,** so they run in order with walking and looking, and
   no faster than real time. They act before the input moves the player.
+- **A door does not close while a player is in any part of it.** The client does not open or close
+  doors ahead of the server, so it never lets a player into a door that stays closed.
 - The input names the block. The server finds the one that the player looks at on its own, from its
   own position of the player, and acts only if it is the same. A wrong or late action changes
   nothing, and the player stays connected.
@@ -228,8 +244,9 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 | `storages` | How many of each item is in a storage block, by position and item number. An empty storage has no rows |
 
 `PRAGMA application_id` marks the file as a world of this game, and `PRAGMA user_version` is the
-version of the format, now 3. To change the format, add a step to `MIGRATIONS` and never edit an
-old one. Also add a small world of the new version to `crates/server/tests/worlds`.
+version of the format, now 4. To change the format, add a step to `MIGRATIONS` and never edit an
+old one. A step can be empty if only older games must not open the file, as when blocks began to
+face a way. Also add a small world of the new version to `crates/server/tests/worlds`.
 
 An older file is copied to `world.db.v1-backup` before it is migrated, with its old version in the
 name. A backup is never overwritten; the next one ends in `-2`. A file from a newer version is
@@ -262,8 +279,9 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
   so that the client can predict its movement. Everything that this input changed was sent before,
   so a client knows by then whether an action worked.
 - An inventory is always sent as a whole, after each change.
-- An input can dig, place, craft, or open, use or close a storage. `Craft` names a recipe by its place in the catalog that the
-  server sent, and how many times to make it. The server makes all of them or, if the recipe does
+- An input can dig, place, craft, turn a door, or open, use or close a storage. `TurnDoor` says
+  whether the door should be open afterwards, so that two players who press at the same time
+  want the same. `Craft` names a recipe by its place in the catalog that the server sent, and how many times to make it. The server makes all of them or, if the recipe does
   not exist, something is missing or they do not fit, nothing.
 - The server remembers one open storage for each player. To open one, the player must look at it,
   and for each move of items it must still be there and in reach. Otherwise the server closes it
@@ -333,11 +351,14 @@ only as a hash.
   Within about 6 m, a slight tint and faint lines show the blocks.
 - There are no textures or model files. The shader paints each pattern from the position in
   the world and the item's colors.
+- Doors and ladders are put together from boards in `joinery.rs`. Of two doors of the same kind
+  side by side, the right one is mirrored.
 - Columns have three levels of detail, by distance from the player: nearer than 24 m, nearer
   than 80 m, and beyond. They change 8 m later than that in either direction, so that a column
   does not switch back and forth. The old mesh is drawn until the new one is ready.
 - The mesh of a chunk is at most 16 MB, whatever players build. A chunk that would need more
-  gets less detail, then loses lumps, tufts and flowers, and at last has sharp cubes. New
+  gets less detail, then loses lumps, tufts and flowers, and at last has sharp cubes and flat
+  doors and ladders. New
   meshes are only started while those being built or waiting stay below 512 MB.
 - Meshes come in pieces of limited size, and each frame uploads only about 512 KB of them, so
   new land does not make a frame late.
@@ -351,7 +372,7 @@ only as a hash.
   there are no shadow maps, and soft light from above still shows the shape of things. Dusk lasts
   until the sun is 16 degrees below the horizon, which it never is at midsummer.
 - Light of blocks takes the shortest way through what is not solid, also around corners, and
-  loses 1 for each block. Leaves count as 3, glass and plants as nothing. The strongest light
+  loses 1 for each block. Leaves count as 3; glass, plants, ladders and open doors as nothing. The strongest light
   counts. It is worked out on the threads that build meshes, in `crates/client/src/glow.rs`, and
   only lifts what is darker, so by day it hardly shows. There are no shadow maps for it.
 - For the graphics card, this light is kept in cubes of 16 blocks, and only for cubes that some
@@ -378,7 +399,7 @@ only as a hash.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
 - A changed block replaces the old one at once, and all chunks that show it are built again:
-  those within 1 block, and within 4 for leaves. Threads of their own build them ahead of new
+  those within 1 block, and within 4 for leaves and doors. Threads of their own build them ahead of new
   land. They appear in the same frame, so there is no hole or seam between them. The light of
   all chunks that the change can reach is part of this.
 - The client finds the block looked at with the same code as the server. It shows how far digging
@@ -421,6 +442,8 @@ only as a hash.
   sees. With `--figures`, it shows people: `line-up` and `walking` from the front, the side and
   the back, and `landscape` a few of them outside. `--date 12-21 --time 15:15` chooses the date
   and the time of day, and `--look 225` turns the camera to the southwest.
+- `--doors` shows doors, ladders and chests that face all ways, from
+  `crates/client/src/doors_scene.toml`.
 - `--building 0.6` adds the outline of the block looked at, digging that is 60 percent done, and
   a full bar. `--from x,y,z` and `--pitch` move the camera. `--scale 2` draws the overlay as on
   a screen with small pixels, or in a window of half the size.

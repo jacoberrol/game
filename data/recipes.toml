@@ -29,7 +29,8 @@ output = { item = "lantern", count = 1 }
 inputs = { ore = 1, coal = 1 }
 
 [[recipe]]
-output = { item = "door", count = 1 }
+# Each is one block, and a doorway needs two.
+output = { item = "door", count = 2 }
 inputs = { wood = 6, ore = 1 }
 
 [[recipe]]

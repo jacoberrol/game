@@ -7,6 +7,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use game_core::block::{BlockState, Facing};
 use game_core::building::{self, BlockRules};
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::clock::{self, Clock, Date};
@@ -42,6 +43,7 @@ const BUILDING: &str = include_str!("../../../data/building.toml");
 const CLOCK: &str = include_str!("../../../data/clock.toml");
 const SEED: u64 = 1;
 const CLOSE_SCENE: &str = include_str!("close_scene.toml");
+const DOORS_SCENE: &str = include_str!("doors_scene.toml");
 const LINE_UP: &str = include_str!("line_up.toml");
 
 /// People who look unlike each other, for the pictures.
@@ -75,6 +77,9 @@ pub struct Options {
     /// Draw a small house from close up instead
     #[arg(long, requires = "screenshot")]
     close: bool,
+    /// Draw doors, ladders and chests from close up instead
+    #[arg(long, requires = "screenshot", conflicts_with = "close")]
+    doors: bool,
     /// Draw what a player sees who stands on the ground
     #[arg(long, requires = "screenshot", conflicts_with = "close")]
     eye: bool,
@@ -333,6 +338,7 @@ impl Studio {
         let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
         let built = match options.figures {
             Some(Group::LineUp | Group::Walking) => Some(LINE_UP),
+            _ if options.doors => Some(DOORS_SCENE),
             _ => options.close.then_some(CLOSE_SCENE),
         };
         let (mut camera, edits) = if let Some(built) = built {
@@ -362,7 +368,7 @@ impl Studio {
             let is_ground = |y: &i32| {
                 let block =
                     BlockPos::new(x as i32, *y, z as i32).and_then(|pos| terrain.block(pos));
-                world.solid.is_solid(block)
+                world.spaces.is_solid(block)
             };
             let ground = (0..WORLD_HEIGHT as i32).rev().find(is_ground);
             Vec3::new(x, ground.map_or(0, |y| y + 1) as f32, z)
@@ -375,7 +381,7 @@ impl Studio {
                 people_in_landscape(on_ground, &camera)
             }
             Some(group) => line_up(&camera, group == Group::Walking),
-            None if options.close => Vec::new(),
+            None if options.close || options.doors => Vec::new(),
             None => {
                 name = Some("Player");
                 let feet = on_ground(spawn.x + 9.0, spawn.z + 10.0);
@@ -761,7 +767,23 @@ impl BuiltScene {
     }
 
     fn blocks(&self, numbers: &ItemNumbers) -> Result<HashMap<BlockPos, u16>, String> {
-        let number = |id: &str| numbers.number(id).ok_or(format!("no item {id:?}"));
+        // Such as `door`, or `door east open`.
+        let number = |text: &str| {
+            let mut words = text.split(' ');
+            let id = words.next().unwrap_or_default();
+            let mut state = BlockState::of(numbers.number(id).ok_or(format!("no item {id:?}"))?);
+            for word in words {
+                match word {
+                    "south" => state.facing = Facing::South,
+                    "east" => state.facing = Facing::East,
+                    "north" => state.facing = Facing::North,
+                    "west" => state.facing = Facing::West,
+                    "open" => state.open = true,
+                    _ => return Err(format!("no state {word:?}")),
+                }
+            }
+            Ok(state.value())
+        };
         let position = |pos: IVec3| {
             BlockPos::new(pos.x, pos.y, pos.z).ok_or(format!("{pos} is outside the world"))
         };

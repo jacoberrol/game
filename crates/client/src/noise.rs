@@ -2,6 +2,7 @@
 //! nothing itself.
 
 use game_core::TICKS_PER_SECOND;
+use game_core::block::BlockState;
 use game_core::catalog::{AIR, Catalog, ItemNumbers, Material};
 use game_core::inventory::Inventory;
 use game_core::movement::Player;
@@ -98,7 +99,16 @@ impl Noises {
             Some(_) if after != AIR => Sound::Place(material(Some(after))),
             Some(_) => Sound::Break(material(before)),
         };
-        self.waiting.push(Noise::at_block(sound, pos));
+        let noise = Noise::at_block(sound, pos);
+        // A door of several blocks opens with one sound.
+        let is_turned = before.is_some_and(|it| BlockState::of(it).matches(BlockState::of(after)));
+        let is_same_door = |other: &Noise| {
+            let beside = |noise: &Noise| noise.at.map(|at| (at.x, at.z));
+            other.sound == sound && beside(other) == beside(&noise)
+        };
+        if !(is_turned && self.waiting.iter().any(is_same_door)) {
+            self.waiting.push(noise);
+        }
     }
 
     /// The player carries something else now.
@@ -152,9 +162,9 @@ impl Noises {
     }
 }
 
-/// What a kind of block sounds like, by its number.
+/// What a block sounds like.
 pub fn material(catalog: &Catalog, numbers: &ItemNumbers, block: Option<u16>) -> Material {
-    let id = block.and_then(|number| numbers.id(number));
+    let id = block.and_then(|block| numbers.id(BlockState::of(block).number));
     let item = id.and_then(|id| catalog.item(id));
     item.and_then(|item| item.material).unwrap_or_default()
 }
@@ -183,7 +193,8 @@ pub mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    use game_core::movement::{self, Input, Settings, SolidBlocks};
+    use game_core::block::Facing;
+    use game_core::movement::{self, Input, Settings, Space, Spaces};
     use game_core::worldgen::{self, WorldGenerator};
 
     use super::*;
@@ -241,6 +252,36 @@ pub mod tests {
     }
 
     #[test]
+    fn a_tall_door_turns_with_one_sound() {
+        let block = |number, open| {
+            let facing = Facing::East;
+            BlockState {
+                number,
+                facing,
+                open,
+            }
+            .value()
+        };
+        let mut noises = Noises::default();
+        for y in 0..3 {
+            noises.block_changed(pos(3, y, 5), Some(block(7, false)), block(7, true), |_| {
+                STONE
+            });
+        }
+        assert_eq!(noises.take().len(), 1);
+        // Two doors, and blocks above each other that are placed.
+        for x in 0..2 {
+            noises.block_changed(pos(x, 4, 5), Some(block(7, true)), block(7, false), |_| {
+                STONE
+            });
+        }
+        for y in 0..2 {
+            noises.block_changed(pos(9, y, 5), Some(AIR), block(7, false), |_| STONE);
+        }
+        assert_eq!(noises.take().len(), 4);
+    }
+
+    #[test]
     fn items_and_blocks_without_a_material_sound_like_the_default() {
         let item = |id: &str, more: &str| {
             let names = format!("id = \"{id}\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"");
@@ -253,6 +294,12 @@ pub mod tests {
 
         let of = |block| material(&catalog, &numbers, block);
         assert_eq!(of(Some(1)), Material::Metal);
+        let turned = BlockState {
+            number: 1,
+            facing: Facing::West,
+            open: true,
+        };
+        assert_eq!(of(Some(turned.value())), Material::Metal);
         // Without a material, not in the catalog, without an ID, and not loaded.
         for block in [Some(2), Some(3), Some(9), None] {
             assert_eq!(of(block), Material::Earth, "{block:?}");
@@ -337,12 +384,16 @@ pub mod tests {
         fn hear(&mut self, input: Input, ticks: u32) -> Vec<Noise> {
             let settings = Settings::parse(MOVEMENT).unwrap();
             for _ in 0..ticks {
-                let is_solid = |pos: BlockPos| {
+                let space = |pos: BlockPos| {
                     let ground = if pos.x() < 8 { 10 + self.ledge } else { 10 };
-                    (pos.y() as i32) < ground || pos.x() >= 30
+                    if (pos.y() as i32) < ground || pos.x() >= 30 {
+                        Space::Solid
+                    } else {
+                        Space::Free
+                    }
                 };
                 let before = self.body;
-                self.body = movement::step(&settings, before, input, is_solid);
+                self.body = movement::step(&settings, before, input, space);
                 self.noises.moved(&before, &self.body, |feet| {
                     assert_eq!(feet, DVec3::from(self.body.position).as_vec3());
                     STONE
@@ -492,14 +543,15 @@ pub mod tests {
         numbers.extend(&catalog).unwrap();
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();
         let generator = WorldGenerator::new(seed, &settings, &numbers).unwrap();
-        let solid = SolidBlocks::new(&catalog, &numbers);
+        let spaces = Spaces::new(&catalog, &numbers);
         let chunks = RefCell::new(HashMap::new());
         let block = |pos: BlockPos| {
             let mut chunks = chunks.borrow_mut();
             let chunk = (chunks.entry(pos.chunk())).or_insert_with(|| generator.chunk(pos.chunk()));
             chunk.get(pos.local())
         };
-        let is_solid = |pos: BlockPos| solid.is_solid(Some(block(pos)));
+        let is_solid = |pos: BlockPos| spaces.is_solid(Some(block(pos)));
+        let space = |pos: BlockPos| spaces.at(Some(block(pos)));
         let settings = Settings::parse(MOVEMENT).unwrap();
         let spawn = generator.spawn();
         let mut body = Player {
@@ -519,7 +571,7 @@ pub mod tests {
         for _ in 0..seconds * TICKS_PER_SECOND {
             let before = body;
             input.jump = stopped > 0;
-            body = movement::step(&settings, before, input, is_solid);
+            body = movement::step(&settings, before, input, space);
             noises.moved(&before, &body, |feet| {
                 material(&catalog, &numbers, ground(feet, is_solid).map(block))
             });

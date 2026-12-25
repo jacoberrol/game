@@ -311,6 +311,31 @@ fn storages_are_blocks_with_a_limit() {
 }
 
 #[test]
+fn doors_are_solid_blocks_and_ladders_are_not() {
+    let parse = |extra: &str| Catalog::parse(&items(&[("box", extra)]), NO_RECIPES);
+    let solid = "block = { solid = true }\n";
+    let free = "block = { solid = false }\n";
+    let door = parse(&format!("{solid}door = true")).unwrap();
+    assert!(door.item("box").unwrap().door);
+    let ladder = parse(&format!("{free}ladder = true")).unwrap();
+    assert!(ladder.item("box").unwrap().ladder);
+    for wrong in [
+        "door = true".to_owned(),
+        "ladder = true".to_owned(),
+        format!("{free}door = true"),
+        format!("{solid}ladder = true"),
+        format!("{solid}door = true\nladder = true"),
+        format!("{solid}door = true\nstorage = {{ limit = 5 }}"),
+    ] {
+        let error = parse(&wrong).unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::DoorOrLadder { item, .. } if item == "box"),
+            "{wrong}: {error}"
+        );
+    }
+}
+
+#[test]
 fn deposits_are_the_only_blocks_that_cannot_be_dug() {
     let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
     for item in catalog.items().iter().filter(|item| item.block.is_some()) {
@@ -465,4 +490,14 @@ fn rejects_corrupt_saved_numbers() {
             Err(ItemNumbersError::Corrupt { .. })
         ));
     }
+}
+
+#[test]
+fn item_numbers_leave_room_for_how_a_block_was_placed() {
+    let entries = |count: u16| (1..=count).map(|number| (number, number.to_string()));
+    let mut full = ItemNumbers::from_entries(entries(8190)).unwrap();
+    let error = full.extend(&catalog(&["more"])).unwrap_err();
+    assert_eq!(error, ItemNumbersError::Full);
+    let error = ItemNumbers::from_entries(entries(8191)).unwrap_err();
+    assert_eq!(error, ItemNumbersError::Full);
 }

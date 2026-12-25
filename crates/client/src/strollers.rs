@@ -334,7 +334,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use game_core::catalog::{Catalog, ItemNumbers};
-    use game_core::movement::{self, Player, Settings, SolidBlocks};
+    use game_core::movement::{self, Player, Settings, Space, Spaces};
     use game_core::position::BlockPos;
     use game_core::worldgen::{self, WorldGenerator};
 
@@ -357,6 +357,13 @@ mod tests {
         is_solid: impl Fn(BlockPos) -> bool,
     ) -> Vec<DVec2> {
         let settings = Settings::parse(MOVEMENT).unwrap();
+        let space = |pos| {
+            if is_solid(pos) {
+                Space::Solid
+            } else {
+                Space::Free
+            }
+        };
         (0..seconds * RATE as u32)
             .map(|update| {
                 let position = DVec2::new(body.position[0], body.position[2]);
@@ -370,7 +377,7 @@ mod tests {
                         yaw: input.yaw,
                         pitch: input.pitch,
                     };
-                    body = movement::step(&settings, body, input, &is_solid);
+                    body = movement::step(&settings, body, input, space);
                 }
                 position
             })
@@ -403,12 +410,12 @@ mod tests {
         numbers.extend(&catalog).unwrap();
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();
         let generator = WorldGenerator::new(seed, &settings, &numbers).unwrap();
-        let solid = SolidBlocks::new(&catalog, &numbers);
+        let spaces = Spaces::new(&catalog, &numbers);
         let chunks = RefCell::new(HashMap::new());
         let is_solid = |pos: BlockPos| {
             let mut chunks = chunks.borrow_mut();
             let chunk = (chunks.entry(pos.chunk())).or_insert_with(|| generator.chunk(pos.chunk()));
-            solid.is_solid(Some(chunk.get(pos.local())))
+            spaces.is_solid(Some(chunk.get(pos.local())))
         };
         let spawn = generator.spawn();
         let start = DVec2::new(f64::from(spawn.x()) + 0.5, f64::from(spawn.z()) + 0.5);

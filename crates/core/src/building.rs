@@ -3,13 +3,13 @@
 //! The functions read the world through `block_at`, which returns `None` where the chunk is
 //! not loaded.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use serde::Deserialize;
 
-use crate::catalog::{AIR, Block, Catalog, Dig, ItemNumbers};
-use crate::movement::{self, Input, SolidBlocks};
+use crate::block::{BlockState, Facing};
+use crate::catalog::{AIR, Block, Catalog, Dig, Item, ItemNumbers};
+use crate::movement::{self, Input, Spaces};
 use crate::position::BlockPos;
 
 /// The numbers in `data/building.toml`.
@@ -72,30 +72,23 @@ impl fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
-/// The digging and placing rules for one world's block numbers.
+/// The rules for digging, placing and using one world's blocks.
 #[derive(Debug, Clone)]
 pub struct BlockRules {
     settings: Settings,
-    solid: SolidBlocks,
-    /// Indexed by block number. `None` for air and for what is not a block in the catalog.
-    blocks: Vec<Option<Block>>,
-    /// By block number, for those that store items.
-    storage_limits: HashMap<u16, u32>,
+    spaces: Spaces,
+    /// Indexed by item number. `None` for air and for what is not in the catalog.
+    items: Vec<Option<Item>>,
 }
 
 impl BlockRules {
     pub fn new(settings: Settings, catalog: &Catalog, numbers: &ItemNumbers) -> Self {
-        let mut blocks = vec![None; usize::from(AIR) + 1];
-        blocks.extend((numbers.entries()).map(|(_, id)| catalog.item(id)?.block.clone()));
+        let mut items = vec![None; usize::from(AIR) + 1];
+        items.extend((numbers.entries()).map(|(_, id)| catalog.item(id).cloned()));
         Self {
             settings,
-            solid: SolidBlocks::new(catalog, numbers),
-            blocks,
-            storage_limits: (numbers.entries())
-                .filter_map(|(number, id)| {
-                    Some((number, catalog.item(id)?.storage.as_ref()?.limit))
-                })
-                .collect(),
+            spaces: Spaces::new(catalog, numbers),
+            items,
         }
     }
 
@@ -106,7 +99,7 @@ impl BlockRules {
 
     /// How many items a block can store, or `None` if it is no storage.
     pub fn storage_limit(&self, block: u16) -> Option<u32> {
-        self.storage_limits.get(&block).copied()
+        Some(self.item(block)?.storage.as_ref()?.limit)
     }
 
     /// Whether a block is within reach of the eyes, in any direction.
@@ -114,17 +107,33 @@ impl BlockRules {
         self.settings.reaches(eye, block)
     }
 
+    /// The item that a block is.
+    fn item(&self, block: u16) -> Option<&Item> {
+        let number = BlockState::of(block).number;
+        self.items.get(usize::from(number))?.as_ref()
+    }
+
     fn block(&self, block: u16) -> Option<&Block> {
-        self.blocks.get(usize::from(block))?.as_ref()
+        self.item(block)?.block.as_ref()
+    }
+
+    fn is_door(&self, block: u16) -> bool {
+        self.item(block).is_some_and(|item| item.door)
     }
 
     /// Whether players can point at a block instead of through it.
     fn is_target(&self, block: u16) -> bool {
-        self.solid.is_solid(Some(block)) || self.dig(block).is_some()
+        self.spaces.is_solid(Some(block)) || self.dig(block).is_some() || self.is_door(block)
     }
 
-    /// Finds the first block within reach that is solid or can be dug. The angles are those of
-    /// [`Input`]. Any values are safe.
+    /// Whether players can look out of a block that their eyes are in.
+    fn is_seen_through_from_inside(&self, block: u16) -> bool {
+        self.is_door(block) || self.item(block).is_some_and(|item| item.ladder)
+    }
+
+    /// Finds the first block within reach that is solid, can be dug or is a door. An open door or
+    /// a ladder that the eyes are in does not count. The angles are those of [`Input`]. Any values
+    /// are safe.
     ///
     /// Finds nothing behind land that is not loaded.
     pub fn find_target(
@@ -153,7 +162,9 @@ impl BlockRules {
         loop {
             let [x, y, z] = place;
             if let Some(block) = BlockPos::new(x, y, z)
-                && self.is_target(block_at(block)?)
+                && let there = block_at(block)?
+                && self.is_target(there)
+                && (side.is_some() || !self.is_seen_through_from_inside(there))
             {
                 return Some(Target { block, side });
             }
@@ -205,6 +216,73 @@ impl BlockRules {
                 && (players.iter().chain([&builder]))
                     .any(|&player| movement.is_in_block(player, place)))
     }
+
+    /// The value of a block that a player places who looks along `yaw` at this side of another
+    /// block. `item` is the number of its item.
+    ///
+    /// Doors and storages face the player, and ladders face away from the wall they are on.
+    pub fn placed(
+        &self,
+        item: u16,
+        yaw: f64,
+        side: [i32; 3],
+        place: BlockPos,
+        block_at: impl Fn(BlockPos) -> Option<u16>,
+    ) -> u16 {
+        let mut state = BlockState::of(item);
+        let Some(kind) = self.item(item) else {
+            return item;
+        };
+        if kind.ladder {
+            state.facing = Facing::of_side(side).unwrap_or(Facing::towards(yaw));
+        } else if kind.door || kind.storage.is_some() {
+            state.facing = Facing::towards(yaw);
+        }
+        if kind.door {
+            // It becomes part of the door below or above, which can be open.
+            let others = [DOWN, UP].into_iter().filter_map(|way| {
+                let there = BlockState::of(block_at(neighbor(place, way)?)?);
+                there.matches(state).then_some(there.open)
+            });
+            state.open = others.into_iter().next().unwrap_or(false);
+        }
+        state.value()
+    }
+
+    /// Whether the block at a place is an open door, or `None` if it is no door.
+    pub fn is_open(&self, block: u16) -> Option<bool> {
+        self.is_door(block).then_some(BlockState::of(block).open)
+    }
+
+    /// The new blocks after opening or closing the door at a place: itself and those of the same
+    /// kind above and below that face the same way. `None` if there is no door, or if a player is
+    /// in the way of closing it. `players` has the positions of everyone near.
+    pub fn turn_door(
+        &self,
+        movement: &movement::Settings,
+        place: BlockPos,
+        open: bool,
+        players: &[[f64; 3]],
+        block_at: impl Fn(BlockPos) -> Option<u16>,
+    ) -> Option<Vec<(BlockPos, u16)>> {
+        let door = block_at(place).filter(|&block| self.is_door(block))?;
+        let door = BlockState::of(door);
+        let is_part = |pos: &BlockPos| {
+            block_at(*pos).is_some_and(|block| BlockState::of(block).matches(door))
+        };
+        let along = |way| {
+            let next = move |pos: &BlockPos| neighbor(*pos, way);
+            std::iter::successors(next(&place), next).take_while(is_part)
+        };
+        let parts: Vec<_> = ([place].into_iter().chain(along(UP)).chain(along(DOWN))).collect();
+        let is_blocked =
+            |part: &BlockPos| (players.iter()).any(|&player| movement.is_in_block(player, *part));
+        if !open && parts.iter().any(is_blocked) {
+            return None;
+        }
+        let value = BlockState { open, ..door }.value();
+        Some(parts.into_iter().map(|part| (part, value)).collect())
+    }
 }
 
 /// The block a player looks at.
@@ -223,14 +301,9 @@ impl Target {
     }
 }
 
-const SIDES: [[i32; 3]; 6] = [
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 1, 0],
-    [0, -1, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-];
+const UP: [i32; 3] = [0, 1, 0];
+const DOWN: [i32; 3] = [0, -1, 0];
+const SIDES: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], UP, DOWN, [0, 0, 1], [0, 0, -1]];
 
 /// The block next to a side, if it is inside the world.
 fn neighbor(block: BlockPos, [x, y, z]: [i32; 3]) -> Option<BlockPos> {

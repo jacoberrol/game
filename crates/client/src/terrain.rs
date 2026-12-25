@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use game_core::block::BlockState;
 use game_core::catalog::{AIR, MAX_LIGHT};
 use game_core::chunk::Chunk;
 use game_core::position::{BlockPos, ChunkPos, LocalPos};
@@ -262,8 +263,7 @@ impl Terrain {
         self.outdate_around(place);
 
         let looks = self.looks.clone();
-        let passing = |block| looks.shape(block).map_or(Passing::Free, Passing::through);
-        let changes_light = passing(earlier) != passing(block);
+        let changes_light = passing(&looks, earlier) != passing(&looks, block);
         if looks.light(earlier) == looks.light(block) && !changes_light {
             return;
         }
@@ -338,8 +338,8 @@ impl Terrain {
         }
     }
 
-    /// Whether a change at `place` can be seen in the mesh of a chunk not far away. Leaves look
-    /// far around them, and other blocks only at those next to them.
+    /// Whether a change at `place` can be seen in the mesh of a chunk not far away. Leaves and
+    /// doors look far around them, and other blocks only at those next to them.
     fn shows_change(&self, origin: IVec3, place: IVec3) -> bool {
         let last = origin + CHUNK_SIZE as i32 - 1;
         let nearest = place.clamp(origin, last);
@@ -351,7 +351,8 @@ impl Terrain {
             (low.z..=high.z).any(|z| {
                 (low.x..=high.x).any(|x| {
                     let block = BlockPos::new(x, y, z).and_then(|pos| self.block(pos));
-                    block.and_then(|block| self.looks.shape(block)) == Some(Shape::Clump)
+                    let shape = block.and_then(|block| self.looks.shape(block));
+                    matches!(shape, Some(Shape::Clump | Shape::Door))
                 })
             })
         })
@@ -380,8 +381,10 @@ impl Terrain {
     pub fn can_see(&self, from: Vec3, to: Vec3) -> bool {
         !blocks_between(from, to).any(|pos| {
             let block = BlockPos::new(pos.x, pos.y, pos.z).and_then(|pos| self.block(pos));
+            let is_open = block.is_some_and(|block| BlockState::of(block).open);
             let shape = block.and_then(|block| self.looks.shape(block));
             matches!(shape, Some(Shape::Cube | Shape::Clump))
+                || shape == Some(Shape::Door) && !is_open
         })
     }
 
@@ -666,10 +669,14 @@ fn build_glow(looks: &Looks, origin: IVec3, around: &Around, sources: &[Source])
     let column = column_of(origin);
     glow::light_chunk(origin, sources, |pos| {
         let block = block(column, around, pos);
-        block.map_or(Passing::Never, |block| {
-            looks.shape(block).map_or(Passing::Free, Passing::through)
-        })
+        block.map_or(Passing::Never, |block| passing(looks, block))
     })
+}
+
+/// How light gets through a block.
+fn passing(looks: &Looks, block: u16) -> Passing {
+    let is_open = BlockState::of(block).open;
+    (looks.shape(block)).map_or(Passing::Free, |shape| Passing::through(shape, is_open))
 }
 
 /// All blocks of a column that shine.
@@ -760,6 +767,8 @@ pub fn columns_in_view(position: Vec3, view_distance: f32) -> Vec<Column> {
 #[cfg(test)]
 pub mod tests {
     use std::collections::HashSet;
+
+    use game_core::block::Facing;
 
     use super::*;
     use crate::mesh::{BlockLook, Chance, Shape};
@@ -1022,8 +1031,11 @@ pub mod tests {
         assert_eq!(terrain.block(missing), None);
     }
 
+    /// Block 7 when it is open and faces west.
+    const OPEN_DOOR: u16 = 7 | 7 << 13;
+
     /// Air, and blocks of many kinds: 1 and 2 are cubes, 3 is leaves, 4 is glass, 5 is a cube that
-    /// shines and 6 a plant that shines a little.
+    /// shines, 6 a plant that shines a little and 7 a door.
     pub fn terrain_of_many_kinds() -> Terrain {
         let look = |shape, rounding| BlockLook {
             shape,
@@ -1049,6 +1061,7 @@ pub mod tests {
             look(Shape::Pane, 0.03),
             shining(Shape::Cube, MAX_LIGHT),
             shining(Shape::Plant, 4),
+            look(Shape::Door, 0.0),
         ];
         let mut terrain = Terrain::new(Looks(looks), VIEW);
         for column in columns_in_view(Vec3::splat(1000.0), VIEW + 1.5 * CHUNK) {
@@ -1071,7 +1084,7 @@ pub mod tests {
             let offset = Vec3::new(random(1), random(2), random(3)) * 12.0 - 6.0;
             let place = corner + offset.floor().as_ivec3();
             let pos = BlockPos::new(place.x, place.y, place.z).unwrap();
-            let block = (random(4) * 7.0) as u16;
+            let block = (random(4) * 8.0) as u16;
             changed.set_block(pos, block);
             blocks.insert(pos, block);
             // Often while the changes before are still being built.
@@ -1145,9 +1158,9 @@ pub mod tests {
                 let place = corner + offset.floor().as_ivec3();
                 let pos = BlockPos::new(place.x, place.y, place.z).unwrap();
                 let kinds = if is_rock {
-                    [0, 0, 0, 0, 1, 3, 5, 6]
+                    [0, 0, 0, 0, 1, 3, 5, 6, 7, OPEN_DOOR]
                 } else {
-                    [0, 1, 1, 2, 3, 4, 5, 6]
+                    [0, 1, 1, 2, 3, 4, 5, 6, 7, OPEN_DOOR]
                 };
                 // Take away what shines now and then, or it would be bright everywhere.
                 let sources = terrain.sources_around(column_of(corner));
@@ -1156,7 +1169,7 @@ pub mod tests {
                     let pos = BlockPos::new(there.x, there.y, there.z).unwrap();
                     terrain.set_block(pos, kinds[(random(6) * 6.0) as usize]);
                 } else {
-                    terrain.set_block(pos, kinds[(random(4) * 8.0) as usize]);
+                    terrain.set_block(pos, kinds[(random(4) * 10.0) as usize]);
                 }
                 // All of it in one patch.
                 terrain.update(position);
@@ -1204,7 +1217,15 @@ pub mod tests {
         let mut drawn = HashMap::new();
         draw(&mut terrain, position, &mut drawn);
         assert!(drawn[&next].1.is_empty());
-        for (block, is_lit) in [(0, true), (2, false), (4, true), (3, true), (1, false)] {
+        for (block, is_lit) in [
+            (0, true),
+            (2, false),
+            (4, true),
+            (3, true),
+            (1, false),
+            (OPEN_DOOR, true),
+            (7, false),
+        ] {
             terrain.set_block(at(-4), block);
             draw(&mut terrain, position, &mut drawn);
             assert_eq!(!drawn[&next].1.is_empty(), is_lit, "{block}");
@@ -1261,6 +1282,47 @@ pub mod tests {
         }
         terrain.remove(column);
         assert!(terrain.sources.is_empty());
+    }
+
+    /// How high a door is shows in its lowest part, also two blocks below in the next chunk.
+    #[test]
+    fn a_change_of_a_tall_door_shows_across_the_border_of_a_chunk() {
+        let position = Vec3::splat(1000.0);
+        let at = |y| BlockPos::new(1000, y, 1000).unwrap();
+        let mut terrain = terrain_of_many_kinds();
+        let mut at_once = terrain_of_many_kinds();
+        for terrain in [&mut terrain, &mut at_once] {
+            for y in [63, 64] {
+                terrain.set_block(at(y), 7);
+            }
+        }
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
+        let before = drawn.clone();
+
+        terrain.set_block(at(65), 7);
+        draw(&mut terrain, position, &mut drawn);
+
+        at_once.set_block(at(65), 7);
+        let mut expected = HashMap::new();
+        draw(&mut at_once, position, &mut expected);
+        let lowest = IVec3::new(31, 1, 31) * CHUNK_SIZE as i32;
+        assert!(expected[&lowest] != before[&lowest]);
+        assert!(drawn == expected);
+    }
+
+    #[test]
+    fn a_door_hides_what_is_behind_it_until_it_opens() {
+        let mut terrain = terrain_of_many_kinds();
+        let [from, to] = [997.5, 1003.5].map(|z| Vec3::new(1000.5, 80.5, z));
+        let mut door = BlockState::of(7);
+        for facing in Facing::ALL {
+            for open in [false, true] {
+                (door.facing, door.open) = (facing, open);
+                terrain.set_block(BlockPos::new(1000, 80, 1000).unwrap(), door.value());
+                assert_eq!(terrain.can_see(from, to), open);
+            }
+        }
     }
 
     /// Leaves bend away from blocks near them, also from those in the next chunk that do not

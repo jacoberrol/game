@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use game_core::movement::Input;
 use game_core::position::BlockPos;
-use game_proto::Craft;
+use game_proto::{Craft, TurnDoor};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -30,7 +30,7 @@ use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Change, Page};
 use crate::render::{Gpu, Highlight, Scene};
-use crate::session::{Hands, Session, StorageUse};
+use crate::session::{Game, Hands, Session, StorageUse};
 use crate::solo::Solo;
 use crate::sound::Sound;
 use crate::time_skip::TimeSkip;
@@ -326,22 +326,13 @@ impl GameWindow {
         self.window.set_cursor_visible(true);
     }
 
-    /// Opens the storage that the player looks at, or otherwise the crafting menu. Nothing
-    /// happens if the player flies or is in no game yet.
+    /// Turns the door or opens the storage that the player looks at, or otherwise opens the
+    /// crafting menu. Nothing happens if the player flies or is in no game yet.
     fn open_page(&mut self) {
         if !self.flight.is_on()
             && let (Some(game), Some(icons)) = (self.session.game_mut(), &self.icons)
         {
-            let Camera {
-                position,
-                yaw,
-                pitch,
-                ..
-            } = self.camera;
-            let storage = game.target_storage(position.as_dvec3(), yaw.into(), pitch.into());
-            if let Some(block) = storage {
-                // The page opens once the server has sent the contents.
-                self.controls.open_storage(block);
+            if self.controls.use_target(game, &self.camera) {
                 return;
             }
             let menu = Menu::new(icons, &game.catalog, &game.inventory, String::new());
@@ -612,6 +603,8 @@ pub struct Controls {
     craft: Option<Craft>,
     /// The same for a storage.
     storage: Option<StorageUse>,
+    /// The door to open or close in the next tick.
+    pub door: Option<TurnDoor>,
     /// What the wheel turned that is not a whole place yet.
     turned: f64,
 }
@@ -620,6 +613,21 @@ impl Controls {
     /// Gives the mouse back, and forgets the pressed keys.
     pub fn release(&mut self) {
         *self = Self::default();
+    }
+
+    /// Turns the door or opens the storage that the camera looks at in the next tick. Returns
+    /// whether there is one. The page of a storage opens once the server has sent the contents.
+    pub fn use_target(&mut self, game: &Game, camera: &Camera) -> bool {
+        let eye = camera.position.as_dvec3();
+        let (yaw, pitch) = (camera.yaw.into(), camera.pitch.into());
+        if let Some(door) = game.target_door(eye, yaw, pitch) {
+            self.door = Some(door);
+        } else if let Some(block) = game.target_storage(eye, yaw, pitch) {
+            self.open_storage(block);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Opens a storage in the next tick.
@@ -650,7 +658,7 @@ impl Controls {
     pub fn forget_taps(&mut self) {
         self.tapped.clear();
         (self.dig_tapped, self.place_tapped) = (false, false);
-        (self.craft, self.storage) = (None, None);
+        (self.craft, self.storage, self.door) = (None, None, None);
     }
 
     fn mouse(&mut self, button: MouseButton, pressed: bool) {
@@ -683,6 +691,7 @@ impl Controls {
             place: item.filter(|_| self.place_tapped),
             craft: self.craft,
             storage: self.storage,
+            door: self.door,
         }
     }
 

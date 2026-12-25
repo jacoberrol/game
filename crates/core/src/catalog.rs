@@ -6,6 +6,8 @@ use std::num::NonZeroU32;
 
 use serde::Deserialize;
 
+use crate::block::MAX_ITEM_NUMBER;
+
 /// One kind of thing in the game. An item with a `block` behavior can exist in the world.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +29,13 @@ pub struct Item {
     pub light: Option<u8>,
     pub tool: Option<Tool>,
     pub storage: Option<Storage>,
+    /// Whether players can open and close the block. Closed, nobody can walk through it. Doors of
+    /// one kind that are above each other and face the same way open together.
+    #[serde(default)]
+    pub door: bool,
+    /// Whether players can climb the block.
+    #[serde(default)]
+    pub ladder: bool,
     /// What it sounds like. Without one, it sounds like the default.
     pub material: Option<Material>,
 }
@@ -169,8 +178,13 @@ pub enum Pattern {
     Plates = 12,
     /// A frame around panes that shine: the frame, the light, and the light at the edges.
     Lamp = 13,
-    /// Two colors of boards with a lid, and the lock on the south side.
+    /// Two colors of boards with a lid, and the lock on the side it faces.
     Chest = 14,
+    /// Upright boards in two colors, with handle and hinges in the third. One above another
+    /// makes one tall door.
+    Door = 15,
+    /// The rails and the rungs. The third color is not used.
+    Ladder = 16,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -295,6 +309,7 @@ impl Catalog {
         catalog.check_tools()?;
         catalog.check_lights()?;
         catalog.check_storages()?;
+        catalog.check_doors_and_ladders()?;
         catalog.check_references()?;
         catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
@@ -368,6 +383,26 @@ impl Catalog {
                 continue;
             };
             return Err(CatalogError::Storage {
+                item: item.id.clone(),
+                problem,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_doors_and_ladders(&self) -> Result<(), CatalogError> {
+        for item in &self.items {
+            let is_solid = item.block.as_ref().map(|block| block.solid);
+            let problem = if item.door && is_solid != Some(true) {
+                "a door must be a solid block"
+            } else if item.ladder && is_solid != Some(false) {
+                "a ladder must be a block that is not solid"
+            } else if item.door && item.storage.is_some() {
+                "a door cannot be a storage"
+            } else {
+                continue;
+            };
+            return Err(CatalogError::DoorOrLadder {
                 item: item.id.clone(),
                 problem,
             });
@@ -470,6 +505,11 @@ pub enum CatalogError {
         item: String,
         problem: &'static str,
     },
+    /// An item cannot be a door or a ladder.
+    DoorOrLadder {
+        item: String,
+        problem: &'static str,
+    },
     UnknownItem {
         output: String,
         item: String,
@@ -505,6 +545,9 @@ impl fmt::Display for CatalogError {
             Self::Storage { item, problem } => {
                 write!(f, "invalid storage \"{item}\": {problem}")
             }
+            Self::DoorOrLadder { item, problem } => {
+                write!(f, "invalid door or ladder \"{item}\": {problem}")
+            }
             Self::UnknownItem { output, item } => {
                 write!(
                     f,
@@ -524,10 +567,10 @@ impl fmt::Display for CatalogError {
 
 impl std::error::Error for CatalogError {}
 
-/// The number for air, which is not an item.
+/// The number for air, which is not an item. Also the only block value for it.
 pub const AIR: u16 = 0;
 
-/// One world's permanent mapping between item IDs and the compact numbers stored in chunks.
+/// One world's permanent mapping between item IDs and the compact numbers in block values.
 ///
 /// Numbers are given out in order from 1 and never change or get reused, even if an item
 /// leaves the catalog.
@@ -580,7 +623,9 @@ impl ItemNumbers {
     }
 
     fn add(&mut self, id: &str) -> Result<u16, ItemNumbersError> {
-        let number = u16::try_from(self.ids.len() + 1).map_err(|_| ItemNumbersError::Full)?;
+        let number = u16::try_from(self.ids.len() + 1).ok();
+        let number = number.filter(|number| *number <= MAX_ITEM_NUMBER);
+        let number = number.ok_or(ItemNumbersError::Full)?;
         self.ids.push(id.to_owned());
         self.numbers.insert(id.to_owned(), number);
         Ok(number)

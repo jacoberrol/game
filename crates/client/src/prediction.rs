@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use game_core::TICKS_PER_SECOND;
-use game_core::movement::{self, Input, Player, Settings};
+use game_core::movement::{self, Input, Player, Settings, Space};
 use game_core::position::BlockPos;
 use glam::DVec3;
 
@@ -92,7 +92,7 @@ impl Prediction {
         &mut self,
         settings: &Settings,
         input: Input,
-        is_solid: impl Fn(BlockPos) -> bool,
+        space: impl Fn(BlockPos) -> Space,
     ) -> u64 {
         self.last_number += 1;
         self.pending.push_back((self.last_number, input));
@@ -100,7 +100,7 @@ impl Prediction {
             self.pending.pop_front();
         }
         self.previous = self.body.position.into();
-        self.body = run(settings, self.body, input, is_solid);
+        self.body = run(settings, self.body, input, space);
         self.last_number
     }
 
@@ -130,15 +130,14 @@ impl Prediction {
         settings: &Settings,
         last_input: u64,
         body: Player,
-        is_solid: impl Fn(BlockPos) -> bool,
+        space: impl Fn(BlockPos) -> Space,
         now: Instant,
     ) -> f64 {
         while (self.pending.front()).is_some_and(|(number, _)| *number <= last_input) {
             self.pending.pop_front();
         }
-        let corrected = (self.pending.iter()).fold(body, |body, (_, input)| {
-            run(settings, body, *input, &is_solid)
-        });
+        let corrected = (self.pending.iter())
+            .fold(body, |body, (_, input)| run(settings, body, *input, &space));
 
         let change = DVec3::from(corrected.position) - DVec3::from(self.body.position);
         self.body = corrected;
@@ -170,9 +169,9 @@ fn run(
     settings: &Settings,
     body: Player,
     input: Input,
-    is_solid: impl Fn(BlockPos) -> bool,
+    space: impl Fn(BlockPos) -> Space,
 ) -> Player {
-    movement::step(settings, body, input.limited(), is_solid)
+    movement::step(settings, body, input.limited(), space)
 }
 
 #[cfg(test)]
@@ -194,8 +193,12 @@ mod tests {
     };
 
     /// Flat ground with a wall.
-    fn is_solid(pos: BlockPos) -> bool {
-        pos.y() < 10 || pos.z() == 97
+    fn space(pos: BlockPos) -> Space {
+        if pos.y() < 10 || pos.z() == 97 {
+            Space::Solid
+        } else {
+            Space::Free
+        }
     }
 
     struct Test {
@@ -219,11 +222,11 @@ mod tests {
         fn tick(&mut self, input: Input) {
             self.now += TICK;
             assert_eq!(self.clock.take_due(self.now), 1);
-            self.prediction.tick(&self.settings, input, is_solid);
+            self.prediction.tick(&self.settings, input, space);
         }
 
         fn correct(&mut self, last_input: u64, body: Player) -> f64 {
-            (self.prediction).correct(&self.settings, last_input, body, is_solid, self.now)
+            (self.prediction).correct(&self.settings, last_input, body, space, self.now)
         }
 
         fn view(&self) -> DVec3 {
@@ -233,7 +236,7 @@ mod tests {
         /// The server's state after `count` times the same input.
         fn server(&self, start: Player, count: usize) -> Player {
             (0..count).fold(start, |body, _| {
-                movement::step(&self.settings, body, FORWARD.limited(), is_solid)
+                movement::step(&self.settings, body, FORWARD.limited(), space)
             })
         }
     }

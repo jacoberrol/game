@@ -16,7 +16,7 @@ impl Builder<'_> {
     /// Adds a stretched ball. `axes` are its half sizes and directions. `finish` gets a point
     /// on the round ball, and the direction the surface faces there. It returns the direction
     /// to use for light, the brightness, and how high up the point is.
-    fn add_ball(
+    pub fn add_ball(
         &mut self,
         kind: Kind,
         center: Vec3,

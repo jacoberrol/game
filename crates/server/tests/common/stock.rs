@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use game_core::CHUNK_SIZE;
+use game_core::block::BlockState;
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::position::LocalPos;
@@ -28,7 +29,9 @@ impl Stock {
             *blocks.entry(chunk.get(pos.unwrap())).or_default() += 1;
         }
         for (block, blocks) in blocks {
-            let block = numbers.id(block).and_then(|id| catalog.item(id));
+            let block = numbers
+                .id(BlockState::of(block).number)
+                .and_then(|id| catalog.item(id));
             let dig = block.and_then(|item| item.block.as_ref()?.dig.as_ref());
             for (id, count) in dig.iter().flat_map(|dig| &dig.gives) {
                 *self.0.entry(id.clone()).or_default() += blocks * i64::from(count.get());

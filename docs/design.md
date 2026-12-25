@@ -88,10 +88,17 @@ are worth competing for.
 - Better tools dig 3 times as fast. Carrying them is enough, and only the fastest tool counts.
 - Players can carry 1,000 items, all kinds together. What does not fit completely is not added.
 - Players dig and place up to 5 m from their eyes. They point at the first block that is solid
-  or can be dug, such as a fiber plant.
+  or can be dug, such as a fiber plant. An open door and a ladder count with their whole block,
+  except for someone inside.
 - A storage block holds 5,000 items, all kinds together. E opens it, and buttons move 1, 10 or
   everything that fits, both ways. Several players can use one at the same time. It can only be
   dug when it is empty.
+- A door is as high as the door blocks placed above each other, mostly two. E opens and closes all
+  of it. It stays open while someone stands in it. It opens to the inside, away from where the
+  player who placed it stood.
+- Holding jump climbs a ladder, 2.5 blocks a second. Without it, players sink as slowly, also from
+  the top. A ladder stays if the wall behind it goes.
+- Doors and storages face the player who places them, and ladders face away from the wall.
 - A block goes in an empty place next to another block, and a solid one never inside a player.
 
 ## Sounds
@@ -103,6 +110,7 @@ are worth competing for.
   after a hit **(all chosen by Jake)**.
 - Steps are dull and nearly silent, far behind digging and placing: a soft shoe rolls onto the
   ground and does not hit it **(chosen by Jake)**.
+- Doors sound like their material being placed. Climbing makes no sound yet.
 - A jump makes no sound. Landing after it, or after a drop of one block, is one soft step. From two
   blocks on, a landing starts about as quiet as a step and gets louder with depth.
 - Repeated sounds differ a little, so that digging does not sound like a machine.
@@ -116,7 +124,7 @@ are worth competing for.
 Every item is made directly from the five raw resources. There are no intermediate parts.
 Better items need more of the same materials.
 
-E opens the crafting menu, unless you look at a storage. It shows what you carry, all recipes by category, and what is missing
+E opens the crafting menu, unless you look at a storage or a door. It shows what you carry, all recipes by category, and what is missing
 for each. You craft anywhere, once or as often as possible with one click, but never more than
 you can carry. The player stands still meanwhile.
 
@@ -133,7 +141,7 @@ Adding an item or recipe should be a data change, as described in
 | Cloth block x4 | | | | 4 | |
 | Metal block x4 | | | 4 | | 2 |
 | Lantern | | | 1 | | 1 |
-| Door | 6 | | 1 | | |
+| Door x2 | 6 | | 1 | | |
 | Ladder x4 | 2 | | | 1 | |
 | Better tools (faster gathering) | 10 | | 20 | 5 | 10 |
 | Storage | 20 | | 5 | | |

@@ -4,15 +4,16 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use game_core::block::BlockState;
 use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::{Inventory, InventoryError};
-use game_core::movement::{Input, Player, Settings, SolidBlocks};
+use game_core::movement::{Input, Player, Settings, Space, Spaces};
 use game_core::position::BlockPos;
 use game_proto::input::Action;
 use game_proto::{
-    BlockPosition, CloseStorage, Craft, MoveItems, MoveTo, Place, Vector, client_message,
+    BlockPosition, CloseStorage, Craft, MoveItems, MoveTo, Place, TurnDoor, Vector, client_message,
 };
 use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
@@ -65,7 +66,7 @@ pub struct Game {
     pub player_id: u32,
     pub terrain: Terrain,
     pub movement: Settings,
-    solid: SolidBlocks,
+    spaces: Spaces,
     /// What can be dug and placed, as the server decides it.
     pub rules: BlockRules,
     pub catalog: Catalog,
@@ -108,6 +109,8 @@ pub struct Hands {
     pub craft: Option<Craft>,
     /// What to do once with a storage.
     pub storage: Option<StorageUse>,
+    /// Which door to open or close once.
+    pub door: Option<TurnDoor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,7 +253,8 @@ impl Session {
             let playing = matches!(self.status, Status::Playing);
             for _ in 0..due {
                 game.tick(playing, input, hands);
-                (hands.place, hands.craft, hands.storage) = (None, None, None);
+                (hands.place, hands.craft) = (None, None);
+                (hands.storage, hands.door) = (None, None);
             }
         }
         due > 0
@@ -337,7 +341,7 @@ impl Game {
             player_id: joined.player_id,
             terrain: Terrain::new(world.looks, VIEW_DISTANCE),
             movement: world.movement,
-            solid: world.solid,
+            spaces: world.spaces,
             rules: joined.rules,
             catalog: world.catalog,
             numbers: world.numbers,
@@ -440,14 +444,10 @@ impl Game {
     }
 
     fn update_positions(&mut self, update: &Update, now: Instant) {
-        let is_solid = |pos: BlockPos| self.solid.is_solid(self.terrain.block(pos));
-        let _correction = self.prediction.correct(
-            &self.movement,
-            update.last_input,
-            update.body,
-            is_solid,
-            now,
-        );
+        let space = |pos: BlockPos| self.spaces.at(self.terrain.block(pos));
+        let _correction =
+            self.prediction
+                .correct(&self.movement, update.last_input, update.body, space, now);
         #[cfg(test)]
         self.corrections.push(_correction);
         self.others.update(update.received, &update.others);
@@ -488,15 +488,26 @@ impl Game {
 
     /// The item of a storage block and its limit, or `None` if there is no storage.
     fn storage_at(&self, block: BlockPos) -> Option<(&Item, u32)> {
-        let number = self.terrain.block(block)?;
-        let limit = self.rules.storage_limit(number)?;
-        Some((self.catalog.item(self.numbers.id(number)?)?, limit))
+        let block = self.terrain.block(block)?;
+        let limit = self.rules.storage_limit(block)?;
+        let id = self.numbers.id(BlockState::of(block).number)?;
+        Some((self.catalog.item(id)?, limit))
     }
 
     /// The storage that someone looks at whose eyes are here.
     pub fn target_storage(&self, eye: DVec3, yaw: f64, pitch: f64) -> Option<BlockPos> {
         let Target { block, .. } = self.target(eye, yaw, pitch)?;
         self.storage_at(block).map(|_| block)
+    }
+
+    /// What turns the door that someone looks at whose eyes are here.
+    pub fn target_door(&self, eye: DVec3, yaw: f64, pitch: f64) -> Option<TurnDoor> {
+        let Target { block, .. } = self.target(eye, yaw, pitch)?;
+        let is_open = self.rules.is_open(self.terrain.block(block)?)?;
+        Some(TurnDoor {
+            position: Some(position(block)),
+            open: !is_open,
+        })
     }
 
     /// The storage that is open, its name and what is in it. `None` until the server has
@@ -546,6 +557,9 @@ impl Game {
             Some(StorageUse::Move(items)) => return Some(Action::MoveItems(items)),
             None => {}
         }
+        if let Some(door) = hands.door {
+            return Some(Action::TurnDoor(door));
+        }
         if let Some(craft) = hands.craft {
             return Some(Action::Craft(craft));
         }
@@ -585,9 +599,10 @@ impl Game {
         }
         let action = self.act(input, hands);
         self.hear_digging();
-        let is_solid = |pos: BlockPos| self.solid.is_solid(self.terrain.block(pos));
+        let space = |pos: BlockPos| self.spaces.at(self.terrain.block(pos));
+        let is_solid = |pos: BlockPos| space(pos) == Space::Solid;
         let before = *self.prediction.body();
-        let number = self.prediction.tick(&self.movement, input, is_solid);
+        let number = self.prediction.tick(&self.movement, input, space);
         let material = |feet| {
             let ground = noise::ground(feet, is_solid).and_then(|pos| self.terrain.block(pos));
             noise::material(&self.catalog, &self.numbers, ground)
@@ -651,10 +666,10 @@ impl Game {
         let Self {
             others,
             terrain,
-            solid,
+            spaces,
             ..
         } = self;
-        let is_solid = |pos| solid.is_solid(terrain.block(pos));
+        let is_solid = |pos| spaces.is_solid(terrain.block(pos));
         others.walk(now, |feet| is_in_air(feet, is_solid));
     }
 
@@ -675,7 +690,7 @@ impl Game {
 
     /// Whether there is no ground close under a player's feet.
     pub fn is_in_air(&self, feet: Vec3) -> bool {
-        is_in_air(feet, |pos| self.solid.is_solid(self.terrain.block(pos)))
+        is_in_air(feet, |pos| self.spaces.is_solid(self.terrain.block(pos)))
     }
 }
 
@@ -696,6 +711,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use game_core::catalog::AIR;
     use game_core::chunk::Chunk;
+    use game_core::position::LocalPos;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use game_proto::{
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
@@ -1674,7 +1690,7 @@ mod tests {
         let column = (0..WORLD_HEIGHT as i32).rev();
         let top = column
             .map(|y| BlockPos::new(x + blocks, y, z).unwrap())
-            .find(|&pos| game.solid.is_solid(game.terrain.block(pos)))
+            .find(|&pos| game.spaces.is_solid(game.terrain.block(pos)))
             .unwrap();
         let [x, y, z] = [top.x(), top.y(), top.z()].map(f64::from);
         let eye = game.movement.eye([x + 0.5, y + 1.0, z + 0.5]);
@@ -1700,6 +1716,7 @@ mod tests {
         place: None,
         craft: None,
         storage: None,
+        door: None,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2153,6 +2170,14 @@ mod tests {
             self.until("some time", |_| Instant::now() > end).await;
         }
 
+        /// What E does if no page is open. Returns whether it is not the crafting menu.
+        fn press_e(&mut self) -> bool {
+            let game = self.session.game_mut().unwrap();
+            let eye = game.movement.eye(game.prediction.body().position);
+            self.camera.position = DVec3::from(eye).as_vec3();
+            self.controls.use_target(game, &self.camera)
+        }
+
         async fn open(&mut self, block: BlockPos) {
             self.controls.captured = true;
             self.controls.open_storage(block);
@@ -2191,7 +2216,8 @@ mod tests {
         let folder = tempfile::TempDir::new().unwrap();
         let world = folder.path().join("test.world");
         let (address, stop) = start_saving_server(&world).await;
-        let ahead = || Camera::new(Vec3::ZERO, 0.0, -0.5);
+        // Not to the north, so that the block is turned.
+        let ahead = || Camera::new(Vec3::ZERO, 1.5, -0.5);
         drop(Front::join(address, "Ann", ahead()).await);
         stop().await;
         let file = rusqlite::Connection::open(&world).unwrap();
@@ -2220,6 +2246,16 @@ mod tests {
         let block = ann.target().unwrap();
         assert_eq!(ben.target(), Some(block));
         ann.game().take_noises();
+
+        // E opens it, and the crafting menu for someone who looks at the sky.
+        ann.camera.pitch = 1.5;
+        assert!(!ann.press_e());
+        assert_eq!(ann.controls.hands(None), Hands::default());
+        ann.camera.pitch = -0.5;
+        assert!(ann.press_e());
+        let used = ann.controls.hands(None);
+        assert_eq!(used.storage, Some(StorageUse::Open(block)));
+        assert_eq!(used.door, None);
 
         // The mouse is free as soon as the page opens, and the player stops.
         ann.controls.captured = true;
@@ -2331,6 +2367,154 @@ mod tests {
         assert_eq!(ann.changes, [Change::Closed]);
         assert_eq!(ann.target(), None);
         drop((ann, ben));
+        stop().await;
+    }
+
+    /// Clears the land around the player "Ann" of a saved world, and builds a wall with a door
+    /// 3 blocks to the north, and behind it one that is 4 blocks high with a ladder. Returns
+    /// where the player stands and the upper block of the door.
+    async fn build_door_and_ladder(world: &Path) -> (BlockPos, BlockPos) {
+        let (address, stop) = start_saving_server(world).await;
+        let ahead = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let mut ann = Front::join(address, "Ann", ahead).await;
+        let game = ann.game();
+        let [x, y, z] = (game.prediction.body().position).map(|value| value.floor() as i32);
+        let number = |id| game.numbers.number(id).unwrap();
+        let [stone, door, ladder] = ["stone", "door", "ladder"].map(number);
+        let mut chunks = HashMap::new();
+        let places = (-3..=3).flat_map(|x| (-9..=3).map(move |z| (x, z)));
+        for (right, back) in places {
+            for up in -1..8 {
+                let block = match (right, up, back) {
+                    (_, -1, _) => stone,
+                    (0, 0 | 1, -3) => door,
+                    (_, 0..=3, -3) => stone,
+                    (_, 0..=3, -9..=-7) => stone,
+                    (0, 0..=3, -6) => ladder,
+                    _ => AIR,
+                };
+                let pos = BlockPos::new(x + right, y + up, z + back).unwrap();
+                let chunk = pos.chunk();
+                let chunk = chunks.entry(chunk).or_insert_with(|| {
+                    let mut copy = Chunk::default();
+                    let size = CHUNK_SIZE;
+                    for index in 0..size.pow(3) {
+                        let at = [index % size, index / size % size, index / size / size];
+                        let [x, y, z] = at.map(|value| value as i32);
+                        let place = BlockPos::new(
+                            (chunk.x() * size) as i32 + x,
+                            (chunk.y() * size) as i32 + y,
+                            (chunk.z() * size) as i32 + z,
+                        );
+                        let block = game.terrain.block(place.unwrap()).unwrap();
+                        copy.set(LocalPos::new(x, y, z).unwrap(), block);
+                    }
+                    copy
+                });
+                chunk.set(pos.local(), block);
+            }
+        }
+        drop(ann);
+        stop().await;
+        let file = rusqlite::Connection::open(world).unwrap();
+        for (pos, chunk) in chunks {
+            let save = "INSERT OR REPLACE INTO chunks (x, z, y, blocks) VALUES (?, ?, ?, ?)";
+            let row = (pos.x(), pos.z(), pos.y(), chunk.encode());
+            assert_eq!(file.execute(save, row).unwrap(), 1);
+        }
+        let place = "UPDATE players SET x = ?, y = ?, z = ?, yaw = 0, pitch = 0";
+        let feet = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5);
+        assert_eq!(file.execute(place, feet).unwrap(), 1);
+        file.close().unwrap();
+        let at = |up, back| BlockPos::new(x, y + up, z + back).unwrap();
+        (at(0, 0), at(1, -3))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn doors_and_ladders_need_no_corrections() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("test.world");
+        let (start, door) = build_door_and_ladder(&world).await;
+        let (server, stop) = start_saving_server(&world).await;
+        let (listener, address) = listen().await;
+        start_relay(listener, server, Duration::ZERO);
+        let mut ann = Front::join(address, "Ann", Camera::new(Vec3::ZERO, 0.0, 0.0)).await;
+        let feet = |ann: &mut Front| ann.game().prediction.body().position;
+        let from_start = |ann: &mut Front| {
+            let [_, y, z] = feet(ann);
+            (y - f64::from(start.y()), z - f64::from(start.z()) - 0.5)
+        };
+        let (floor, floor_z) = from_start(&mut ann);
+        assert!(
+            floor.abs() < 1e-6 && floor_z.abs() < 1e-6,
+            "{floor} {floor_z}"
+        );
+        let is_open = move |ann: &mut Front| {
+            let game = ann.game();
+            [door.y(), door.y() - 1].map(|y| {
+                let part = BlockPos::new(door.x() as i32, y as i32, door.z() as i32).unwrap();
+                game.rules
+                    .is_open(game.terrain.block(part).unwrap())
+                    .unwrap()
+            })
+        };
+        // What the key does.
+        let turn = |ann: &mut Front| {
+            assert!(ann.press_e());
+            let turned = ann.controls.door.unwrap();
+            assert_eq!(turned.position, Some(position(door)));
+            assert_eq!(ann.controls.hands(None).storage, None);
+        };
+        let mut walk = Walk::default();
+        let north = Input {
+            forward: 1.0,
+            ..Input::default()
+        };
+        let seconds = Duration::from_secs_f64;
+
+        // Closed, it stops the player.
+        walk.go(&mut ann.session, north, seconds(1.0)).await;
+        let (_, z) = from_start(&mut ann);
+        assert!((-2.21..-2.19).contains(&z), "{z}");
+        let still = Input::default();
+        walk.go(&mut ann.session, still, seconds(0.5)).await;
+
+        ann.game().take_noises();
+        turn(&mut ann);
+        // It is sent, but does not open before the server says so.
+        while ann.controls.door.is_some() {
+            ann.step();
+            assert_eq!(is_open(&mut ann), [false; 2]);
+        }
+        ann.until("the door", |ann| is_open(ann) == [true; 2]).await;
+        ann.settle().await;
+        assert_eq!(is_open(&mut ann), [true; 2]);
+        assert_eq!(ann.game().take_noises().len(), 1);
+
+        // Through the door and up the ladder, to the ledge above.
+        walk.go(&mut ann.session, north, seconds(0.9)).await;
+        assert!(from_start(&mut ann).1 < -4.0);
+        let climb = Input {
+            jump: true,
+            ..north
+        };
+        walk.go(&mut ann.session, climb, seconds(1.0)).await;
+        let (height, _) = from_start(&mut ann);
+        assert!((0.8..3.9).contains(&height), "{height}");
+        // Slowly down again.
+        walk.go(&mut ann.session, north, seconds(0.2)).await;
+        let (lower, _) = from_start(&mut ann);
+        assert!(lower < height && lower > height - 1.0, "{height} {lower}");
+        let deadline = Instant::now() + seconds(10.0);
+        while from_start(&mut ann).1 > -6.8 && Instant::now() < deadline {
+            walk.go(&mut ann.session, climb, seconds(0.05)).await;
+        }
+        walk.go(&mut ann.session, still, seconds(0.8)).await;
+        let (height, z) = from_start(&mut ann);
+        assert!((height - 4.0).abs() < 1e-6 && z < -6.5, "{height} {z}");
+
+        assert!(walk.largest_correction() < 0.001, "{walk:?}");
+        drop(ann);
         stop().await;
     }
 
