@@ -52,6 +52,9 @@ const FULL_SPEED: f32 = 4.5;
 const MAX_SPEED: f32 = 7.0;
 /// How long it takes to get most of the way to a new speed or into the air, in seconds.
 const EASE: f32 = 0.055;
+/// The largest part of a step that goes to the side of the hips. Walking straight sideways needs
+/// a little less.
+const MAX_SIDEWAYS: f32 = 0.43;
 /// Longest time between two frames that counts, so that nothing jumps after a pause.
 const MAX_STEP: Duration = Duration::from_millis(100);
 
@@ -178,6 +181,12 @@ impl Walk {
         set(Bone::Chest, chest);
         set(Bone::Head, head);
         let mut hems = [0.0_f32; 2];
+        let turned = Quat::from_rotation_y(-self.twist);
+        // Where the feet go, as the hips see it. While the hips swing round to a new direction,
+        // that can be straight sideways, where the legs would come out of a coat.
+        let mut way_of_hips = turned.inverse() * Vec3::new(direction.x, 0.0, -direction.y);
+        way_of_hips.x = way_of_hips.x.clamp(-MAX_SIDEWAYS, MAX_SIDEWAYS);
+        let way = turned * way_of_hips;
         for side in [-1.0, 1.0_f32] {
             let phase = (self.phase + if side < 0.0 { 0.0 } else { 0.5 }).fract();
             let on_side = |place: Vec3| place * Vec3::new(side, 1.0, 1.0);
@@ -185,16 +194,14 @@ impl Walk {
             // The place where the foot rolls moves back as fast as the body moves on, so that
             // it stays at one place on the ground.
             let step = gait.step(phase);
-            let turned = Quat::from_rotation_y(-self.twist);
             let stand = turned * (on_side(BALL) * Vec3::new(1.0 - 0.45 * pace, 1.0, 1.0));
-            let along = Vec3::new(direction.x, 0.0, -direction.y) * step.along * walking * ground;
+            let along = way * step.along * walking * ground;
             let hang = turned * Vec3::new(0.0, 0.10 + 0.05 * side, 0.07 * side) * self.air;
             // The foot with less weight is a little ahead while standing.
             let ahead = Vec3::Z * 0.045 * weight * side * still;
             let ball = stand + along + hang + ahead + Vec3::Y * step.up * walking * ground;
             // The foot rolls the other way when walking back.
-            let forward = (turned.inverse() * Vec3::new(direction.x, 0.0, -direction.y)).z;
-            let pitch = step.pitch * -forward * walking * ground - 0.45 * self.air;
+            let pitch = step.pitch * -way_of_hips.z * walking * ground - 0.45 * self.air;
             let out = 0.15 - 0.10 * weight * side;
             let toe_out = -side * out * (1.0 - 0.8 * walking);
             let foot = turned * Quat::from_rotation_y(toe_out) * Quat::from_rotation_x(pitch);
