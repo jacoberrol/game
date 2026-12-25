@@ -1,0 +1,31 @@
+# The steps that people stand on in the pictures that `--screenshot --people` draws. They are not
+# in the game.
+position = [1005.0, 62.95, 1077.9]
+yaw = 0.0
+pitch = 0.0
+
+[blocks]
+
+[[fill]]
+at = [985, 55, 1040]
+size = [40, 5, 45]
+block = "dirt"
+
+[[fill]]
+at = [985, 59, 1040]
+size = [40, 1, 45]
+block = "grass"
+
+[[fill]]
+at = [985, 60, 1040]
+size = [40, 25, 45]
+
+[[fill]]
+at = [985, 60, 1066]
+size = [40, 2, 5]
+block = "stone_brick"
+
+[[fill]]
+at = [985, 62, 1066]
+size = [40, 2, 4]
+block = "stone_brick"

@@ -119,7 +119,7 @@ pub struct Sprinkle {
 }
 
 /// Red, green and blue in sRGB, written as `"#rrggbb"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Color(pub [u8; 3]);
 

@@ -13,13 +13,15 @@ use game_core::CHUNK_SIZE;
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
+use crate::body::{self, Corner, HEIGHT};
 use crate::camera::{Camera, sees_box};
 use crate::decorations::OVERHANG;
-use crate::figure::{self, Figure};
+use crate::figure::{Figure, Placed, REACH};
 use crate::light::{
     Daylight, SHADOW_REACH, SHADOW_SIZE, ShadowSteps, shadow_center, shadow_projection,
 };
 use crate::mesh::{Mesh, Vertex};
+use crate::people::Look;
 use crate::terrain::{self, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
 use crate::world::Material;
 
@@ -28,6 +30,11 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 /// A sharp and a wide map for the new direction, and both for the old one.
 const SHADOW_MAPS: usize = 4;
+
+/// Nearer than this, people have the finer shape, in blocks.
+const FINE_DISTANCE: f32 = 12.0;
+/// How much detail the simpler shape has.
+const SIMPLE: f32 = 0.5;
 
 const LIGHT_SHADER: &str = include_str!("common.wgsl");
 const BLOCK_SHADER: &str = include_str!("scene.wgsl");
@@ -183,16 +190,16 @@ impl Pipelines {
     }
 }
 
-/// The figure of a player, which is drawn once for each.
-struct PlayerMesh {
+/// The triangles of one person.
+struct Body {
     corners: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
 }
 
-impl PlayerMesh {
-    fn new(device: &wgpu::Device) -> Self {
-        let (corners, indices) = figure::mesh();
+impl Body {
+    fn new(device: &wgpu::Device, look: &Look, detail: f32) -> Self {
+        let (corners, indices) = body::mesh(look, detail);
         let buffer = |contents: &[u8], usage| {
             device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("player"),
@@ -206,13 +213,40 @@ impl PlayerMesh {
             index_count: indices.len() as u32,
         }
     }
+}
 
-    fn draw(&self, pass: &mut wgpu::RenderPass, players: &wgpu::Buffer) {
-        let count = players.size() / size_of::<Figure>() as u64;
-        pass.set_vertex_buffer(0, self.corners.slice(..));
-        pass.set_vertex_buffer(1, players.slice(..));
-        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..self.index_count, 0, 0..count as u32);
+/// The people in one frame.
+struct People<'a> {
+    figures: &'a [Figure],
+    /// For each figure, the simpler and the finer shape.
+    bodies: Vec<&'a [Body; 2]>,
+    /// Where each figure is and its pose.
+    group: wgpu::BindGroup,
+}
+
+impl People<'_> {
+    /// Draws who is at least partly in view. `is_fine` chooses the shape.
+    fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        pipeline: &wgpu::RenderPipeline,
+        view_projection: &Mat4,
+        is_fine: impl Fn(&Figure) -> Option<bool>,
+    ) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(3, &self.group, &[]);
+        for ((number, figure), bodies) in (0..).zip(self.figures).zip(&self.bodies) {
+            let low = figure.feet - Vec3::new(REACH, 0.2, REACH);
+            let size = Vec3::new(2.0 * REACH, HEIGHT + 0.4, 2.0 * REACH);
+            if let Some(is_fine) = is_fine(figure)
+                && sees_box(view_projection, low, size)
+            {
+                let body = &bodies[usize::from(is_fine)];
+                pass.set_vertex_buffer(0, body.corners.slice(..));
+                pass.set_index_buffer(body.indices.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..body.index_count, 0, number..number + 1);
+            }
+        }
     }
 }
 
@@ -230,7 +264,9 @@ pub struct Scene {
     /// The parts of glass that cannot be seen through, and then the others.
     glass: [wgpu::RenderPipeline; 2],
     players: Pipelines,
-    player_mesh: PlayerMesh,
+    figure_layout: wgpu::BindGroupLayout,
+    /// The simpler and the finer shape of everyone in the last frame.
+    bodies: HashMap<Look, [Body; 2]>,
     sky: wgpu::RenderPipeline,
     view: wgpu::Buffer,
     view_group: wgpu::BindGroup,
@@ -278,17 +314,25 @@ impl Scene {
             ],
         );
         let projection_layout = create_layout(device, wgpu::ShaderStages::VERTEX, &[uniform]);
+        let figure_layout = create_layout(
+            device,
+            wgpu::ShaderStages::VERTEX,
+            &[buffer(wgpu::BufferBindingType::Storage { read_only: true })],
+        );
         // Shadow maps cannot be read while they are drawn.
         let to_shadow = [Some(&view_layout), None, Some(&projection_layout)];
-        let to_scene = [Some(&view_layout), Some(&shadow_layout)];
-        let pipeline_layout = |groups| {
+        let to_scene = [Some(&view_layout), Some(&shadow_layout), None];
+        let with_figures = |[a, b, c]: [_; 3]| [a, b, c, Some(&figure_layout)];
+        let pipeline_layout = |groups: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("scene"),
                 bind_group_layouts: groups,
                 immediate_size: 0,
             })
         };
-        let layouts = [&to_shadow[..], &to_scene[..]].map(pipeline_layout);
+        let player_layouts =
+            [to_shadow, to_scene].map(|groups| pipeline_layout(&with_figures(groups)));
+        let layouts = [&to_shadow[..], &to_scene[..2]].map(pipeline_layout);
 
         let chunk_buffers = [
             Some(wgpu::VertexBufferLayout {
@@ -304,22 +348,14 @@ impl Scene {
                 ],
             }),
         ];
-        let player_buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<figure::Corner>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x3, 1 => Float32x3, 2 => Float32x4
-                ],
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<Figure>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![
-                    3 => Float32x3, 4 => Float32, 5 => Float32x3, 6 => Float32x2
-                ],
-            }),
-        ];
+        let player_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<Corner>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Unorm16x4,
+                4 => Unorm16x4, 5 => Uint8x4, 6 => Unorm8x4, 7 => Uint32
+            ],
+        })];
         let shader = |label, source| create_shader(device, label, source);
         let (block_shader, player_shader, sky_shader) = (
             shader("blocks", BLOCK_SHADER),
@@ -340,7 +376,7 @@ impl Scene {
             create_pipeline(
                 device,
                 format,
-                &layouts,
+                &player_layouts,
                 &player_shader,
                 &player_buffers,
                 stage,
@@ -405,7 +441,8 @@ impl Scene {
             blocks: Pipelines::new(for_blocks),
             glass: [Stage::Frame, Stage::Glass].map(for_blocks),
             players: Pipelines::new(for_players),
-            player_mesh: PlayerMesh::new(device),
+            figure_layout,
+            bodies: HashMap::new(),
             sky: create_pipeline(device, format, &layouts, &sky_shader, &[], Stage::Solid),
             view_group: create_group(
                 device,
@@ -502,13 +539,33 @@ impl Scene {
             cloud_foot: colors.cloud_foot.extend(0.0),
         };
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
+        self.bodies
+            .retain(|look, _| players.iter().any(|player| player.look == *look));
+        for player in players {
+            (self.bodies.entry(player.look)).or_insert_with(|| {
+                [SIMPLE, 1.0].map(|detail| Body::new(device, &player.look, detail))
+            });
+        }
         let players = (!players.is_empty()).then(|| {
-            device.create_buffer_init(&BufferInitDescriptor {
+            let placed: Vec<Placed> = players.iter().map(Figure::placed).collect();
+            let buffer = device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("players"),
-                contents: bytemuck::cast_slice(players),
-                usage: wgpu::BufferUsages::VERTEX,
-            })
+                contents: bytemuck::cast_slice(&placed),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            People {
+                figures: players,
+                bodies: (players.iter())
+                    .map(|player| &self.bodies[&player.look])
+                    .collect(),
+                group: create_group(device, &self.figure_layout, &[buffer.as_entire_binding()]),
+            }
         });
+        // From inside someone, only the back of clothes could be seen.
+        let is_fine = |player: &Figure| {
+            let away = camera.position.distance(player.head());
+            (!player.is_around(camera.position)).then_some(away < FINE_DISTANCE)
+        };
 
         // The maps for the old direction are only needed while shadows change.
         let needed = match steps {
@@ -533,8 +590,7 @@ impl Scene {
                 }
             }
             if let Some(players) = &players {
-                pass.set_pipeline(&self.players.shadow);
-                self.player_mesh.draw(&mut pass, players);
+                players.draw(&mut pass, &self.players.shadow, projection, |_| Some(false));
             }
         }
 
@@ -577,8 +633,7 @@ impl Scene {
             piece.draw(&mut pass, piece.solid());
         }
         if let Some(players) = &players {
-            pass.set_pipeline(&self.players.solid);
-            self.player_mesh.draw(&mut pass, players);
+            players.draw(&mut pass, &self.players.solid, &view_projection, is_fine);
         }
         pass.set_pipeline(&self.glass[0]);
         for piece in &pieces {
@@ -591,8 +646,7 @@ impl Scene {
             piece.draw(&mut pass, piece.solid());
         }
         if let Some(players) = &players {
-            pass.set_pipeline(&self.players.outline);
-            self.player_mesh.draw(&mut pass, players);
+            players.draw(&mut pass, &self.players.outline, &view_projection, is_fine);
         }
         pass.set_pipeline(&self.glass[1]);
         for piece in pieces.iter().rev() {
@@ -788,10 +842,15 @@ mod tests {
                 panic!("{}", error.emit_to_string(&source));
             }
             // The numbers in the shader must be at the same places as here.
-            let size = (module.types.iter())
-                .find(|(_, ty)| ty.name.as_deref() == Some("View"))
-                .map(|(_, ty)| ty.inner.size(module.to_ctx()));
-            assert_eq!(size, Some(size_of::<View>() as u32));
+            let size = |name| {
+                (module.types.iter())
+                    .find(|(_, ty)| ty.name.as_deref() == Some(name))
+                    .map(|(_, ty)| ty.inner.size(module.to_ctx()))
+            };
+            assert_eq!(size("View"), Some(size_of::<View>() as u32));
+            if source.contains("struct Figure") {
+                assert_eq!(size("Figure"), Some(size_of::<Placed>() as u32));
+            }
         }
     }
 

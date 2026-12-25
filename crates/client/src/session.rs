@@ -10,8 +10,11 @@ use game_core::position::BlockPos;
 use glam::{DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 
-use crate::network::{self, EVENT_QUEUE, Event, Joined, OtherPlayer, Problem, Update};
+use crate::figure::Figure;
+use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
+use crate::people::{Look, PEOPLE};
 use crate::players::Players;
+use crate::pose::is_in_air;
 use crate::prediction::{Clock, Prediction};
 use crate::server_clock::ServerClock;
 use crate::terrain::{Terrain, VIEW_DISTANCE};
@@ -266,12 +269,37 @@ impl Game {
         self.clock.at(now)
     }
 
-    /// The other players and their names, if known.
-    pub fn others(&self, now: Instant) -> impl Iterator<Item = (OtherPlayer, Option<&str>)> {
-        (self.others.at(now)).map(|other| {
-            let name = self.names.get(&other.id).map(String::as_str);
-            (other, name)
+    /// Moves the legs of the other players on for a new frame.
+    pub fn walk_others(&mut self, now: Instant) {
+        let Self {
+            others,
+            terrain,
+            solid,
+            ..
+        } = self;
+        others.walk(now, |feet| {
+            is_in_air(feet, |pos| solid.is_solid(terrain.block(pos)))
+        });
+    }
+
+    /// The other players to draw and their names. Those whose name is not known yet are left
+    /// out, because their look depends on it.
+    pub fn others(&self, now: Instant) -> impl Iterator<Item = (Figure, &str)> {
+        self.others.at(now).filter_map(|(other, walk)| {
+            let look = PEOPLE.look(other.id, &self.names)?;
+            let figure = Figure::new(look, other.position, other.yaw, walk);
+            Some((figure, self.names[&other.id].as_str()))
         })
+    }
+
+    /// The player's own look, once the name is known.
+    pub fn own_look(&self) -> Option<Look> {
+        PEOPLE.look(self.player_id, &self.names)
+    }
+
+    /// Whether there is no ground close under a player's feet.
+    pub fn is_in_air(&self, feet: Vec3) -> bool {
+        is_in_air(feet, |pos| self.solid.is_solid(self.terrain.block(pos)))
     }
 }
 
@@ -504,10 +532,8 @@ mod tests {
         let mut ben = join(server, "Ben");
 
         let sees = |session: &Session, name| {
-            (session.game.as_ref()).is_some_and(|game| {
-                game.others(Instant::now())
-                    .any(|(_, seen)| seen == Some(name))
-            })
+            (session.game.as_ref())
+                .is_some_and(|game| game.others(Instant::now()).any(|(_, seen)| seen == name))
         };
         play_until(&mut ann, "Ben", |ann| sees(ann, "Ben")).await;
         play_until(&mut ben, "Ann", |ben| sees(ben, "Ann")).await;

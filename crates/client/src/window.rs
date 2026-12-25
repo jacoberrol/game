@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
 use game_core::movement::Input;
-use glam::{Vec2, Vec3};
+use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
@@ -16,7 +16,6 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::Camera;
-use crate::figure::Figure;
 use crate::flight::Flight;
 use crate::light::Daylight;
 use crate::overlay::{self, Contents, Name};
@@ -315,17 +314,16 @@ impl GameWindow {
             daylight = Daylight::at(&clock);
             status.extend(overlay::clock_lines(&clock));
             (self.scene).update(&self.gpu, &mut game.terrain, &self.camera, UPLOAD_LIMIT);
-            let size = Vec2::new(game.movement.width() as f32, game.movement.height() as f32);
-            for (other, name) in game.others(now) {
-                let player = Figure::new(other.id, other.position, other.yaw, size);
-                names.extend(
-                    name.and_then(|name| Name::above(&player, name, &self.camera, &game.terrain)),
-                );
+            game.walk_others(now);
+            for (player, name) in game.others(now) {
+                names.extend(Name::above(&player, name, &self.camera, &game.terrain));
                 players.push(player);
             }
-            players.extend(
-                eyes.and_then(|eyes| self.flight.body(game.player_id, eyes, &game.movement)),
-            );
+            if let (Some(eyes), Some(look)) = (eyes, game.own_look()) {
+                let feet = eyes - Vec3::Y * game.movement.eye_height() as f32;
+                let in_air = game.is_in_air(feet);
+                players.extend(self.flight.body(look, feet, in_air, now));
+            }
         }
 
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
