@@ -37,7 +37,8 @@ example `cargo play --name Ann` or `cargo play --help`. You can also
 [play with two players on one Mac](docs/architecture.md#playing-on-one-mac).
 
 Click the window to play. Look with the mouse, walk with W, A, S and D, and jump with space.
-Escape gives the mouse back.
+Hold the left button to dig, and click the right one to place the chosen block. The number
+keys and the wheel choose it. Escape gives the mouse back.
 
 - [Game design](docs/design.md)
 - [Architecture](docs/architecture.md)
