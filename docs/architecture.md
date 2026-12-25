@@ -23,13 +23,11 @@ later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
 ```
 proto/game.proto     network protocol
 data/                blocks, recipes, world generation, clock, people, economy numbers
-assets/              the saved pixel art set: finished textures and their prompts
 crates/core/         chunks, world generation, movement, clock, recipes, economy; no I/O
 crates/proto/        generated protocol code
 crates/server/       simulation loop, network, SQLite
 crates/client/       window, rendering, input, UI
 crates/bot/          headless client for tests and load
-tools/assets/        texture generation pipeline
 docs/                these documents
 ```
 
@@ -94,8 +92,7 @@ inputs = { ore = 1, coal = 1 }
 - **`material`** is what the item sounds like: `earth`, `stone`, `wood`, `metal`, `glass`, `cloth`
   or `leaves`. An item without one sounds like `earth`. How a material sounds is in code, in
   `crates/client/src/sound.rs`.
-- **`texture`** names the item's picture in the saved pixel art set. The client does not use it
-  now.
+- **`texture`** is required but not used. It is left from an earlier look of the game.
 - **The server sends the catalog when a player joins.** New items therefore appear without a
   client update, also in an existing world. A test in `crates/client/src/session.rs` does this.
   The crafting menu, market and workshops are all built from the catalog.
@@ -516,52 +513,9 @@ cargo play --server ws://127.0.0.1:7100/play
 
 ## Assets
 
-**The pixel art set is a saved option.** The game had this look before Jake chose the
-Storybook look, which needs no images. The client does not read these files and has no switch
-for them. The set and its tool stay here in case we want them again.
-
-Finished 16 px textures are tiny, so they live in git.
-Large raw AI images do not. They go to a private S3 bucket.
-
-1. Add an entry with a prompt to `assets/manifest.toml`.
-2. The tool calls the image provider and saves the raw result outside git.
-3. A script shrinks it to 16 px, maps it to the shared palette and checks that it tiles.
-4. The finished PNG is committed.
-
-Steps 2 and 3 are one command. It makes every texture that has no finished file yet, and
-never spends more than the maximum given:
-
-```
-cargo run -p game-assets                      # show the plan and estimated cost
-tools/secret.sh run retro-diffusion cargo run -p game-assets -- --max-cost 0.50
-cargo run -p game-assets -- --reuse-raw       # redo every texture that has a raw image, free
-```
-
-Providers may return a solid image even when asked for a see-through background. For a texture
-marked `transparent`, `clear` in the manifest lists colors of the raw image that become fully
-see-through before the palette step. A color the raw image does not contain is an error. A
-`transparent` texture that ends up with no see-through pixels is not written; add `clear` and
-finish the same image with `--reuse-raw`, which is free.
-
-Each paid request is saved in `assets/raw/` before it is sent, so an interrupted run does not
-pay twice. The next run collects an image that was already ordered, for free, or sends a
-request that got no answer again with the same ID, which the provider charges only once. It
-does that for up to an hour and counts it toward the maximum. If it cannot tell what
-happened, it does not pay for that texture, and names the file to delete to allow it. Only one
-copy can pay at a time in a checkout.
-
-A run stops when an image it paid for cannot be used. The provider's reply is kept in
-`assets/raw/`. An image that only breaks a rule, such as tiling, is skipped, and the next paid
-run buys a new one.
-
-It also draws every finished texture on `assets/raw/sheet.png`. Raw images and what each one
-cost stay in `assets/raw/`, which git ignores. After a paid run, copy them to the bucket:
-
-```
-aws s3 sync assets/raw/retro-diffusion s3://game-images-220580890051-us-east-1/retro-diffusion
-```
-
-The provider is swappable.
+The game has no image files: the client draws everything by code. An earlier set of 16 px pixel
+art textures and the tool that made them were removed, and their last version is in commit
+`8f95741`.
 
 ## Hosting
 

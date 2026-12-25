@@ -104,12 +104,6 @@ impl Prediction {
         self.last_number
     }
 
-    /// Makes the prediction wrong.
-    #[cfg(test)]
-    pub fn misplace(&mut self, change: DVec3) {
-        self.body.position = (DVec3::from(self.body.position) + change).into();
-    }
-
     /// Lets a tick pass without moving.
     pub fn rest(&mut self) {
         self.previous = self.body.position.into();
@@ -178,6 +172,13 @@ fn run(
 mod tests {
     use super::*;
     use crate::world::tests::MOVEMENT;
+
+    impl Prediction {
+        /// Makes the prediction wrong.
+        pub fn misplace(&mut self, change: DVec3) {
+            self.body.position = (DVec3::from(self.body.position) + change).into();
+        }
+    }
 
     const START: Player = Player {
         position: [100.5, 10.0, 100.5],

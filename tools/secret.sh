@@ -4,7 +4,7 @@
 #   tools/secret.sh set <name>             store or replace a key (asks for it)
 #   tools/secret.sh run <name> <command>   run a command with the key set
 #
-# For the name retro-diffusion, the command sees RETRO_DIFFUSION_API_KEY.
+# For the name some-service, the command sees SOME_SERVICE_API_KEY.
 set -euo pipefail
 
 usage() {

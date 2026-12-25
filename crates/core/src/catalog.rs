@@ -463,11 +463,7 @@ impl Catalog {
         &self.recipes
     }
 
-    /// The recipes players can use: those whose output is not retired.
-    pub fn craftable_recipes(&self) -> impl Iterator<Item = &Recipe> {
-        (self.recipes.iter()).filter(|recipe| self.is_craftable(recipe))
-    }
-
+    /// Whether players can use the recipe: its output is not retired.
     pub(crate) fn is_craftable(&self, recipe: &Recipe) -> bool {
         self.item(&recipe.output.item)
             .is_some_and(|item| !item.retired)

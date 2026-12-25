@@ -7,7 +7,7 @@ broken into issues, because playtesting will change later ones.
 |---|---|---|
 | 0 | **Foundations** | A test change goes from issue to merged through the agent flow, and the exe.dev connection question is answered |
 | 1 | **Walk around** | Two clients on the Mac walk the same generated world and see each other |
-| 2 | **Build** | Players dig, place, craft and store items, and everything survives a server restart. A new item can be added with only data and a texture, and it appears in an existing world without a client update |
+| 2 | **Build** | Players dig, place, craft and store items, and everything survives a server restart. A new item can be added with only data, and it appears in an existing world without a client update |
 | 3 | **Claim land** | Plots protect builds, and friends can join the exe.dev server by invite |
 | 4 | **Trade** | NPC, market and direct trades work, and the free-coin test passes |
 | 5 | **Automate** | An extractor-to-market chain earns coin while its owner is offline |
@@ -33,4 +33,3 @@ before then.
 5. Client: chunk meshes and textures, with placeholders
 6. Server: simulation loop, joining, nearby chunk streaming
 7. Client: networking, movement prediction, other players
-8. Assets: texture tool and provider comparison (needs API keys from Jake)

@@ -140,15 +140,6 @@ impl Icons {
         }
     }
 
-    /// Knows which part of the texture each item would have, without drawing it.
-    #[cfg(test)]
-    pub fn not_drawn(catalog: &Catalog) -> Self {
-        Self {
-            texture: egui::TextureId::default(),
-            parts: parts(catalog.items()),
-        }
-    }
-
     /// The part of the texture with an item, if it is in the catalog.
     pub fn part(&self, item: &str) -> Option<Rect> {
         self.parts.get(item).copied()
@@ -274,6 +265,16 @@ fn arrange(mesh: &Mesh, pieces: &[Placed]) -> Mesh {
 mod tests {
     use super::*;
     use crate::world::tests::{ITEMS, RECIPES};
+
+    impl Icons {
+        /// Knows which part of the texture each item would have, without drawing it.
+        pub fn not_drawn(catalog: &Catalog) -> Self {
+            Self {
+                texture: egui::TextureId::default(),
+                parts: parts(catalog.items()),
+            }
+        }
+    }
 
     #[test]
     fn every_item_has_a_picture_of_its_own() {
