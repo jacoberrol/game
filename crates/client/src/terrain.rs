@@ -1049,6 +1049,26 @@ pub mod tests {
         assert_eq!(terrain.block(missing), None);
     }
 
+    #[test]
+    fn a_slope_in_the_next_chunk_is_built_again_when_its_shape_changes() {
+        let mut terrain = terrain_of_many_kinds();
+        let position = Vec3::splat(1000.0);
+        let at = |x, y, z| BlockPos::new(31 * 32 + x, y, 31 * 32 + z).unwrap();
+        // A valley starts at the first one, as soon as the one next to it goes down to the south.
+        let valley = at(-1, 50, 15);
+        for pos in [valley, at(0, 50, 15), at(-1, 50, 16), at(-2, 51, 16)] {
+            terrain.set_block(pos, 8);
+        }
+        draw(&mut terrain, position, &mut HashMap::new());
+        let before = terrain.slope(valley);
+
+        terrain.set_block(at(1, 51, 14), 8);
+        assert_ne!(terrain.slope(valley), before);
+        terrain.update(position);
+        terrain.wait();
+        assert_eq!(terrain.next_patch().unwrap().len(), 2);
+    }
+
     /// Block 7 when it is open and faces west.
     const OPEN_DOOR: u16 = 7 | 7 << 13;
 

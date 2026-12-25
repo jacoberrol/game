@@ -175,7 +175,8 @@ impl Builder<'_> {
             let [a, b, c, d] = shades;
             let (low, high) = (a + (b - a) * s, c + (d - c) * s);
             let brightness = low + (high - low) * t;
-            let is_below_slope = side != TOP && point.y > 0.0;
+            // The sides with a level top have four corners.
+            let is_below_slope = side != TOP && points.len() != 4 && point.y > 0.0;
             let place = [s, t, random, f32::from(u8::from(is_below_slope))];
             self.add_vertex(kind, pos.as_vec3() + point, normal, brightness, place);
         }
