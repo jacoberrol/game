@@ -2263,6 +2263,8 @@ mod tests {
         ann.click(true, "Wood", "1");
         ann.controls.choose(ann.page.as_mut());
         ann.close();
+        // Several ticks are due at once, and still only one wood moves.
+        std::thread::sleep(Duration::from_millis(200));
         ann.settle().await;
         assert_eq!(ann.counts("wood"), (9, None));
         ben.until("Ann's change", |ben| ben.counts("wood") == (1, Some(20)))
@@ -2271,6 +2273,23 @@ mod tests {
         ben.settle().await;
         ann.settle().await;
         assert!(ann.page.is_none() && ann.changes.is_empty() && !ann.waits());
+
+        // The server knows that it is closed, and moves nothing more.
+        let storage = Some(position(block));
+        let item = ann.game().numbers.number("wood").unwrap().into();
+        let hands = Hands {
+            storage: Some(StorageUse::Move(MoveItems {
+                storage,
+                item,
+                count: 1,
+                put_in: true,
+            })),
+            ..Hands::default()
+        };
+        let end = Instant::now() + Duration::from_millis(300);
+        hold(&mut ann.session, look, hands, |_| Instant::now() > end).await;
+        ann.settle().await;
+        assert_eq!(ann.counts("wood"), (9, None));
 
         // It cannot be dug now, and the player is told why.
         let dig = Hands {
@@ -2336,6 +2355,12 @@ mod tests {
         // Another page is not replaced either.
         ann.controls.open_storage(ground);
         ann.until("asking again", Front::waits).await;
+        // These are of one that was open before.
+        let before = BlockPos::new(x as i32 + 1, y as i32 - 1, z as i32).unwrap();
+        let old = Event::StorageContents(before, Inventory::new(0));
+        ann.game().receive(old);
+        let asked = ann.game().storage.as_ref().unwrap();
+        assert!(asked.contents.is_none());
         let game = ann.session.game.as_ref().unwrap();
         let menu = Menu::new(&ann.icons, &game.catalog, &game.inventory, String::new());
         page::open(&mut ann.page, page::Page::Crafting(menu), &mut ann.controls);

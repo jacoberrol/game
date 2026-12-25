@@ -3225,6 +3225,14 @@ mod tests {
         game.run(&mut ben, put(chest, wood, 1));
         assert_eq!(game.stock().0["wood"], before.0["wood"]);
         assert_eq!(game.carried(&ben), owned([("wood", 1)]));
+        // Also if it comes in the same step.
+        game.run(&mut ben, open(chest));
+        assert!(ben.storage.is_some());
+        game.simulation.change_block(chest, AIR);
+        game.simulation.change_block(chest, block);
+        game.run(&mut ben, put(chest, wood, 1));
+        assert_eq!((&ben.storage, ben.lost_storages), (&None, 2));
+        assert_eq!(game.carried(&ben), owned([("wood", 1)]));
     }
 
     #[test]

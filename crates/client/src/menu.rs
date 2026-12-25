@@ -773,13 +773,17 @@ pub mod tests {
         pub fn click_at(&mut self, at: Pos2) {
             self.draw(vec![Event::PointerMoved(at)]);
             for pressed in [true, false] {
-                self.draw(vec![Event::PointerButton {
-                    pos: at,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::default(),
-                }]);
+                self.button(at, pressed);
             }
+        }
+
+        pub fn button(&mut self, at: Pos2, pressed: bool) {
+            self.draw(vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            }]);
         }
 
         /// Clicks the first place with this text.

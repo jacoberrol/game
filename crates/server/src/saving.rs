@@ -800,6 +800,7 @@ mod tests {
             storages,
             ..Changes::default()
         };
+        assert!(!changes.is_empty());
         world.writer.write(&changes).unwrap_err();
         drop(world);
         assert_eq!(WorldFile::open(&path, None).unwrap().storages, before);

@@ -353,6 +353,11 @@ pub mod tests {
 
     /// Clicks a button of an item: on the left or upper side, which puts it in, or on the other.
     pub fn click(page: &mut Page, put_in: bool, item: &str, button: &str) {
+        let at = find_button(page, put_in, item, button);
+        page.click_at(at);
+    }
+
+    fn find_button(page: &mut Page, put_in: bool, item: &str, button: &str) -> Pos2 {
         let texts = page.texts();
         let middle = page.size.x / 2.0;
         let find = |text: &str, y: Option<f32>| {
@@ -365,7 +370,7 @@ pub mod tests {
             at.center()
         };
         let row = find(item, None).y;
-        page.click_at(find(button, Some(row)));
+        find(button, Some(row))
     }
 
     fn block() -> BlockPos {
@@ -437,6 +442,21 @@ pub mod tests {
             assert_eq!(take_move(&mut page), expected, "{name} {button}");
             assert_eq!(take_move(&mut page), None);
         }
+    }
+
+    #[test]
+    fn a_click_is_never_for_an_item_that_has_just_moved_there() {
+        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let mut shown = page(&catalog, &[("wood", 1), ("stone", 9)], &[]);
+        let at = find_button(&mut shown, true, "Wood", "1");
+        shown.button(at, true);
+        // Before the button is released, the wood runs out.
+        shown.page = page(&catalog, &[("stone", 9)], &[]).page;
+        assert_eq!(find_button(&mut shown, true, "Stone", "1"), at);
+        shown.button(at, false);
+        assert_eq!(take_move(&mut shown), None);
+        shown.click_at(at);
+        assert!(take_move(&mut shown).is_some());
     }
 
     #[test]
