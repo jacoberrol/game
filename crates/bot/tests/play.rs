@@ -2,10 +2,12 @@
 
 use std::io::Write;
 use std::process::{Command, Output};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use game_proto::{ServerMessage, Welcome, server_message};
+use game_server::Config;
 use prost::Message as _;
 use rcgen::{CertifiedKey, KeyPair};
 use tempfile::NamedTempFile;
@@ -42,7 +44,7 @@ async fn start_silent_server(hang_up: Option<CloseFrame>) -> String {
         let (stream, _) = listener.accept().await.unwrap();
         let mut player = accept_async(stream).await.unwrap();
         let welcome = ServerMessage {
-            message: Some(server_message::Message::Welcome(Welcome {})),
+            message: Some(server_message::Message::Welcome(Welcome::default())),
         };
         let welcome = Message::Binary(welcome.encode_to_vec().into());
         player.send(welcome).await.unwrap();
@@ -63,7 +65,7 @@ fn new_certificate() -> CertifiedKey<KeyPair> {
 async fn start_tls_server(certificate: &CertifiedKey<KeyPair>) -> String {
     let (server_listener, _) = listen().await;
     let server = server_listener.local_addr().unwrap();
-    tokio::spawn(game_server::serve(server_listener));
+    tokio::spawn(game_server::serve(server_listener, Config::default()));
 
     let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap();
     // Deprecated for lacking post-quantum key exchange, but it is what the `ring` feature gives the bot.
@@ -108,7 +110,7 @@ fn run_bot_trusting(trusted: &CertifiedKey<KeyPair>, url: &str) -> Output {
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_round_trips_with_the_real_server() {
     let (listener, url) = listen().await;
-    tokio::spawn(game_server::serve(listener));
+    tokio::spawn(game_server::serve(listener, Config::default()));
 
     let output = run_bot(&url, &["--interval", "0.1", "--duration", "0.25"]);
 
@@ -173,4 +175,60 @@ async fn rejects_an_untrusted_certificate() {
         stderr.contains("could not connect: IO error: invalid peer certificate"),
         "{stderr}"
     );
+}
+
+/// The number right after `label` in the bot's output.
+fn number_after(stdout: &str, label: &str) -> f64 {
+    let (_, rest) = (stdout.split_once(label)).unwrap_or_else(|| panic!("{label}: {stdout}"));
+    rest.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn twenty_bots_get_the_land_and_walk() {
+    let (listener, url) = listen().await;
+    tokio::spawn(game_server::serve(listener, Config::default()));
+
+    let output = run_bot(&url, &["--bots", "20", "--duration", "6"]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout.matches("no disconnect").count(), 20, "{stdout}");
+    assert!(stdout.contains("140 pongs"), "{stdout}");
+    // Much more than the welcome and positions alone.
+    let joining = number_after(&stdout, "joining, per player: received ");
+    assert!(joining > 500.0, "{stdout}");
+    assert!(number_after(&stdout, " went ") > 1.0, "{stdout}");
+}
+
+/// Checks the time limit of a step, so it needs a release build and a quiet computer:
+/// `cargo test --release -p game-bot --test play -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes 30 seconds and measures time"]
+async fn twenty_walking_bots_keep_every_step_short() {
+    let (listener, url) = listen().await;
+    let (sender, step_times) = mpsc::channel();
+    let config = Config {
+        step_times: Some(sender),
+        ..Config::default()
+    };
+    tokio::spawn(game_server::serve(listener, config));
+
+    // Joining takes a few seconds, and then they walk for at least 30.
+    let output = run_bot(&url, &["--bots", "20", "--duration", "36"]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut times: Vec<_> = step_times.try_iter().collect();
+    times.sort_unstable();
+    let slowest = times[times.len() - 1];
+    let p99 = times[times.len() * 99 / 100];
+    println!("{stdout}");
+    println!(
+        "{} steps, slowest {slowest:.2?}, p99 {p99:.2?}",
+        times.len()
+    );
+    assert!(output.status.success(), "{output:?}");
+    let (_, walked) = stdout.split_once(" m in ").unwrap();
+    assert!(number_after(walked, "") >= 30.0, "{stdout}");
+    assert!(times.len() >= 36 * 19, "the simulation fell behind");
+    assert!(slowest < Duration::from_millis(50), "{slowest:?}");
 }
