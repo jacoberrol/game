@@ -85,6 +85,9 @@ are worth competing for.
 | Other building blocks | 1 | itself |
 
 - Deposits cannot be dug, because machines need them and they never run out.
+- The lowest layer of the world is bedrock, one block thick and much darker than rock. Nobody can
+  dig, craft or place it, not even in a solo game with every item. Land there that players
+  changed before this layer came keeps its old rock and holes, and nobody falls out of the world.
 - Better tools dig 3 times as fast. Carrying them is enough, and only the fastest tool counts.
 - Players can carry 1,000 items, all kinds together. What does not fit completely is not added.
 - In a solo game, players have every item without limit **(chosen by Jake)**. Placing and crafting

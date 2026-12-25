@@ -93,6 +93,21 @@ pattern = "rock"
 colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
 rounding = 0.1
 
+# The lowest layer of the world. It cannot be dug, so nobody may get it to place: `retired`
+# keeps it away from solo players, who have every other item.
+[[item]]
+id = "bedrock"
+name = "Bedrock"
+category = "terrain"
+texture = "bedrock"
+material = "stone"
+retired = true
+block.solid = true
+[item.block.look]
+pattern = "rock"
+colors = ["#4b4657", "#5d566a", "#37333f"]
+rounding = 0.1
+
 [[item]]
 id = "coal_seam"
 name = "Coal seam"

@@ -114,7 +114,7 @@ fn fixed_seed_gives_the_expected_world() {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 3_182_747_475_531_080_443);
+    assert_eq!(checksum, 1_889_264_257_867_376_692);
 }
 
 #[test]
@@ -204,6 +204,25 @@ fn land_has_soil_plants_and_underground_seams() {
         );
     }
     assert!(counts["fiber_plant"] > 100);
+}
+
+#[test]
+fn the_lowest_layer_is_a_block_of_its_own() {
+    for seed in [0, 5, 42] {
+        let mut world = World::new(seed);
+        // The corners of the world, and land in the middle across chunk edges.
+        for (start_x, start_z) in [(0, 0), (2016, 0), (0, 2016), (2016, 2016), (1000, 1000)] {
+            for z in start_z..start_z + 32 {
+                for x in start_x..start_x + 32 {
+                    let place = format!("seed {seed} at {x}, {z}");
+                    assert_eq!(world.block(x, 0, z), "bedrock", "{place}");
+                    for y in 1..128 {
+                        assert_ne!(world.block(x, y, z), "bedrock", "{place}, {y} up");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Layers of leaves: the height above the top of the trunk, the middle from there, and the
@@ -416,6 +435,8 @@ fn rejects_settings_with_wrong_blocks() {
     let error = parse_with("\"coal_seam\"", "\"coal\"");
     assert!(matches!(error, SettingsError::NotABlock(id) if id == "coal"));
     let error = parse_with("\"grass\"", "\"fiber_plant\"");
+    assert!(matches!(error, SettingsError::GroundNotSolid(id) if id == "fiber_plant"));
+    let error = parse_with("\"bedrock\"", "\"fiber_plant\"");
     assert!(matches!(error, SettingsError::GroundNotSolid(id) if id == "fiber_plant"));
     let error = parse_with("\"ore_deposit\"", "\"wood_deposit\"");
     assert!(matches!(error, SettingsError::DuplicateDeposit(id) if id == "wood_deposit"));

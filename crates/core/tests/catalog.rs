@@ -337,12 +337,26 @@ fn doors_are_solid_blocks_and_ladders_are_not() {
 }
 
 #[test]
-fn deposits_are_the_only_blocks_that_cannot_be_dug() {
+fn only_deposits_and_the_bottom_of_the_world_cannot_be_dug() {
     let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
     for item in catalog.items().iter().filter(|item| item.block.is_some()) {
-        let is_deposit = item.id.ends_with("_deposit");
-        assert_eq!(dig(&catalog, &item.id).is_none(), is_deposit, "{}", item.id);
+        let is_fixed = item.id.ends_with("_deposit") || item.id == "bedrock";
+        assert_eq!(dig(&catalog, &item.id).is_none(), is_fixed, "{}", item.id);
     }
+}
+
+#[test]
+fn nobody_can_get_the_bottom_of_the_world() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    assert!((catalog.recipes().iter()).all(|recipe| recipe.output.item != "bedrock"));
+    for item in catalog.items() {
+        let gives = dig(&catalog, &item.id).map(|dig| dig.gives);
+        assert!(!gives.is_some_and(|gives| gives.contains_key("bedrock")));
+    }
+    let everything = Inventory::endless(&catalog);
+    assert_eq!(everything.count("bedrock"), 0);
+    // Solo players keep all other blocks, also those that cannot be dug.
+    assert_eq!(everything.count("coal_deposit"), Inventory::ENDLESS);
 }
 
 /// Otherwise placing and digging would create or lose items.

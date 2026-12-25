@@ -59,6 +59,8 @@ pub struct Settings<B = String> {
     soil: B,
     soil_depth: u8,
     rock: B,
+    /// The lowest layer of the world.
+    bottom: B,
     base_height: u8,
     hills: Vec<Hills>,
     #[serde(rename = "seam")]
@@ -131,7 +133,7 @@ impl Settings {
             _ => Err(SettingsError::NotABlock(id.clone())),
         })?;
 
-        let ground = [&self.surface, &self.soil, &self.rock]
+        let ground = [&self.surface, &self.soil, &self.rock, &self.bottom]
             .into_iter()
             .chain(self.seams.iter().map(|seam| &seam.block))
             .chain(self.deposits.kinds.iter().map(|kind| &kind.block));
@@ -217,6 +219,7 @@ impl<B> Settings<B> {
             soil: f(&self.soil)?,
             soil_depth: self.soil_depth,
             rock: f(&self.rock)?,
+            bottom: f(&self.bottom)?,
             base_height: self.base_height,
             hills: self.hills.clone(),
             seams: (self.seams.iter())
@@ -400,6 +403,7 @@ impl WorldGenerator {
         // covers everything that reaches into the chunk, wherever it starts.
         self.add_ground(&mut area);
         self.add_seams(&mut area);
+        self.add_bottom(&mut area);
         self.add_deposits_and_plants(&mut area);
         self.add_trees(&mut area);
         Chunk::from_numbers(area.blocks)
@@ -458,6 +462,12 @@ impl WorldGenerator {
                     }
                 }
             }
+        }
+    }
+
+    fn add_bottom(&self, area: &mut Area) {
+        for (x, z) in area.columns() {
+            area.set(x, 0, z, self.settings.bottom);
         }
     }
 

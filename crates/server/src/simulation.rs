@@ -3894,6 +3894,93 @@ mod tests {
         assert_eq!(game.stored(pos), owned([("coal", 1000)]));
     }
 
+    /// Puts a player into a hole at the bottom of the world: two blocks high, and two long to the
+    /// east. Returns the lowest block below the player.
+    fn go_to_the_bottom(game: &mut Game, client: &Client) -> BlockPos {
+        let top = ground(game);
+        let bottom = BlockPos::new(top.x() as i32, 0, top.z() as i32).unwrap();
+        for (x, y) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
+            game.simulation.change_block(beside(bottom, x, y, 0), AIR);
+        }
+        game.player(client).body.position[1] = 1.0;
+        bottom
+    }
+
+    #[test]
+    fn nobody_can_dig_or_place_the_bottom_of_the_world() {
+        for (everything, items) in [
+            (false, &[][..]),
+            (false, &[("better_tools", 1)]),
+            (true, &[]),
+        ] {
+            let mut game = Game::with(Config {
+                solo: true,
+                everything,
+                ..Config::default()
+            });
+            let mut client = game.join("Ann");
+            game.load(&mut client);
+            if !everything {
+                game.give(&client, items);
+            }
+            let bottom = go_to_the_bottom(&mut game, &client);
+            let bedrock = game.number("bedrock");
+            assert_eq!(game.block(bottom), bedrock);
+            let input = Input {
+                action: dig(bottom),
+                ..DOWN
+            };
+            for _ in 0..100 {
+                assert!(!game.act(&mut client, input, bottom));
+                assert!(game.player(&client).digging.is_none());
+            }
+            assert_eq!(game.player(&client).body.position[1], 1.0);
+
+            let side = beside(bottom, 1, 1, 0);
+            let input = |block| Input {
+                yaw: std::f64::consts::FRAC_PI_2,
+                pitch: -0.5,
+                action: place(block, side),
+                ..DOWN
+            };
+            assert!(!game.act(&mut client, input(bedrock), side));
+            // Other blocks can be placed there.
+            let rock = game.number("rock");
+            assert_eq!(game.act(&mut client, input(rock), side), everything);
+        }
+    }
+
+    /// Worlds from before the lowest layer was a block of its own have rock and holes there.
+    #[test]
+    fn changed_land_at_the_bottom_stays_as_it_was_saved() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let hole = go_to_the_bottom(&mut game, &client);
+        let (old, built) = (beside(hole, 1, 0, 0), beside(hole, 1, 1, 0));
+        let [rock, planks] = ["rock", "planks"].map(|id| game.number(id));
+        for (pos, block) in [(hole, AIR), (old, rock), (built, planks)] {
+            game.simulation.change_block(pos, block);
+        }
+        game.player(&client).body.position[1] = 0.0;
+        game.simulation.stop().unwrap();
+
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        for (pos, block) in [(hole, AIR), (old, rock), (built, planks)] {
+            assert_eq!(game.block(pos), block);
+        }
+        // The player neither falls out of the world nor is stuck.
+        (0..40).for_each(|_| game.run(&mut client, None));
+        assert_eq!(game.player(&client).body.position[1], 0.0);
+        client.send(Input { jump: true, ..DOWN });
+        game.simulation.step();
+        assert!(game.player(&client).body.position[1] > 0.0);
+    }
+
     #[test]
     fn only_a_solo_game_has_everything() {
         for (solo, everything) in [(false, true), (true, false), (false, false)] {

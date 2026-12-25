@@ -6,6 +6,8 @@ surface = "grass"
 soil = "dirt"
 soil_depth = 3
 rock = "rock"
+# The lowest layer of the world, exactly one block thick.
+bottom = "bedrock"
 
 # The ground is at `base_height` plus the hills. Each entry adds hills up to `height`
 # tall, about `size` apart. Height divided by size sets how steep they are.
