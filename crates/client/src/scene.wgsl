@@ -419,7 +419,7 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
             // Broad stripes that bend a little, as if the cloth had folds.
             let bend = 0.05 * (noise(p * vec2f(1.3, 2.1) + 21.0) - 0.5);
             let stripe = abs(fract(p.x * 2.0 + 2.0 * bend) - 0.5) * 0.5;
-            let blue = soft_step(0.125, stripe, 0.004 + 0.7 * pixel);
+            let blue = soft_step(0.125, stripe, 0.004 + 1.1 * pixel);
             color = mix(b, a, blue) * (1.0 + 1.3 * wash(p * vec2f(1.7, 0.8), pixel * 1.7));
             // Folds that hang down.
             let fold = noise_at(vec2f(p.x * 5.0 + 0.8 * noise(p * 0.9), p.y * 0.45), pixel * 5.0);
@@ -465,7 +465,11 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, pixel: f32) -> Cube {
                 let center = vec2f(0.5) + sign(face - 0.5) * vec2f(0.185, 0.195);
                 let beyond = abs(face - center) - half_size + 0.05;
                 let pane = 0.05 - length(max(beyond, vec2f())) - min(max(beyond.x, beyond.y), 0.0);
-                let inside = soft_step(0.0, pane, 0.004 + 0.7 * pixel);
+                // Far away, the bars between them are too fine. They fade into one dimmer pane.
+                let far = smoothstep(0.03, 0.055, pixel);
+                let from_edge = 0.34 - max(abs(face.x - 0.5), abs(face.y - 0.5));
+                let soft_edge = 0.004 + 0.7 * pixel;
+                let inside = mix(soft_step(0.0, pane, soft_edge), 0.82 * soft_step(0.0, from_edge, soft_edge), far);
                 let from_flame = length((face - vec2f(0.5, 0.42)) * vec2f(1.0, 0.8))
                     + 0.05 * (noise(p * 5.0) - 0.5);
                 let soft = 0.02 + pixel;
