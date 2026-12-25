@@ -67,6 +67,28 @@ Deposits matter because plain land will not be scarce. The world has 4,096 plots
 players with 30 plots each would use only 600. Start with about 60 deposits, so good ones
 are worth competing for.
 
+## Digging, placing and carrying
+
+- Digging by hand takes a time that depends on the block:
+
+| Block | Seconds | Gives |
+|---|---|---|
+| Grass, dirt | 0.5 | 1 dirt |
+| Leaves | 0.5 | nothing |
+| Fiber plant | 0.5 | 2 fiber |
+| Log | 1.5 | 1 wood |
+| Rock | 2.5 | 1 stone |
+| Ore vein, coal seam | 3 | 2 ore or coal |
+| Lantern | 0.5 | itself |
+| Other building blocks | 1 | itself |
+
+- Deposits cannot be dug, because machines need them and they never run out.
+- Better tools dig 3 times as fast. Carrying them is enough, and only the fastest tool counts.
+- Players can carry 1,000 items, all kinds together. What does not fit completely is not added.
+- Players dig and place up to 5 m from their eyes. They point at the first block that is solid
+  or can be dug, such as a fiber plant.
+- A block goes in an empty place next to another block, and a solid one never inside a player.
+
 ## Crafting
 
 Every item is made directly from the five raw resources. There are no intermediate parts.

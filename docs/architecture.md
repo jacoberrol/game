@@ -66,6 +66,9 @@ inputs = { ore = 1, coal = 1 }
   `block`, `light`, `door`, `tool`, `storage`, `extractor` and `workshop`. A new item using
   existing behaviors needs only data. A new kind of behavior needs code once, and then any
   item can use it.
+- **How a block is dug is part of `block`:** `dig = { seconds = 3.0, gives = { ore = 2 } }`. A
+  block without `dig` cannot be dug, and one without `gives` leaves nothing.
+- **`tool = { speed = 3.0 }`** makes digging faster for whoever carries the item.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
   - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick` or
     `glass`. `leaves` also makes one soft surface around leaves that touch, `plant` a small
@@ -94,6 +97,13 @@ inputs = { ore = 1, coal = 1 }
   recipe creates free coin through NPC trades.
 
 Catalog changes take effect when the server restarts.
+
+## Building and inventories
+
+- `crates/core/src/building.rs` finds the block a player looks at and decides whether a block
+  can be placed. Reach and the carry limit are in `data/building.toml`.
+- `crates/core/src/inventory.rs` counts what a player carries, by item ID, and crafts. A change
+  happens completely or not at all.
 
 ## Clock
 

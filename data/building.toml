@@ -1,0 +1,6 @@
+# How players dig, place and carry. The client and server must use the same numbers.
+
+# How far from the eyes players can dig and place, in blocks (1 m).
+reach = 5.0
+# The most items one player can carry, all kinds together.
+carry_limit = 1000
