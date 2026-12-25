@@ -64,3 +64,15 @@ Anyone can open issues and comment, and that text could try to instruct our agen
 
 `CLAUDE.md` (short rules and commands), `.claude/agents/` (context, worker, reviewer),
 `.claude/skills/work/` (runs the task flow), `.github/` (CI and issue template), `check.sh`.
+
+## Where the time goes
+
+`tools/agent-times.py` reads the logs Claude Code keeps on this computer and shows, for the
+newest session, what every agent spent its time on, how long full checks take when other
+agents are building, how long each pull request took from opened to merged, and the slowest
+steps. `--since` limits it to recent work. Every second counts once: while a check runs, the
+second belongs to the check, and time that no command covers is Claude thinking and writing.
+Do not commit the logs or this output.
+
+`./check.sh` prints how long each check took. They run at the same time, so the slowest one
+decides.

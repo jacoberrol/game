@@ -20,7 +20,13 @@ names=() pids=()
 start() {
   local name=$1
   shift
-  "$@" >"$logs/$name" 2>&1 &
+  (
+    began=$SECONDS
+    "$@" >"$logs/$name" 2>&1
+    code=$?
+    echo "$((SECONDS - began))s" >"$logs/$name.time"
+    exit "$code"
+  ) &
   names+=("$name")
   pids+=($!)
 }
@@ -31,13 +37,14 @@ start lint cargo clippy --workspace --all-targets --locked --target-dir target/l
 start test cargo test --workspace --locked
 start tools tools/test-secret.sh
 start commands tools/test-commands.sh
+start times tools/test-agent-times.sh
 
 failed=0
 for i in "${!names[@]}"; do
   if wait "${pids[$i]}"; then
-    echo "ok    ${names[$i]}"
+    echo "ok    ${names[$i]} $(cat "$logs/${names[$i]}.time")"
   else
-    echo "FAIL  ${names[$i]}"
+    echo "FAIL  ${names[$i]} $(cat "$logs/${names[$i]}.time")"
     cat "$logs/${names[$i]}"
     failed=1
   fi
