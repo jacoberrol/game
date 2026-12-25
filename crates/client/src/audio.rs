@@ -6,16 +6,16 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use game_core::random::Random;
+use game_draw::Camera;
 use glam::Vec3;
 use kira::backend::Backend;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
 use kira::track::MainTrackBuilder;
 use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, Tween};
 
-use crate::camera::Camera;
 use crate::limiter::Limiter;
 use crate::noise::Noise;
-use crate::random::Random;
 use crate::sound::{RATE, Sound};
 
 /// How many of each sound are made, so that it differs from one time to the next.

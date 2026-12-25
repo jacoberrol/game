@@ -8,19 +8,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-bytemuck = { version = "1.25.2", features = ["derive"] }
 clap.workspace = true
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
 futures-util.workspace = true
 game-core.workspace = true
+game-draw.workspace = true
 game-proto.workspace = true
 game-server.workspace = true
-glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
+glam = { workspace = true, features = ["serde"] }
 kira = { version = "0.12.6", default-features = false, features = ["cpal"] }
 png.workspace = true
-pollster = "0.4.0"
 prost.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
@@ -28,7 +27,7 @@ toml.workspace = true
 # Used only to choose the crypto library for tokio-tungstenite, which has no feature for it.
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-native-roots"] }
-wgpu = "30.0.2"
+wgpu.workspace = true
 winit = "0.30.13"
 
 [dev-dependencies]

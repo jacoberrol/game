@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use game_core::catalog::Color;
 use serde::Deserialize;
 
-use crate::random::Random;
+use game_core::random::Random;
 
 /// Everything that people can look like.
 pub static PEOPLE: LazyLock<People> = LazyLock::new(|| {

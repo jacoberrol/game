@@ -6,13 +6,13 @@ use std::f64::consts::{PI, TAU};
 use std::time::Duration;
 
 use futures_util::future::join_all;
+use game_core::random::Random;
 use game_proto::{Input, client_message, server_message};
 use glam::DVec2;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use crate::network::{self, Problem};
-use crate::random::Random;
 
 /// Most people who can join.
 pub const MAX_COUNT: u8 = 20;
@@ -337,9 +337,9 @@ mod tests {
     use game_core::movement::{self, Player, Settings, Space, Spaces};
     use game_core::position::BlockPos;
     use game_core::worldgen::{self, WorldGenerator};
+    use game_draw::PEOPLE;
 
     use super::*;
-    use crate::people::PEOPLE;
     use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
 
     const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");

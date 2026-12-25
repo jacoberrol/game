@@ -6,8 +6,7 @@ use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::path::Path;
 
 use game_core::catalog::Material;
-
-use crate::random::Random;
+use game_core::random::Random;
 
 /// Samples per second.
 pub const RATE: u32 = 48_000;

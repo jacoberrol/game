@@ -15,26 +15,21 @@ use game_core::inventory::Inventory;
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+use game_draw::{
+    Camera, Daylight, Figure, Gpu, Highlight, Icons, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
+    chunk_positions, columns_in_view,
+};
 use glam::{IVec2, IVec3, Vec3};
 use serde::Deserialize;
 
 use crate::bar::Bar;
-use crate::camera::Camera;
-use crate::figure::Figure;
-use crate::highlight::Highlight;
 use crate::hud::Hud;
-use crate::icons::Icons;
 use crate::inventory::InventoryPage;
-use crate::light::Daylight;
 use crate::menu::Menu;
 use crate::notices::{Notices, Refusal};
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Page};
-use crate::people::PEOPLE;
-use crate::pose::Walk;
-use crate::render::{Gpu, Scene};
 use crate::storage::StoragePage;
-use crate::terrain::{Terrain, VIEW_DISTANCE, chunk_positions, columns_in_view};
 use crate::world::World;
 
 const ITEMS: &str = include_str!("../../../data/items.toml");
@@ -952,7 +947,7 @@ mod tests {
                 .all(|at| matches!(at % CHUNK_SIZE, 0 | 31))
         };
         let is_leaf = |(_, block): &(BlockPos, u16)| {
-            studio.terrain.shape(*block) == Some(crate::mesh::Shape::Clump)
+            studio.terrain.shape(*block) == Some(game_draw::Shape::Clump)
         };
         let (leaves, ground): (Vec<_>, Vec<_>) = places.iter().copied().partition(is_leaf);
         let corners: Vec<_> = places.iter().copied().filter(at_border).collect();

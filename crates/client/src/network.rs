@@ -15,6 +15,7 @@ use game_core::inventory::Inventory;
 use game_core::movement;
 use game_core::position::BlockPos;
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+use game_draw::{Column, in_world};
 use game_proto::{
     BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS,
     MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, ServerMessage, StorageClosed,
@@ -34,7 +35,6 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::server_clock::ServerClock;
-use crate::terrain::{Column, in_world};
 use crate::world::World;
 
 /// Time to connect and get the welcome.

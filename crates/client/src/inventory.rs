@@ -7,10 +7,10 @@ use egui::{
 };
 use game_core::catalog::Catalog;
 use game_core::inventory::Inventory;
+use game_draw::Icons;
 
 use crate::bar::{self, Bar};
 use crate::hud::{self, Slot, WORN, bar_size, paper, place_rect};
-use crate::icons::Icons;
 use crate::overlay::INK;
 use crate::page::{
     Groups, PALE_INK, amount, draw_groups, draw_header, draw_line, draw_page, group, plain, scroll,

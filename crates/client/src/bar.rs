@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 
 use game_core::catalog::{Catalog, Item};
 use game_core::inventory::Inventory;
-
-use crate::random;
+use game_core::random;
 
 /// How many places there are, one for each number key.
 pub const PLACES: usize = 10;

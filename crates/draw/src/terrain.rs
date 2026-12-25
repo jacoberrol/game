@@ -377,7 +377,6 @@ impl Terrain {
     }
 
     /// How many columns there are.
-    #[cfg(test)]
     pub fn columns(&self) -> usize {
         self.columns.len()
     }

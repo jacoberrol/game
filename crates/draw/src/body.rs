@@ -8,9 +8,9 @@ use game_core::catalog::Color;
 use glam::Vec3;
 
 use crate::hair;
+use crate::looks::to_linear;
 use crate::people::{ExtraKind, Garment, HairStyle, Look, TopKind};
 use crate::pose::Bone;
-use crate::world::to_linear;
 
 /// How tall people are, with hair and hats.
 pub const HEIGHT: f32 = 1.8;
@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn everyone_fits_the_size_that_players_have() {
-        let movement = Settings::parse(crate::world::tests::MOVEMENT).unwrap();
+        let movement = Settings::parse(include_str!("../../../data/movement.toml")).unwrap();
         assert_eq!(HEIGHT, movement.height() as f32);
         let side = movement.width() as f32 / 2.0;
         for look in everyone() {

@@ -23,11 +23,11 @@ use crate::light::{
     Daylight, SHADOW_REACH, SHADOW_SIZE, ShadowSteps, shadow_center, shadow_projection,
     shadow_region,
 };
+use crate::looks::Material;
 use crate::mesh::{Mesh, Vertex};
 use crate::people::Look;
 use crate::region::Region;
 use crate::terrain::{self, ChunkMesh, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
-use crate::world::Material;
 
 /// Also for the shadow maps. With 16 bits, they would take half the memory, but small shadows
 /// on people and dark edges of walls get ragged.
@@ -1342,7 +1342,7 @@ mod tests {
         }
     }
 
-    /// Run it with `cargo test -p game-client -- --ignored the_graphics_device_has`.
+    /// Run it with `cargo test -p game-draw -- --ignored the_graphics_device_has`.
     #[test]
     #[ignore = "needs a graphics device"]
     fn the_graphics_device_has_the_light_of_all_land_that_is_drawn() {

@@ -5,10 +5,10 @@ use std::num::NonZeroU32;
 use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Ui, Vec2, pos2, vec2};
 use game_core::catalog::{Catalog, Recipe};
 use game_core::inventory::{Inventory, InventoryError};
+use game_draw::Icons;
 use game_proto::Craft;
 
 use crate::hud::{self, Slot, paper};
-use crate::icons::Icons;
 use crate::page::{
     Groups, MISSING, PALE_INK, Style, amount, draw_fold, draw_groups, draw_header, draw_page,
     group, plain, press, scroll, strong, total_text, width, write,

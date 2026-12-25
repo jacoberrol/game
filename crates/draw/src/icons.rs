@@ -8,9 +8,9 @@ use game_core::catalog::{Catalog, Item, Look, Pattern};
 use glam::{I16Vec3, IVec3, Mat3, Vec3};
 
 use crate::camera::Camera;
+use crate::looks::{colors_from_id, look_of};
 use crate::mesh::{self, Looks, MAX_DETAIL, Mesh, Shape, Vertex};
 use crate::render::{Gpu, Picture, PictureView, Scene};
-use crate::world::{colors_from_id, look_of};
 
 /// Width and height of a picture in pixels. Enough for screens with two pixels per point.
 const SIZE: u32 = 128;
@@ -144,6 +144,14 @@ impl Icons {
     pub fn part(&self, item: &str) -> Option<Rect> {
         self.parts.get(item).copied()
     }
+
+    /// Knows which part of the texture each item would have, without drawing it.
+    pub fn not_drawn(catalog: &Catalog) -> Self {
+        Self {
+            texture: egui::TextureId::default(),
+            parts: parts(catalog.items()),
+        }
+    }
 }
 
 fn rows(items: &[Item]) -> u32 {
@@ -264,17 +272,7 @@ fn arrange(mesh: &Mesh, pieces: &[Placed]) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::tests::{ITEMS, RECIPES};
-
-    impl Icons {
-        /// Knows which part of the texture each item would have, without drawing it.
-        pub fn not_drawn(catalog: &Catalog) -> Self {
-            Self {
-                texture: egui::TextureId::default(),
-                parts: parts(catalog.items()),
-            }
-        }
-    }
+    use crate::looks::tests::{ITEMS, RECIPES};
 
     #[test]
     fn every_item_has_a_picture_of_its_own() {

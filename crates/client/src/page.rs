@@ -9,10 +9,10 @@ use egui::{
 };
 use game_core::catalog::Item;
 use game_core::inventory::Inventory;
+use game_draw::Icons;
 
 use crate::bar::Bar;
 use crate::hud::{CHOSEN, WORN, bold_width, paper};
-use crate::icons::Icons;
 use crate::inventory::{self, InventoryPage};
 use crate::menu::{self, Menu};
 use crate::overlay::{INK, PAPER};

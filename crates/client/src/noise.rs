@@ -7,9 +7,9 @@ use game_core::catalog::{AIR, Catalog, ItemNumbers, Material};
 use game_core::inventory::Inventory;
 use game_core::movement::Player;
 use game_core::position::BlockPos;
+use game_draw::step_length;
 use glam::{DVec3, Vec3};
 
-use crate::pose::step_length;
 use crate::sound::Sound;
 
 /// Inputs from one hit to the next while digging, a quarter of a second.

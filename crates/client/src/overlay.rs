@@ -2,15 +2,12 @@
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind};
 use game_core::clock::Clock;
+use game_draw::{Camera, Figure, Gpu, Terrain};
 use glam::Vec3;
 
-use crate::camera::Camera;
-use crate::figure::Figure;
 use crate::hud::{self, Hud};
 use crate::page::Page;
-use crate::render::Gpu;
 use crate::session::Message;
-use crate::terrain::Terrain;
 
 /// How far away names can be read, in blocks.
 const NAME_DISTANCE: f32 = 32.0;
@@ -178,12 +175,10 @@ mod tests {
     use game_core::position::LocalPos;
     use game_core::slope::Role;
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+    use game_draw::{BlockLook, Chance, Looks, PEOPLE, Shape, Walk};
     use glam::IVec2;
 
     use super::*;
-    use crate::mesh::{BlockLook, Chance, Looks, Shape};
-    use crate::people::PEOPLE;
-    use crate::pose::Walk;
 
     /// Land with a wall of one kind of block, 1 thick and 3 high, at z = 10.
     fn wall_of(shape: Shape) -> Terrain {
