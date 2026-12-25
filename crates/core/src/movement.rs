@@ -424,14 +424,18 @@ pub fn fly(
     body.position
 }
 
-/// Moves a player who is inside something solid straight up to the first height with enough room.
-/// All chunks at that place must be loaded.
+/// Moves a player who is inside a whole block straight up to the first height with enough room.
+/// [`step`] lets those out who are only inside slopes, so that nobody gets through a roof. All
+/// chunks at that place must be loaded.
 pub fn raise(settings: &Settings, player: Player, space: impl Fn(BlockPos) -> Space) -> Player {
     let mut body = Body {
         settings,
         position: player.position,
         space,
     };
+    if body.filled().all(|block| body.is_cut(block)) {
+        return player;
+    }
     // Ends above the world at the latest, where nothing is solid.
     while body.is_stuck() && body.position[Y] < f64::from(WORLD_HEIGHT) {
         body.position[Y] = body.position[Y].floor() + 1.0;
@@ -547,9 +551,14 @@ impl<F: Fn(BlockPos) -> Space> Body<'_, F> {
 
     /// The slopes that the box is in.
     fn filled_slopes(&self) -> impl Iterator<Item = [i32; 3]> {
+        self.filled().filter(|&block| self.is_cut(block))
+    }
+
+    /// All blocks that leave no room for the box.
+    fn filled(&self) -> impl Iterator<Item = [i32; 3]> {
         let (first, last) = self.blocks(Y);
         let blocks = (first..=last).flat_map(|layer| self.blocks_in(layer));
-        blocks.filter(|&block| self.is_cut(block) && self.is_filled(block))
+        blocks.filter(|&block| self.is_filled(block))
     }
 
     /// The blocks of a layer that the box is above or below.

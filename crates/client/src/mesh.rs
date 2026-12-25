@@ -377,7 +377,11 @@ impl Builder<'_> {
 
     /// Whether the edge of a block between the sides towards `a` and `b` is rounded.
     pub fn is_rounded(&self, pos: IVec3, a: IVec3, b: IVec3) -> bool {
-        !self.is_full(pos + a) && !self.is_full(pos + b) && !self.is_full(pos + a + b)
+        let is_touched = |side: IVec3| {
+            // What hangs from a slope is only next to the upright sides.
+            self.is_full(pos + side) || side.y == 0 && self.is_below_slope(pos + side)
+        };
+        !is_touched(a) && !is_touched(b) && !self.is_full(pos + a + b)
     }
 
     pub fn rounding(&self, pos: IVec3) -> f32 {
@@ -1141,17 +1145,42 @@ mod tests {
 
     #[test]
     fn there_are_no_holes_between_blocks_and_chunks() {
+        assert_no_holes(24, |seed, pos| {
+            let random = |salt| hash(pos, 100 * seed + salt);
+            if random(1) < 0.2 + 0.05 * (seed % 12) as f32 {
+                [BRICK, STONE, LOG, TILE, TILE, TILE][(random(2) * 6.0) as usize]
+            } else {
+                AIR
+            }
+        });
+    }
+
+    /// Posts and the ends of walls have rounded edges, but not where a roof touches them.
+    #[test]
+    fn there_are_no_holes_between_a_roof_and_what_is_below_it() {
+        assert_no_holes(48, |seed, pos| {
+            let random = |pos, salt| hash(pos, 100 * seed + salt);
+            let has_post = random(pos.with_y(0), 1) < 0.3;
+            match pos.y - pos.x.min(4 - pos.x) {
+                2 if random(pos, 2) < 0.8 => TILE,
+                ..2 if has_post => LOG,
+                _ => AIR,
+            }
+        });
+    }
+
+    /// Looks from many places at 5 x 5 x 5 blocks, for each seed. `block` gets places from 0 to 4.
+    #[track_caller]
+    fn assert_no_holes(seeds: u32, block: impl Fn(u32, IVec3) -> u16) {
         const WIDTH: i32 = 5;
-        for seed in 0..24_u32 {
+        for seed in 0..seeds {
             // Around the corner where 8 chunks meet.
             let start = IVec3::splat(SIZE - 2);
             let random = |pos: IVec3, salt: u32| hash(pos, 100 * seed + salt);
             let block = |pos: IVec3| {
-                let inside =
-                    (pos - start).min_element() >= 0 && (pos - start).max_element() < WIDTH;
-                let filled = inside && random(pos, 1) < 0.2 + 0.05 * (seed % 12) as f32;
-                if filled {
-                    [BRICK, STONE, LOG, TILE, TILE, TILE][(random(pos, 2) * 6.0) as usize]
+                let at = pos - start;
+                if at.min_element() >= 0 && at.max_element() < WIDTH {
+                    block(seed, at)
                 } else {
                     AIR
                 }

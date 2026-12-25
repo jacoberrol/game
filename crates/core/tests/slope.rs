@@ -839,6 +839,33 @@ fn no_roof_block_is_placed_whose_underside_is_in_a_player() {
     assert!(can_place(21.2 - thickness() - HEIGHT - 0.01, TILE));
 }
 
+/// Such a player may have been offline when the roof was built.
+#[test]
+fn only_whole_blocks_raise_a_player_who_joins() {
+    let mut world = gabled();
+    let raise = |world: &World, position| {
+        let player = Player {
+            position,
+            velocity: [0.0; 3],
+            on_ground: true,
+        };
+        movement::raise(&world.settings, player, |pos| world.space(pos)).position
+    };
+    // With the head in the underside, not through the roof.
+    let below = [41.5, 19.3, 45.5];
+    assert!(world.is_inside(below));
+    assert_eq!(raise(&world, below), below);
+    // With the feet in the lowest step.
+    let above = [40.5, 20.2, 45.5];
+    assert!(world.is_inside(above));
+    assert_eq!(raise(&world, above), above);
+
+    // A whole block in the way as well.
+    world.blocks.insert([41, 19, 45], STONE);
+    let [x, y, z] = raise(&world, below);
+    assert!(y > below[1] && !world.is_inside([x, y, z]), "{y}");
+}
+
 /// The tile goes down to whatever is below it.
 #[test]
 fn nothing_is_placed_that_makes_a_roof_go_down_into_a_player() {

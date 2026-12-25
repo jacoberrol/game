@@ -1690,6 +1690,9 @@ mod tests {
             }
             game.wait_until_saved();
 
+            // Both sides forget the next column.
+            client.read();
+            client.columns.retain(|column| *column != (next.x, next.z));
             game.simulation.world.retain(|column| column != next);
             assert!(!game.simulation.world.is_settled(next));
             let player = game.player(&client);
@@ -1710,9 +1713,40 @@ mod tests {
                 let away = game.player(&client).body.position[1] - place[1];
                 assert!(away < 1e-6 && (away > -1e-6 || !stands), "{away}");
             }
-            client.columns.clear();
-            client.read();
         }
+    }
+
+    /// They were there before the roof was, or before it had an underside.
+    #[test]
+    fn a_player_who_joins_with_the_head_in_a_roof_stays_below_it() {
+        let folder = TempDir::new().unwrap();
+        let mut game = Game::open(&folder.path().join("world.db"));
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let own = game.player(&client).column();
+        let [x, z] = [own.x, own.z].map(|at| at * CHUNK_SIZE as i32 + 16);
+        let numbers = game.simulation.numbers.clone();
+        let [tile, stone] = ["roof_tile", "stone"].map(|name| numbers.number(name).unwrap());
+        for by_z in -3..=3 {
+            for step in 0..5 {
+                for (y, block) in [(109, stone), (112 + step, tile)] {
+                    let pos = BlockPos::new(x + step, y, z + by_z).unwrap();
+                    assert!(game.simulation.world.set_block(pos, block));
+                }
+            }
+        }
+        // The lowest row begins at the player's edge, so any underside is in the way.
+        let place = [f64::from(x) + 0.35, 110.0, f64::from(z) + 0.5];
+        let player = game.player(&client);
+        player.body.position = place;
+        player.arriving = true;
+        player.allowance = MAX_ALLOWANCE;
+        for _ in 0..3 {
+            game.simulation.step();
+        }
+        let player = game.player(&client);
+        assert!(!player.arriving);
+        assert_eq!(player.body.position, place);
     }
 
     #[test]

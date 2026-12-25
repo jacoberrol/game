@@ -1075,11 +1075,12 @@ pub mod tests {
         assert_eq!(terrain.next_patch().unwrap().len(), 2);
     }
 
-    /// Seven walls without slopes around the corner of a chunk with slopes: beside it, along its
+    /// Seven walls without slopes and with rounded edges around the corner of a chunk with slopes: beside it, along its
     /// edges and at its corner, below and above it. After every single change, so that no later one can make up for a
     /// chunk that was not built again.
     #[test]
     fn walls_next_to_a_chunk_with_slopes_are_built_again_when_those_change() {
+        const WALL: u16 = 2;
         let position = Vec3::splat(1000.0);
         for is_above in [false, true] {
             let corner = IVec3::new(31 * 32, 64, 31 * 32);
@@ -1095,7 +1096,7 @@ pub mod tests {
             {
                 let offset = IVec3::new(x, y, z);
                 if offset.max_element() >= 0 {
-                    place(&mut terrain, offset, 1);
+                    place(&mut terrain, offset, WALL);
                 }
             }
             let mut drawn = HashMap::new();
@@ -1107,7 +1108,7 @@ pub mod tests {
                 let block = if random(4) < 0.4 {
                     0
                 } else if is_wall {
-                    1
+                    WALL
                 } else {
                     8
                 };

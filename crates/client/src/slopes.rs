@@ -164,6 +164,11 @@ impl Builder<'_> {
         Slope::new(|there| self.role(pos + IVec3::from(there))).unwrap_or(Slope::WHOLE)
     }
 
+    /// Whether a slope hangs into this empty place.
+    pub fn is_below_slope(&self, pos: IVec3) -> bool {
+        self.cell(pos) == Cell::Air && self.slope(pos + IVec3::Y).thickness().is_some()
+    }
+
     /// Whether the blocks in front of a side hide all of it.
     pub fn is_covered(&self, pos: IVec3, normal: IVec3) -> bool {
         let front = pos + normal;
@@ -210,8 +215,8 @@ impl Builder<'_> {
         }
         match self.cell(front) {
             Cell::Air => {
-                let above = front + IVec3::Y;
-                hangs(above) || self.slope(pos) != Slope::WHOLE && self.is_opaque(above)
+                self.is_below_slope(front)
+                    || self.slope(pos) != Slope::WHOLE && self.is_opaque(front + IVec3::Y)
             }
             _ if self.is_opaque(front) => hangs(pos),
             _ => {
