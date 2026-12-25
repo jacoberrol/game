@@ -1,7 +1,6 @@
 //! Generated network protocol code.
 
 use std::fmt;
-use std::net::IpAddr;
 
 include!(concat!(env!("OUT_DIR"), "/game.rs"));
 
@@ -33,15 +32,6 @@ impl fmt::Debug for Welcome {
         f.debug_struct("Welcome")
             .field("player_id", &self.player_id)
             .finish_non_exhaustive()
-    }
-}
-
-/// Whether an address belongs to a private network, such as that of a home. The internet does not
-/// reach it, but everyone on that network does.
-pub fn is_private(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => address.is_private(),
-        IpAddr::V6(address) => address.is_unique_local(),
     }
 }
 

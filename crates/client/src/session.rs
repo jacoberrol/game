@@ -270,7 +270,7 @@ impl Session {
                     Problem::NoServer(details) => (
                         format!("No game server answers at {}", self.url),
                         vec![
-                            "Start one with: cargo serve".to_owned(),
+                            "Start one with: cargo serve --no-login".to_owned(),
                             "Or join another one with: cargo play --server <url>".to_owned(),
                             format!("({details})"),
                         ],
@@ -1325,7 +1325,7 @@ mod tests {
 
         let lines = (session.message(Instant::now()).unwrap().lines).join("\n");
         for part in [
-            "cargo serve",
+            "cargo serve --no-login",
             "--server <url>",
             "403",
             "Trying again in 1 s",

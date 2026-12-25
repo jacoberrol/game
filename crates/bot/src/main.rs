@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
+use game_core::address::is_this_computer;
 use game_core::position::BlockPos;
 use game_proto::{
     ClientMessage, Hello, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, ServerMessage, Welcome,
@@ -20,6 +21,7 @@ use prost::Message as _;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
@@ -245,6 +247,11 @@ async fn connect(
     invite_code: String,
     report: &mut Report,
 ) -> Result<(Connection, Welcome), Box<dyn Error + Send + Sync>> {
+    let uri: Uri = url.parse()?;
+    let is_safe = uri.scheme_str() == Some("wss") || uri.host().is_some_and(is_this_computer);
+    if !invite_code.is_empty() && !is_safe {
+        return Err("an invite code needs wss://".into());
+    }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_SERVER_MESSAGE_SIZE));

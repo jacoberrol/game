@@ -4,10 +4,10 @@
 //! window gets [`Event`]s from a queue and never waits for the network.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use game_core::address::{is_near, is_this_computer};
 use game_core::building::{self, BlockRules};
 use game_core::catalog::ItemNumbers;
 use game_core::chunk::Chunk;
@@ -20,7 +20,7 @@ use game_draw::{Column, in_world};
 use game_proto::{
     BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS,
     MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, ServerMessage, StorageClosed,
-    StorageContents, Vector, Welcome, client_message, is_private, server_message,
+    StorageContents, Vector, Welcome, client_message, server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -173,22 +173,10 @@ pub fn check_url(text: &str) -> Result<String, String> {
     if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none_or(str::is_empty) {
         return Err("it must look like ws://127.0.0.1:7000/play".to_owned());
     }
-    let is_allowed = |address: IpAddr| address.is_loopback() || is_private(address);
-    if uri.scheme_str() == Some("ws") && !is_local(&uri) && !address(&uri).is_some_and(is_allowed) {
+    if uri.scheme_str() == Some("ws") && !uri.host().is_some_and(is_near) {
         return Err("others could read along. Use wss:// instead of ws://".to_owned());
     }
     Ok(text.to_owned())
-}
-
-/// The address in `uri`, if it is not a name.
-fn address(uri: &Uri) -> Option<IpAddr> {
-    let host = uri.host()?;
-    host.trim_matches(['[', ']']).parse().ok()
-}
-
-/// Whether what is sent to `uri` stays on this computer.
-fn is_local(uri: &Uri) -> bool {
-    uri.host() == Some("localhost") || address(uri).is_some_and(|address| address.is_loopback())
 }
 
 /// Starts connecting. The thread ends soon after the returned queue is dropped.
@@ -281,7 +269,8 @@ pub async fn connect(
         Login::Code { code, .. } => (code.as_str(), ""),
     };
     let uri: Uri = url.parse().unwrap_or_default();
-    if !matches!(login, Login::None) && uri.scheme_str() != Some("wss") && !is_local(&uri) {
+    let is_safe = uri.scheme_str() == Some("wss") || uri.host().is_some_and(is_this_computer);
+    if !matches!(login, Login::None) && !is_safe {
         return Err(Problem::Refused(
             "others could read your login on the way. Use wss:// instead of ws://".to_owned(),
         ));

@@ -9,15 +9,20 @@ mod server;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use common::{Player, frame};
 use game_proto::server_message::Message as Received;
 use game_proto::{Hello, PROTOCOL_VERSION, Ping, Pong, Welcome, client_message};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use server::{PROGRAM, ServerProcess, refusal_to_start};
 use tempfile::TempDir;
-use tokio::time::{Instant, timeout};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, timeout};
 
 const VERSION_4: &str = include_str!("worlds/version-4.sql");
 
@@ -48,7 +53,15 @@ async fn join(
     invite_code: &str,
     token: &str,
 ) -> Result<(Player, Welcome), Refused> {
-    let mut player = server.connect().await;
+    say_hello(server.connect().await, name, invite_code, token).await
+}
+
+async fn say_hello(
+    mut player: Player,
+    name: &str,
+    invite_code: &str,
+    token: &str,
+) -> Result<(Player, Welcome), Refused> {
     let hello = Hello {
         protocol_version: PROTOCOL_VERSION,
         name: name.to_owned(),
@@ -64,7 +77,11 @@ async fn join(
 }
 
 async fn refusal(server: &ServerProcess, name: &str, code: &str, token: &str) -> Refused {
-    join(server, name, code, token).await.err().unwrap()
+    let began = Instant::now();
+    let refused = join(server, name, code, token).await.err().unwrap();
+    // Whatever is wrong, so that nobody can try many.
+    assert!(began.elapsed() >= Duration::from_secs(1), "{refused:?}");
+    refused
 }
 
 async fn answers_pings(player: &mut Player) {
@@ -115,7 +132,6 @@ async fn players_join_with_codes_and_tokens() {
     let taken_back = &new_code(world, &[]);
     assert!(invite(world, &["revoke", "3"]).status.success());
     let own_name = &cid.0.to_uppercase();
-    let began = Instant::now();
     let failures = async {
         let (none, token, unknown, back, own, old_name) = tokio::join!(
             refusal(&server, cid.0, "", ""),
@@ -133,7 +149,6 @@ async fn players_join_with_codes_and_tokens() {
         assert_eq!(wrong_code.0, 1008);
     };
     tokio::join!(failures, answers_pings(&mut playing));
-    assert!(began.elapsed() >= Duration::from_secs(1));
     answers_pings(&mut playing).await;
 
     // Ann played before there were logins, and gets everything back. Then she loses her token.
@@ -172,6 +187,76 @@ async fn players_join_with_codes_and_tokens() {
         assert_eq!(secret.len(), 52);
         assert!(!contains(secret));
     }
+}
+
+/// Opens a connection and says nothing. Ends when the server closes it.
+async fn idle(address: String) {
+    // On a Mac, only 128 connections can wait to be accepted.
+    let mut stream = loop {
+        match TcpStream::connect(&address).await {
+            Ok(stream) => break stream,
+            Err(_) => sleep(Duration::from_millis(5)).await,
+        }
+    };
+    let _ = stream.read(&mut [0]).await;
+}
+
+#[tokio::test]
+async fn connections_that_never_join_keep_nobody_out() {
+    let folder = TempDir::new().unwrap();
+    let world = &folder.path().join("world.db");
+    let log = File::create(folder.path().join("log")).unwrap();
+    let server = start(world, &log);
+
+    // A login that waits for the disk goes on, although so many newer connections come.
+    let code = &new_code(world, &[]);
+    let mut other = Connection::open(world).unwrap();
+    let writing = other.transaction_with_behavior(TransactionBehavior::Immediate);
+    let flood = async {
+        // The login waits for the file by then, or the test would show nothing.
+        sleep(Duration::from_millis(200)).await;
+        let mut idles = JoinSet::new();
+        for _ in 0..150 {
+            idles.spawn(idle(server.address.clone()));
+        }
+        // The first of them had to go too.
+        for _ in 0..20 {
+            idles.join_next().await.unwrap().unwrap();
+        }
+        writing.unwrap().rollback().unwrap();
+        idles
+    };
+    let (joined, idles) = tokio::join!(join(&server, "Ann", code, ""), flood);
+    let (mut old, welcome) = joined.unwrap();
+    drop(idles);
+
+    let mut idles = JoinSet::new();
+    let closed = Arc::new(AtomicU32::new(0));
+    for _ in 0..200 {
+        let (address, closed) = (server.address.clone(), closed.clone());
+        idles.spawn(async move {
+            loop {
+                idle(address.clone()).await;
+                closed.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+    while closed.load(Ordering::Relaxed) < 200 {
+        sleep(Duration::from_millis(1)).await;
+    }
+    // Not at the moment when many of them open again.
+    sleep(Duration::from_millis(100)).await;
+    let began = Instant::now();
+    let connected = server.connect().await;
+    // As if the player was far away.
+    sleep(Duration::from_millis(100)).await;
+    let joined = say_hello(connected, "Ann", "", &welcome.token).await;
+    let (mut new, _) = joined.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(1));
+    // Whoever has joined has no place that somebody could take, and still gets the reason.
+    let reason = old.receive().await.unwrap_err().1;
+    assert!(reason.contains("another connection"), "{reason}");
+    answers_pings(&mut new).await;
 }
 
 #[test]

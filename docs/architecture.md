@@ -397,9 +397,16 @@ cargo play --server <url>                          # join from then on
 - **A name belongs to one account.** A code for a new player gives no name that has an account or
   anything in the world, whether in upper or lower case. A code for an existing name replaces its
   token, and whoever plays with the old one is disconnected.
+- A new name has only letters, digits, spaces, `-`, `_`, `'` and `.`, so that nothing in it is invisible.
+  Names from before stay as they are.
 - **Failures** are all answered after a second, with one text for all bad codes and one for all bad
   tokens. After 20 wrong codes in a minute, from everyone together, no code is tried until the minute
-  is over. Tokens still work then. At most 64 connections can be joining at a time; more have to wait.
+  is over. Tokens still work then.
+- **At most 128 connections can be joining.** One more closes the oldest of them, but only
+  after 0.25 s, which is enough for the client to say hello. So neither idle connections nor ones that
+  are opened again and again keep players out. A login that is being
+  checked is never cut off. Wrong codes count as soon as they are tried, also if the connection is
+  closed before the answer.
 - Everything about a login is decided before the simulation hears of the player, so a failed one never
   disturbs anyone who is playing.
 - **The client keeps the token** in `game-client/logins` in the folder where the system keeps the data of

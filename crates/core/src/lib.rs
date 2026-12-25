@@ -1,5 +1,6 @@
 //! Game rules shared by the client and server. This crate does no I/O.
 
+pub mod address;
 pub mod block;
 pub mod building;
 pub mod catalog;
@@ -7,6 +8,7 @@ pub mod chunk;
 pub mod clock;
 pub mod inventory;
 pub mod movement;
+pub mod name;
 pub mod position;
 pub mod random;
 pub mod slope;

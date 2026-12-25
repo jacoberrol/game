@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use game_proto::is_private;
+use game_core::address::is_private;
 use game_server::{ClockOptions, Config, Logins, SavingError, WorldFile};
 use tokio::net::TcpListener;
 

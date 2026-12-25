@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use game_core::name;
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -62,6 +63,7 @@ enum Failure {
     TooManyCodes,
     TakenName,
     OtherName,
+    UnclearName,
     Broken(Error),
 }
 
@@ -185,6 +187,11 @@ impl Logins {
                         "this invite code is only for the name that its owner chose. Join with that --name",
                     );
                 }
+                Failure::UnclearName => {
+                    return broken_rule(
+                        "a new name has only letters, digits, spaces and - _ ' . The invite code still works",
+                    );
+                }
                 Failure::WrongToken => (
                     "wrong token".to_owned(),
                     broken_rule(
@@ -249,6 +256,7 @@ impl Logins {
             Some(owner) if owner != name => return Err(Failure::OtherName),
             Some(_) => {}
             // Whoever has things in the world is in `players`, also without an account.
+            None if !name::is_clear(&name) => return Err(Failure::UnclearName),
             None => {
                 let wanted = name.to_lowercase();
                 if (names(&transaction)?.iter()).any(|known| known.to_lowercase() == wanted) {
@@ -424,12 +432,17 @@ mod tests {
             let refused = redeem(&mut logins, name, &code).unwrap_err();
             assert!(refused.contains("taken"), "{refused}");
         }
+        let refused = redeem(&mut logins, "A\u{200b}nn", &code).unwrap_err();
+        assert!(refused.contains("only letters"), "{refused}");
         redeem(&mut logins, "\u{c9}mile", &code).unwrap();
         let code = logins.invite(None).unwrap();
         assert!(redeem(&mut logins, "\u{e9}mile", &code).is_err());
 
         assert!(logins.invite(Some("ann")).is_err());
-        for (name, account) in [("Ann", 9), ("Ben", 7)] {
+        // Names from before stay valid.
+        let old = "UPDATE players SET name = 'Ann!' WHERE name = 'Ann'";
+        logins.connection.execute(old, []).unwrap();
+        for (name, account) in [("Ann!", 9), ("Ben", 7)] {
             let code = logins.invite(Some(name)).unwrap();
             let refused = redeem(&mut logins, "Cid", &code).unwrap_err();
             assert!(refused.contains("only for the name"), "{refused}");
