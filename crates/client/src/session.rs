@@ -334,6 +334,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message as Frame;
 
     use super::*;
+    use crate::solo::Solo;
     use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
     use prost::Message as _;
 
@@ -579,7 +580,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn people_walk_around_in_a_solo_world() {
-        let url = crate::solo::start(1, ClockOptions::default()).unwrap();
+        let solo = Solo::start(None, None, ClockOptions::default()).unwrap();
+        let url = solo.url.clone();
         // One of the names that they would use.
         let mut session = Session::new(url.clone(), " Fern ".to_owned()).unwrap();
         crate::strollers::start(url, session.position(), " Fern ", 3).unwrap();
@@ -662,8 +664,8 @@ mod tests {
         };
         tokio::spawn(game_server::serve(listener, config));
         let mut online = join(address, "online");
-        let url = crate::solo::start(SEED, ClockOptions::default()).unwrap();
-        let mut solo = Session::new(url, "solo".to_owned()).unwrap();
+        let world = Solo::start(None, Some(SEED), ClockOptions::default()).unwrap();
+        let mut solo = Session::new(world.url.clone(), "solo".to_owned()).unwrap();
 
         play_until(&mut online, "land", can_walk).await;
         play_until(&mut solo, "land in the solo world", can_walk).await;
@@ -778,7 +780,8 @@ mod tests {
             year_length: None,
             start_date: Some(start_date),
         };
-        let url = crate::solo::start(1, options).unwrap();
+        let solo = Solo::start(None, None, options).unwrap();
+        let url = solo.url.clone();
         let mut session = Session::new(url, "solo".to_owned()).unwrap();
         play_until(&mut session, "the welcome", |session| {
             session.game.is_some()

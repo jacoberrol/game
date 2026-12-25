@@ -4,7 +4,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
 use game_core::chunk::Chunk;
-use game_core::movement::{Input, Player, Settings, SettingsError, SolidBlocks, step};
+use game_core::movement::{Input, Player, Settings, SettingsError, SolidBlocks, raise, step};
 use game_core::position::{BlockPos, ChunkPos};
 use game_core::worldgen::{self, WorldGenerator};
 
@@ -489,4 +489,24 @@ fn settings_out_of_range_are_rejected() {
         Settings::parse(&unknown),
         Err(SettingsError::Syntax(_))
     ));
+}
+
+#[test]
+fn a_player_in_something_solid_is_raised_to_the_first_free_place() {
+    let raised = |player, solid: &dyn Fn(BlockPos) -> bool| raise(&settings(), player, solid);
+
+    let free = standing(5.5, 5.5);
+    assert_eq!(raised(free, &flat), free);
+    // In the ground, and with the head in a block that hangs in the air.
+    assert_eq!(raised(at(5.5, 3.25, 5.5), &flat).position, free.position);
+    let hanging = flat_with(5, GROUND + 1, 5);
+    let above = [5.5, f64::from(GROUND) + 2.0, 5.5];
+    assert_eq!(raised(free, &hanging).position, above);
+    // Only the edge of the player is in the block.
+    let beside = flat_with(6, GROUND, 5);
+    let [_, height, _] = raised(standing(5.8, 5.5), &beside).position;
+    assert_eq!(height, f64::from(GROUND) + 1.0);
+    // Everything is solid up to the top of the world.
+    let top = raised(at(5.5, 3.0, 5.5), &|_| true).position;
+    assert_eq!(top, [5.5, 128.0, 5.5]);
 }

@@ -2,41 +2,115 @@
 
 use std::error::Error;
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
 use std::sync::mpsc::channel;
+use std::thread::JoinHandle;
 
-use game_server::{ClockOptions, Config};
+use game_server::{ClockOptions, Config, SavingError, WorldFile};
+use tokio::sync::oneshot;
 
-/// Starts a world of its own and returns the address to join. It runs until the program ends.
-pub fn start(seed: u64, clock: ClockOptions) -> Result<String, Box<dyn Error>> {
-    // The system chooses a free port.
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|error| format!("cannot start the world: {error}"))?;
-    let address = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
+/// A world of one's own. It stops when this is dropped, but only [`stop`](Self::stop) waits
+/// until it is saved.
+pub struct Solo {
+    /// The address to join.
+    pub url: String,
+    stop: oneshot::Sender<()>,
+    server: JoinHandle<Result<(), SavingError>>,
+}
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let (step_times, steps) = channel();
-    std::thread::Builder::new()
-        .name("solo server".to_owned())
-        .spawn(move || {
-            runtime.block_on(async {
-                let listener = tokio::net::TcpListener::from_std(listener)
-                    .expect("the listener can be used by the runtime");
-                let config = Config {
-                    seed,
-                    clock,
-                    step_times: Some(step_times),
-                    ..Config::default()
-                };
-                game_server::serve(listener, config).await
-            })
-        })?;
-    // The first step shows that the world runs. If it cannot, for example because a file in
-    // `data/` is invalid, its thread prints the reason and drops the sender.
-    steps
-        .recv()
-        .map_err(|_| "cannot start the world; the reason is above")?;
-    Ok(format!("ws://{address}/play"))
+impl Solo {
+    /// Starts the world in the file `world`, or without one, a new world that is not saved.
+    pub fn start(
+        world: Option<&Path>,
+        seed: Option<u64>,
+        clock: ClockOptions,
+    ) -> Result<Self, Box<dyn Error>> {
+        let world = world.map(|path| WorldFile::open(path, seed)).transpose();
+        let mut config = Config {
+            world: world.map_err(|error| error.to_string())?,
+            clock,
+            ..Config::default()
+        };
+        config.seed = seed.unwrap_or(config.seed);
+        // The system chooses a free port.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("cannot start the world: {error}"))?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (step_times, steps) = channel();
+        config.step_times = Some(step_times);
+        let (stop, stopped) = oneshot::channel();
+        let server = std::thread::Builder::new()
+            .name("solo server".to_owned())
+            .spawn(move || runtime.block_on(serve(listener, config, stopped)))?;
+        // The first step shows that the world runs. If it cannot, for example because a file in
+        // `data/` is invalid, its thread prints the reason and drops the sender.
+        steps
+            .recv()
+            .map_err(|_| "cannot start the world; the reason is above")?;
+        Ok(Self {
+            url: format!("ws://{address}/play"),
+            stop,
+            server,
+        })
+    }
+
+    /// Stops the world and waits until it is saved.
+    pub fn stop(self) -> Result<(), SavingError> {
+        // Fails if it has already stopped, and then its thread knows why.
+        let _ = self.stop.send(());
+        (self.server.join()).unwrap_or_else(|_| {
+            Err("the world stopped before it was closed; the reason is above".into())
+        })
+    }
+}
+
+/// Runs the world until it is stopped. Control-C in the terminal also saves it, and then ends the
+/// whole program.
+async fn serve(
+    listener: TcpListener,
+    config: Config,
+    stopped: oneshot::Receiver<()>,
+) -> Result<(), SavingError> {
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let mut interrupted = false;
+    let stop = async {
+        tokio::select! {
+            _ = stopped => {}
+            Ok(()) = tokio::signal::ctrl_c() => interrupted = true,
+        }
+    };
+    let result = game_server::serve_until(listener, config, stop).await;
+    if interrupted {
+        if let Err(error) = &result {
+            eprintln!("{error}");
+        }
+        // What the system reports for a program that Control-C ended.
+        std::process::exit(130);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_solo_world_with_a_file_is_saved_and_closed_by_a_stop() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let start = |seed| Solo::start(Some(&path), seed, ClockOptions::default());
+
+        let solo = start(Some(3)).unwrap();
+        assert!(WorldFile::open(&path, None).is_err(), "it is in use");
+        solo.stop().unwrap();
+
+        let error = start(Some(4)).err().unwrap().to_string();
+        assert!(error.contains("made with seed 3"), "{error}");
+        start(None).unwrap().stop().unwrap();
+    }
 }

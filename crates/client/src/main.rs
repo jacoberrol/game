@@ -33,9 +33,10 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
-use game_server::{ClockOptions, Config};
+use game_server::ClockOptions;
 
 use crate::session::Session;
+use crate::solo::Solo;
 
 /// The game client. Joins a server and opens a window, unless asked for a screenshot.
 #[derive(Parser)]
@@ -52,9 +53,12 @@ struct Args {
     /// Play alone in a world of your own, without a server
     #[arg(long, conflicts_with = "server")]
     solo: bool,
-    /// Number the solo world is generated from
-    #[arg(long, requires = "solo", default_value_t = Config::default().seed)]
-    seed: u64,
+    /// File that keeps the solo world, made if it does not exist. Without it, nothing is saved
+    #[arg(long, value_name = "FILE", requires = "solo")]
+    world: Option<PathBuf>,
+    /// Number a new solo world is generated from [default: 1]
+    #[arg(long, requires = "solo")]
+    seed: Option<u64>,
     /// Let people walk around in the solo world, up to 20, for testing the graphics
     #[arg(long, value_name = "N", requires = "solo",
         value_parser = clap::value_parser!(u8).range(1..=i64::from(strollers::MAX_COUNT)))]
@@ -92,14 +96,15 @@ fn main() -> ExitCode {
 }
 
 fn play(args: Args) -> Result<(), Box<dyn Error>> {
-    let server = if args.solo {
-        solo::start(args.seed, args.clock)?
+    let solo = if args.solo {
+        Some(Solo::start(args.world.as_deref(), args.seed, args.clock)?)
     } else {
-        args.server
+        None
     };
+    let server = solo.as_ref().map_or(args.server, |solo| solo.url.clone());
     let session = Session::new(server.clone(), args.name.clone())?;
     if let Some(count) = args.people {
         strollers::start(server, session.position(), &args.name, count)?;
     }
-    window::run(session, args.solo)
+    window::run(session, solo)
 }

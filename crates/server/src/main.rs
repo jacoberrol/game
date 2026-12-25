@@ -1,35 +1,55 @@
-use std::error::Error;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Parser;
-use game_server::{ClockOptions, Config};
+use game_server::{ClockOptions, Config, SavingError, WorldFile};
 use tokio::net::TcpListener;
 
-/// The game server.
+/// The game server. Control-C saves the world and stops it.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
     /// Address and port to accept players on
     #[arg(long, default_value = "127.0.0.1:7000")]
     listen: SocketAddr,
-    /// Number the world is generated from
-    #[arg(long, default_value_t = Config::default().seed)]
-    seed: u64,
+    /// File that keeps the world, made if it does not exist
+    #[arg(long, value_name = "FILE", default_value = "world.db")]
+    world: PathBuf,
+    /// Number a new world is generated from [default: 1]
+    #[arg(long)]
+    seed: Option<u64>,
     #[command(flatten)]
     clock: ClockOptions,
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::parse();
+async fn main() -> ExitCode {
+    match run(Args::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), SavingError> {
     let listener = TcpListener::bind(args.listen)
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", args.listen))?;
+    let world = WorldFile::open(&args.world, args.seed)?;
     println!("listening on {}", listener.local_addr()?);
     let config = Config {
-        seed: args.seed,
+        world: Some(world),
         clock: args.clock,
         ..Config::default()
     };
-    game_server::serve(listener, config).await
+    let stop = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("Control-C will not save the last second: {error}");
+            std::future::pending().await
+        }
+    };
+    game_server::serve_until(listener, config, stop).await
 }

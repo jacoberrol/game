@@ -138,8 +138,8 @@ Catalog changes take effect when the server restarts.
 
 - One simulation thread owns all world state in memory and runs 20 ticks a second.
   Network tasks talk to it through queues, so game logic needs no locks.
-- The simulation never waits for the network or for new land. A few other threads generate
-  and encode chunks, and all players share one copy.
+- The simulation never waits for the network, the disk or new land. A few other threads read
+  or generate chunks and encode them, and all players share one copy.
 - If a step runs long, the lost time is skipped, not caught up with a burst of steps.
 - Position updates go out 10 times a second and the client smooths between them.
 - Players receive only nearby chunks and changes. Chunks are sent as columns, closest first,
@@ -155,13 +155,64 @@ Catalog changes take effect when the server restarts.
 
 ## Saving
 
-- The world comes from a seed. Only chunks that changed are stored, compressed.
-- Once a second, everything that changed is written in **one transaction**: blocks,
-  inventories, coin and orders together. A crash loses about a second at most, and can
-  never duplicate items or coin.
-- Coin and item counts are integers. Every coin movement is also written to a ledger.
-- Schema changes are numbered migrations. The server backs up the file before migrating.
-- Litestream copies the database continuously to a private, versioned S3 bucket.
+A world is one SQLite file. `cargo serve` uses `world.db` in the current folder, which git
+ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless it gets
+`--world <file>`. The code is in `crates/server/src/saving.rs`.
+
+- The world comes from a seed. Only chunks that players changed are stored. A new world gets the
+  seed 1 or the one given with `--seed`. An existing world keeps its own, and another `--seed` is
+  an error.
+- Once a second, everything that changed is written in **one transaction**, as it was at the end
+  of one simulation step: blocks and players, and later inventories, coin and orders. A crash
+  loses about a second at most, and can never duplicate items or coin. Control-C and closing a
+  solo game write the rest first.
+- One thread writes, one set of changes at a time. If the disk is slow, the next set waits and
+  has everything that changed until then.
+- If a write fails, for example because the disk is full, the log says `NOT SAVED`. The game goes
+  on, everything unsaved stays in memory, and the server tries again every second. If the last
+  write at a stop fails, the program says so and ends with an error.
+- A column of chunks stays loaded until its changes are written, so what is read from the file is
+  never out of date. Without a file, changed columns stay loaded until the end.
+- Land that cannot be read from the file is not generated again, because that would replace what
+  was built there. The log says why, and until the next start the whole column is one solid block
+  that nobody can change. Whoever joins inside it starts on top of it, and all other land works.
+- Until there is a login, a player is known by name, exactly as written. Players continue where
+  they were, or above it if that place is solid by then. That is decided once the land there is
+  loaded. If someone joins with the name of a player who is playing, the new connection takes
+  over and the old one is closed.
+- Later: coin and item counts are integers, and every coin movement is also written to a ledger.
+  Litestream copies the database continuously to a private, versioned S3 bucket.
+
+### Format
+
+| Table | Holds |
+|---|---|
+| `world` | One row with the seed, as a signed number with the same 64 bits |
+| `items` | The number of each item ID. Numbers never change, and new items get the next ones |
+| `chunks` | Changed chunks by position, counted in chunks, in the compact form of `Chunk::encode` |
+| `players` | Name, position of the feet, and look direction in radians |
+
+`PRAGMA application_id` marks the file as a world of this game, and `PRAGMA user_version` is the
+version of the format, now 1. To change the format, add a step to `MIGRATIONS` and never edit an
+old one. Also add a small world of the new version to `crates/server/tests/worlds`.
+
+An older file is copied to `world.db.v1-backup` before it is migrated, with its old version in the
+name. A backup is never overwritten; the next one ends in `-2`. A file from a newer version is
+refused and not changed.
+
+### Copy or delete a world
+
+Stop the server first. While it runs, or after a crash, `world.db-wal` holds the newest changes and
+`world.db-shm` belongs to it. `world.db.lock` keeps a second server from using the same world. It
+always stays there, holds nothing, and does not block anything once the server has ended.
+
+```
+sqlite3 world.db "VACUUM INTO 'copy.db'"                      # copy, also while the server runs
+rm -f world.db world.db-wal world.db-shm world.db.lock        # delete, only after a stop
+```
+
+Without `sqlite3`, copy `world.db` and, if it exists, `world.db-wal` together after a stop. Never
+delete or move only one of them.
 
 ## Network
 
@@ -183,7 +234,7 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 |---|---|
 | 1003 | Text instead of binary |
 | 1007 | Message cannot be decoded |
-| 1008 | Broken protocol rule, such as a missing hello, a bad name or a version mismatch |
+| 1008 | Broken protocol rule, such as a missing hello, a bad name or a version mismatch. Also when someone else joins with the same name |
 | 1009 | Message too large |
 
 - A player whose connection takes more than 10 seconds to accept one message is disconnected.
@@ -277,7 +328,7 @@ only as a hash.
   The name is above them within 32 blocks, unless solid blocks or leaves hide the head.
 - Without a position update for 5 seconds, the connection counts as lost. The client then
   shows why and joins again after 1, 2, and then every 5 seconds. A player who comes back
-  starts at spawn. If the server refuses the client (close code 1008), it does not try again.
+  continues in the same place. If the server refuses the client (close code 1008), it does not try again.
 - `--screenshot` renders a fixed scene to a PNG without a window or a server, so agents can
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player
@@ -293,7 +344,7 @@ only as a hash.
 of its own and joins it like any other server, so the rules and the land are the same. The
 server listens on 127.0.0.1 only, on a free port that the system chooses, so it does not get in
 the way of another server or another solo game. `--seed` chooses the world. Closing the window
-ends the world, and nothing is saved. If the world cannot start, no window opens and the
+ends the world, and nothing is saved unless `--world <file>` names a [file](#saving) for it. If the world cannot start, no window opens and the
 terminal shows why.
 
 `--people 12` lets that many people stroll around near the player, from 1 to 20. It is only for
@@ -301,7 +352,8 @@ testing the graphics, such as `cargo solo --people 12`. They join over the netwo
 other player, all on one thread of the client. The client tells them where its player is, because
 the server does not show players who are far apart to each other. So people left behind come
 back once the player stops. They see no land: someone who gets nowhere jumps, and then walks
-another way. Someone who is trapped for a minute or loses the connection joins again at spawn.
+another way. Someone who loses the connection joins again in the same place. Someone who is
+trapped for a minute joins again at spawn with a new name, such as "Fern 2".
 
 F switches a flying camera on and off, only in a solo game and only for testing. It exists only
 in the client: the player stands still and the server does not know about it. Detail and
@@ -318,6 +370,7 @@ cargo play --name Ann
 cargo play --name Ben
 ```
 
+The names must differ, because a second player with the same name takes over from the first.
 Both players start at the same place, so walk away and look back to see the other one. More
 players can walk around on their own: `cargo run -p game-bot -- --bots 5 --duration 60`.
 

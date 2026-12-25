@@ -3,6 +3,8 @@
 *.db
 *.db-wal
 *.db-shm
+*.db.lock
+*.db.v*-backup*
 /assets/raw/
 /secrets/
 .env

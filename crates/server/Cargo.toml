@@ -13,8 +13,10 @@ futures-util.workspace = true
 game-core.workspace = true
 game-proto.workspace = true
 prost.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+rusqlite.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio-tungstenite = { workspace = true, features = ["connect"] }

@@ -2,8 +2,8 @@
 //!
 //! Network tasks reach it only through queues, and it never waits for them.
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,10 @@ use game_proto::{
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::clock::{ClockOptions, WorldClock};
-use crate::encode;
+use crate::clock::WorldClock;
+use crate::saving::{self, Changes, PlayerState, Saver, Unsaved};
 use crate::world::{ColumnPos, World};
+use crate::{Config, encode, log};
 
 const ITEMS: &str = include_str!("../../../data/items.toml");
 const RECIPES: &str = include_str!("../../../data/recipes.toml");
@@ -33,6 +34,7 @@ const STEPS_PER_POSITIONS: u64 = TICKS_PER_SECOND as u64 / 10;
 /// Players get the time again every 2 seconds.
 const STEPS_PER_CLOCK: u64 = 2 * TICKS_PER_SECOND as u64;
 const STEPS_PER_UNLOAD: u64 = TICKS_PER_SECOND as u64;
+const STEPS_PER_SAVE: u64 = TICKS_PER_SECOND as u64;
 
 /// How many columns away players get chunks and see each other. The client draws one less.
 const VIEW_REACH: i32 = 9;
@@ -56,27 +58,41 @@ pub struct Join {
     pub name: String,
     /// Encoded messages to the player. The player is gone when it closes.
     pub outbound: mpsc::Sender<Bytes>,
-    /// Gets the queue for the player's inputs once the welcome is sent. Dropping that queue
-    /// means the player left.
-    pub accepted: oneshot::Sender<mpsc::Sender<Input>>,
+    /// Gets its value once the welcome is sent.
+    pub accepted: oneshot::Sender<Accepted>,
 }
 
-/// Runs the game until all senders of `joins` are gone. `step_times` gets the time each step
-/// took.
+/// What connects the network task of a joined player to the simulation.
+pub struct Accepted {
+    /// For the player's inputs. Dropping it means the player left.
+    pub inputs: mpsc::Sender<Input>,
+    /// Gets a value when someone else joins with the same name. Closes when the simulation
+    /// drops the player for another reason.
+    pub replaced: oneshot::Receiver<()>,
+}
+
+/// The built-in catalog.
+///
+/// # Panics
+///
+/// If the files in `data/`, which are built in, are invalid.
+pub fn catalog() -> Catalog {
+    Catalog::parse(ITEMS, RECIPES).expect("the catalog is valid")
+}
+
+/// Runs the game until the sender of `stopping` is gone, and then saves it.
 pub fn run(
-    seed: u64,
-    clock: ClockOptions,
+    mut config: Config,
     joins: Receiver<Join>,
-    step_times: Option<Sender<Duration>>,
-) {
-    let mut simulation = Simulation::new(seed, clock, joins);
+    stopping: &Receiver<()>,
+) -> Result<(), saving::Error> {
+    let step_times = config.step_times.take();
+    let mut simulation = Simulation::new(config, joins);
     let mut last_log: Option<Instant> = None;
     let mut next = Instant::now();
-    loop {
+    while !matches!(stopping.try_recv(), Err(TryRecvError::Disconnected)) {
         let start = Instant::now();
-        if !simulation.step() {
-            return;
-        }
+        simulation.step();
         let took = start.elapsed();
         if let Some(step_times) = &step_times {
             // The receiver may have seen enough.
@@ -87,7 +103,9 @@ pub fn run(
         let now = Instant::now();
         if let Some(late) = now.checked_duration_since(next) {
             if last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                eprintln!("the simulation is {late:.1?} late; the last step took {took:.1?}");
+                log(format!(
+                    "the simulation is {late:.1?} late; the last step took {took:.1?}"
+                ));
                 last_log = Some(now);
             }
             // Skip the lost time instead of catching up with a burst of steps.
@@ -96,6 +114,7 @@ pub fn run(
             thread::sleep(next - now);
         }
     }
+    simulation.stop()
 }
 
 struct Simulation {
@@ -112,6 +131,15 @@ struct Simulation {
     view: Vec<(i32, i32)>,
     /// In the order they joined.
     players: Vec<Player>,
+    /// Everyone who ever joined, by name. Those who are playing are brought up to date before
+    /// each write and when they leave.
+    known: HashMap<String, PlayerState>,
+    /// Names in `known` that differ from the file.
+    unsaved_players: Unsaved<String>,
+    /// `None` if the world has no file.
+    saver: Option<Saver>,
+    /// The first step that may write again.
+    next_save: u64,
     /// The encoded list of all players.
     player_list: Bytes,
     last_id: u32,
@@ -122,11 +150,25 @@ impl Simulation {
     /// # Panics
     ///
     /// If the files in `data/`, which are built in, are invalid.
-    fn new(seed: u64, clock: ClockOptions, joins: Receiver<Join>) -> Self {
-        let catalog = Catalog::parse(ITEMS, RECIPES).expect("the catalog is valid");
-        // Made again at every start until worlds are saved.
-        let mut numbers = ItemNumbers::default();
-        (numbers.extend(&catalog)).expect("the catalog fits the numbers");
+    fn new(config: Config, joins: Receiver<Join>) -> Self {
+        let catalog = catalog();
+        let (seed, numbers, known, readers, saver) = match config.world {
+            Some(file) => {
+                let saver = Saver::start(file.writer);
+                (
+                    file.seed,
+                    file.numbers,
+                    file.players,
+                    file.readers,
+                    Some(saver),
+                )
+            }
+            None => {
+                let mut numbers = ItemNumbers::default();
+                (numbers.extend(&catalog)).expect("the catalog fits the numbers");
+                (config.seed, numbers, HashMap::new(), Vec::new(), None)
+            }
+        };
         let worldgen =
             worldgen::Settings::parse(WORLDGEN, &catalog).expect("the world settings are valid");
         let generator = WorldGenerator::new(seed, &worldgen, &numbers)
@@ -159,37 +201,45 @@ impl Simulation {
             joins,
             movement,
             solid: SolidBlocks::new(&catalog, &numbers),
-            world: World::new(generator),
-            clock: WorldClock::new(clock),
+            world: World::new(generator, readers),
+            clock: WorldClock::new(config.clock),
             welcome,
             spawn,
             view: columns_in_view(),
             players: Vec::new(),
+            known,
+            unsaved_players: Unsaved::default(),
+            saver,
+            next_save: 0,
             player_list: Bytes::new(),
             last_id: 0,
             steps: 0,
         }
     }
 
-    /// Advances the game by one step. Returns false once nobody can join anymore.
-    fn step(&mut self) -> bool {
+    /// Advances the game by one step.
+    fn step(&mut self) {
         self.steps += 1;
         self.world.receive();
 
-        let before = self.players.len();
-        self.players.retain_mut(Player::receive_inputs);
-        let left = self.players.len() < before;
-        let Some(joined) = self.accept_joins() else {
-            return false;
-        };
-        if left || joined {
+        let left: Vec<_> = (self.players)
+            .extract_if(.., |player| !player.receive_inputs())
+            .collect();
+        for player in &left {
+            self.remember(player.name.clone(), player.state());
+        }
+        let joined = self.accept_joins();
+        if !left.is_empty() || joined {
             self.update_player_list();
         }
 
         for player in &mut self.players {
-            player.run_inputs(&self.movement, |pos| {
-                self.solid.is_solid(self.world.block(pos))
-            });
+            let is_solid = |pos| self.solid.is_solid(self.world.block(pos));
+            if player.arriving && player.has_land(&self.movement, &self.world) {
+                player.body = movement::raise(&self.movement, player.body, is_solid);
+                player.arriving = false;
+            }
+            player.run_inputs(&self.movement, is_solid);
         }
 
         if self.steps.is_multiple_of(STEPS_PER_CLOCK) {
@@ -218,42 +268,126 @@ impl Simulation {
             self.world
                 .retain(|column| (centers.iter()).any(|&at| column.is_within(KEEP_REACH, at)));
         }
-        true
+        self.save();
     }
 
-    /// Welcomes new players and returns whether there were any, or `None` once nobody can
-    /// join anymore.
-    fn accept_joins(&mut self) -> Option<bool> {
+    /// Hands over what changed in the last second, unless the last write is still going on.
+    /// Never waits for the disk.
+    fn save(&mut self) {
+        let Some(saver) = &mut self.saver else {
+            return;
+        };
+        if let Some(written) = saver.finished() {
+            self.world.unsaved.finish_writing(written);
+            self.unsaved_players.finish_writing(written);
+        }
+        if saver.is_writing() || self.steps < self.next_save {
+            return;
+        }
+        self.next_save = self.steps + STEPS_PER_SAVE;
+        let changes = self.start_writing();
+        if let Some(saver) = &mut self.saver
+            && !changes.is_empty()
+        {
+            saver.write(changes);
+        }
+    }
+
+    /// Everything that changed since the last write that worked.
+    fn start_writing(&mut self) -> Changes {
+        let playing: Vec<_> = (self.players.iter())
+            .map(|player| (player.name.clone(), player.state()))
+            .collect();
+        for (name, state) in playing {
+            self.remember(name, state);
+        }
+        Changes {
+            chunks: self.world.start_writing(),
+            players: (self.unsaved_players.start_writing())
+                .map(|name| (name.clone(), self.known[name]))
+                .collect(),
+        }
+    }
+
+    fn remember(&mut self, name: String, state: PlayerState) {
+        if self.known.get(&name) != Some(&state) {
+            self.known.insert(name.clone(), state);
+            self.unsaved_players.add(name);
+        }
+    }
+
+    /// Saves the game and closes its file.
+    fn stop(mut self) -> Result<(), saving::Error> {
+        let Some(mut saver) = self.saver.take() else {
+            return Ok(());
+        };
+        let written = saver.wait().is_ok();
+        self.world.unsaved.finish_writing(written);
+        self.unsaved_players.finish_writing(written);
+        // This also tries again what failed.
+        let changes = self.start_writing();
+        if !changes.is_empty() {
+            saver.write(changes);
+        }
+        let result = saver.wait();
+        self.world.close();
+        saver.close();
+        result
+    }
+
+    /// Welcomes new players and returns whether there were any.
+    fn accept_joins(&mut self) -> bool {
         let mut any = false;
-        loop {
-            let join = match self.joins.try_recv() {
-                Ok(join) => join,
-                Err(TryRecvError::Empty) => return Some(any),
-                Err(TryRecvError::Disconnected) => return None,
-            };
+        while let Ok(join) = self.joins.try_recv() {
             let id = self.last_id + 1;
+            let playing = (self.players.iter()).position(|player| player.name == join.name);
+            let state = match playing {
+                Some(index) => Some(self.players[index].state()),
+                None => self.known.get(&join.name).copied(),
+            };
+            let state = state.unwrap_or(PlayerState {
+                position: self.spawn.position,
+                yaw: 0.0,
+                pitch: 0.0,
+            });
             let welcome = server_message::Message::Welcome(Welcome {
                 player_id: id,
+                spawn: Some(vector(state.position)),
                 clock: Some(self.clock.message()),
                 ..self.welcome.clone()
             });
             let (sender, inputs) = mpsc::channel(INPUT_QUEUE);
+            let (replace, replaced) = oneshot::channel();
+            let accepted = Accepted {
+                inputs: sender,
+                replaced,
+            };
             if join.outbound.try_send(encode(welcome)).is_err()
-                || join.accepted.send(sender).is_err()
+                || join.accepted.send(accepted).is_err()
             {
                 // Already gone.
                 continue;
             }
             self.last_id = id;
+            if let Some(index) = playing {
+                // Fails if that connection has just ended.
+                let _ = self.players.remove(index).replace.send(());
+            }
             self.players.push(Player::new(
                 id,
                 join.name,
-                self.spawn,
+                movement::Player {
+                    position: state.position,
+                    ..self.spawn
+                },
+                look(state.yaw, state.pitch),
                 inputs,
                 join.outbound,
+                replace,
             ));
             any = true;
         }
+        any
     }
 
     fn update_player_list(&mut self) {
@@ -300,6 +434,8 @@ struct Player {
     id: u32,
     name: String,
     body: movement::Player,
+    /// The land here was not loaded yet, so it is not known whether the place is free.
+    arriving: bool,
     /// An input that only looks where the player looks.
     look: movement::Input,
     /// From the player's network task.
@@ -312,6 +448,8 @@ struct Player {
     /// Number of the last input that ran or was skipped.
     last_input: u64,
     outbound: mpsc::Sender<Bytes>,
+    /// Tells the network task that someone else has joined with this name.
+    replace: oneshot::Sender<()>,
     needs_player_list: bool,
     /// The next positions tell the time.
     needs_clock: bool,
@@ -324,19 +462,23 @@ impl Player {
         id: u32,
         name: String,
         body: movement::Player,
+        look: movement::Input,
         inputs: mpsc::Receiver<Input>,
         outbound: mpsc::Sender<Bytes>,
+        replace: oneshot::Sender<()>,
     ) -> Self {
         Self {
             id,
             name,
             body,
-            look: movement::Input::default(),
+            arriving: true,
+            look,
             inputs,
             waiting: VecDeque::new(),
             allowance: 0,
             last_input: 0,
             outbound,
+            replace,
             needs_player_list: true,
             // The welcome has it.
             needs_clock: false,
@@ -346,6 +488,24 @@ impl Player {
 
     fn column(&self) -> ColumnPos {
         ColumnPos::at(self.body.position)
+    }
+
+    fn state(&self) -> PlayerState {
+        PlayerState {
+            position: self.body.position,
+            yaw: self.look.yaw,
+            pitch: self.look.pitch,
+        }
+    }
+
+    /// Whether it is known what the player stands in, which can be up to four columns.
+    fn has_land(&self, settings: &movement::Settings, world: &World) -> bool {
+        let [x, y, z] = self.body.position;
+        let side = settings.width() / 2.0;
+        [(-side, -side), (-side, side), (side, -side), (side, side)]
+            .map(|(right, back)| ColumnPos::at([x + right, y, z + back]))
+            .into_iter()
+            .all(|column| world.is_settled(column) || !column.is_in_world())
     }
 
     /// Takes in new inputs. Returns false if the player left.
@@ -387,11 +547,7 @@ impl Player {
                 pitch: input.pitch,
             }
             .limited();
-            self.look = movement::Input {
-                yaw: input.yaw,
-                pitch: input.pitch,
-                ..movement::Input::default()
-            };
+            self.look = look(input.yaw, input.pitch);
             self.body = movement::step(settings, self.body, input, &is_solid);
         }
         while self.waiting.len() > MAX_WAITING_INPUTS {
@@ -463,18 +619,33 @@ fn columns_in_view() -> Vec<(i32, i32)> {
     view
 }
 
+/// An input that only looks somewhere.
+fn look(yaw: f64, pitch: f64) -> movement::Input {
+    movement::Input {
+        yaw,
+        pitch,
+        ..movement::Input::default()
+    }
+}
+
 fn vector([x, y, z]: [f64; 3]) -> Vector {
     Vector { x, y, z }
 }
 
 #[cfg(test)]
 mod tests {
+    use game_core::WORLD_HEIGHT;
+    use game_core::position::BlockPos;
     use game_proto::ServerMessage;
     use game_proto::server_message::Message;
     use prost::Message as _;
+    use rusqlite::Connection;
+    use std::path::Path;
+    use std::sync::mpsc::Sender;
+    use tempfile::TempDir;
 
     use super::*;
-    use crate::OUTBOUND_QUEUE;
+    use crate::{OUTBOUND_QUEUE, WorldFile};
 
     const NORTH_EAST: Input = Input {
         number: 0,
@@ -494,8 +665,10 @@ mod tests {
     /// A player's side of the queues.
     struct Client {
         id: u32,
+        spawn: [f64; 3],
         messages: mpsc::Receiver<Bytes>,
         inputs: mpsc::Sender<Input>,
+        replaced: oneshot::Receiver<()>,
         last_number: u64,
         /// What the server sent so far.
         names: Vec<String>,
@@ -506,14 +679,49 @@ mod tests {
 
     impl Game {
         fn start() -> Self {
+            Self::with(Config::default())
+        }
+
+        /// Starts a game with the world at `path`.
+        fn open(path: &Path) -> Self {
+            Self::with(Config {
+                world: Some(WorldFile::open(path, None).unwrap()),
+                ..Config::default()
+            })
+        }
+
+        fn with(config: Config) -> Self {
             let (joins, new_players) = std::sync::mpsc::channel();
-            let simulation = Simulation::new(1, ClockOptions::default(), new_players);
+            let simulation = Simulation::new(config, new_players);
             Self { simulation, joins }
+        }
+
+        /// Runs steps until something is true.
+        fn wait_until(&mut self, what: &str, mut done: impl FnMut(&mut Simulation) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(&mut self.simulation) {
+                assert!(Instant::now() < deadline, "waited too long for {what}");
+                self.simulation.step();
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn wait_until_saved(&mut self) {
+            self.wait_until("the save", |simulation| {
+                simulation.world.unsaved.iter().next().is_none()
+                    && simulation.unsaved_players.iter().next().is_none()
+            });
+        }
+
+        /// Joins, waits for the land, and leaves again.
+        fn visit(&mut self, name: &str) {
+            let mut client = self.join(name);
+            self.load(&mut client);
         }
 
         fn join(&mut self, name: &str) -> Client {
             let (outbound, mut messages) = mpsc::channel(OUTBOUND_QUEUE);
-            let (accepted, mut inputs) = oneshot::channel();
+            let (accepted, mut accept) = oneshot::channel();
             let join = Join {
                 name: name.to_owned(),
                 outbound,
@@ -525,10 +733,14 @@ mod tests {
             let Some(Message::Welcome(welcome)) = welcome.message else {
                 panic!("expected the welcome first, got {welcome:?}");
             };
+            let Accepted { inputs, replaced } = accept.try_recv().unwrap();
+            let Vector { x, y, z } = welcome.spawn.unwrap();
             Client {
                 id: welcome.player_id,
+                spawn: [x, y, z],
                 messages,
-                inputs: inputs.try_recv().unwrap(),
+                inputs,
+                replaced,
                 last_number: 0,
                 names: Vec::new(),
                 positions: Positions::default(),
@@ -722,7 +934,7 @@ mod tests {
         body.position[1] += 3.0;
         body.on_ground = false;
 
-        (0..40).for_each(|_| assert!(game.simulation.step()));
+        (0..40).for_each(|_| game.simulation.step());
 
         assert_eq!(game.player(&client).body.position, ground);
     }
@@ -733,7 +945,7 @@ mod tests {
         let mut one = game.join("one");
         let mut two = game.join("two");
         let mut update = |game: &mut Game| {
-            (0..STEPS_PER_POSITIONS).for_each(|_| assert!(game.simulation.step()));
+            (0..STEPS_PER_POSITIONS).for_each(|_| game.simulation.step());
             one.read();
             two.read();
             (one.sees(&two), two.sees(&one), one.sees(&one))
@@ -757,7 +969,7 @@ mod tests {
         game.load(&mut other);
         assert_eq!(slow.messages.len(), OUTBOUND_QUEUE);
         other.send(NORTH_EAST);
-        (0..STEPS_PER_POSITIONS).for_each(|_| assert!(game.simulation.step()));
+        (0..STEPS_PER_POSITIONS).for_each(|_| game.simulation.step());
         other.read();
         assert_eq!(other.positions.last_input, 1);
 
@@ -797,7 +1009,302 @@ mod tests {
             game.simulation.step();
         }
         clocks(&mut client);
-        (0..STEPS_PER_POSITIONS).for_each(|_| _ = game.simulation.step());
+        (0..STEPS_PER_POSITIONS).for_each(|_| game.simulation.step());
         assert_eq!(clocks(&mut client), 1);
+    }
+
+    /// A block of the ground at the spawn, in the player's own column.
+    fn ground(game: &Game) -> BlockPos {
+        let [x, y, z] = game.simulation.spawn.position.map(|value| value as i32);
+        BlockPos::new(x, y - 1, z).unwrap()
+    }
+
+    /// The block that a client gets sent, which is what a new player sees.
+    fn sent_block(game: &mut Game, pos: BlockPos) -> u16 {
+        let message = game.simulation.world.message(ColumnPos::at([
+            pos.x().into(),
+            pos.y().into(),
+            pos.z().into(),
+        ]));
+        let message = ServerMessage::decode(message.unwrap()).unwrap();
+        let Some(Message::ChunkColumn(column)) = message.message else {
+            panic!("expected a column, got {message:?}");
+        };
+        let chunk = &column.chunks[pos.chunk().y() as usize];
+        game_core::chunk::Chunk::decode(chunk)
+            .unwrap()
+            .get(pos.local())
+    }
+
+    fn is_unloaded(simulation: &Simulation, pos: BlockPos) -> bool {
+        simulation.world.block(pos).is_none()
+    }
+
+    #[test]
+    fn a_changed_chunk_stays_changed_without_a_file() {
+        let mut game = Game::start();
+        game.visit("Ann");
+        let pos = ground(&game);
+        let far = BlockPos::new(pos.x() as i32 + 64, pos.y() as i32, pos.z() as i32).unwrap();
+        assert!(game.simulation.world.set_block(pos, 7));
+
+        game.wait_until("unloading", |simulation| is_unloaded(simulation, far));
+
+        assert_eq!(game.simulation.world.block(pos), Some(7));
+        assert_eq!(sent_block(&mut game, pos), 7);
+    }
+
+    #[test]
+    fn a_changed_chunk_comes_back_changed_before_and_after_it_is_written() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let pos = ground(&game);
+        let far = BlockPos::new(pos.x() as i32 + 64, pos.y() as i32, pos.z() as i32).unwrap();
+        // Nothing can be written while another program is writing.
+        let mut other = Connection::open(&path).unwrap();
+        game.wait_until("the last write", |simulation| {
+            !simulation.saver.as_ref().unwrap().is_writing()
+        });
+        let block = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+        let block = block.unwrap();
+        assert!(game.simulation.world.set_block(pos, 7));
+        drop(client);
+
+        game.wait_until("unloading", |simulation| is_unloaded(simulation, far));
+        game.visit("Ben");
+        assert_eq!(sent_block(&mut game, pos), 7);
+        // Changed again during the write, which must not be forgotten when that ends.
+        let above = BlockPos::new(pos.x() as i32, pos.y() as i32 + 1, pos.z() as i32).unwrap();
+        assert!(game.simulation.saver.as_ref().unwrap().is_writing());
+        assert!(game.simulation.world.set_block(above, 8));
+
+        block.rollback().unwrap();
+        game.wait_until("unloading after the write", |simulation| {
+            is_unloaded(simulation, pos)
+        });
+        game.visit("Ben");
+        assert_eq!(sent_block(&mut game, pos), 7);
+        assert_eq!(sent_block(&mut game, above), 8);
+    }
+
+    #[test]
+    fn a_column_that_cannot_be_read_is_solid_and_stays_in_the_file() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let game = Game::open(&path);
+        let ground = ground(&game);
+        game.simulation.stop().unwrap();
+        let file = Connection::open(&path).unwrap();
+        let chunk = ground.chunk();
+        let damaged = (chunk.x(), chunk.y(), chunk.z(), b"damaged".to_vec());
+        let sql = "INSERT INTO chunks (x, y, z, blocks) VALUES (?, ?, ?, ?)";
+        file.execute(sql, damaged.clone()).unwrap();
+
+        // The player joins inside the damaged column and gets all land, this column included.
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let column = ColumnPos::at(client.spawn);
+        for y in 0..WORLD_HEIGHT as i32 {
+            let pos = BlockPos::new(ground.x() as i32, y, ground.z() as i32).unwrap();
+            assert_eq!(game.simulation.world.block(pos), None);
+            assert!(!game.simulation.world.set_block(pos, 7));
+            let sent = sent_block(&mut game, pos);
+            assert!(game.simulation.solid.is_solid(Some(sent)));
+        }
+        let beside = BlockPos::new(ground.x() as i32, 0, ground.z() as i32 - 32).unwrap();
+        assert_ne!(
+            ColumnPos::at([beside.x(), 0, beside.z()].map(f64::from)),
+            column
+        );
+        assert!(game.simulation.world.block(beside).is_some());
+
+        // The player stands on top of it, and can walk off to the land beside it.
+        let top = f64::from(WORLD_HEIGHT);
+        assert_eq!(game.player(&client).body.position[1], top);
+        game.wait_until("the player to land", |_| {
+            let _ = client.inputs.try_send(NORTH_EAST);
+            client.read();
+            let place = client.positions.position.unwrap_or_default();
+            place.y < top - 10.0 && client.positions.on_ground
+        });
+        assert_ne!(game.player(&client).column(), column);
+
+        game.simulation.stop().unwrap();
+        let sql = "SELECT x, y, z, blocks FROM chunks";
+        let row = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+        let rows: Result<Vec<_>, _> =
+            (file.prepare(sql).unwrap().query_map([], row).unwrap()).collect();
+        assert_eq!(rows.unwrap(), [damaged]);
+    }
+
+    #[test]
+    fn a_slow_disk_does_not_delay_the_steps() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        // Stays, so that the land stays loaded.
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        game.wait_until_saved();
+        let mut other = Connection::open(&path).unwrap();
+        let block = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+        let block = block.unwrap();
+        let pos = ground(&game);
+        assert!(game.simulation.world.set_block(pos, 7));
+
+        // A write now takes 5 seconds and then fails.
+        let start = Instant::now();
+        for _ in 0..3 * STEPS_PER_SAVE {
+            game.simulation.step();
+        }
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(game.simulation.saver.as_ref().unwrap().is_writing());
+
+        block.rollback().unwrap();
+        game.wait_until_saved();
+    }
+
+    /// Makes every write of a player fail like a full disk, which comes after the chunks.
+    const FILL_DISK: &str = "CREATE TRIGGER full BEFORE INSERT ON players
+        BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+
+    #[test]
+    fn a_failed_write_saves_nothing_and_is_tried_again_with_everything() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        game.wait_until_saved();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch(FILL_DISK).unwrap();
+        let chunks = || -> u32 {
+            let sql = "SELECT count(*) FROM chunks";
+            other.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+
+        let pos = ground(&game);
+        assert!(game.simulation.world.set_block(pos, 7));
+        game.player(&client).body.position[0] += 1.0;
+        game.wait_until("a failed write", |simulation| {
+            simulation.saver.as_ref().unwrap().failures() > 0
+        });
+        assert_eq!(chunks(), 0);
+        assert!(game.simulation.world.unsaved.iter().eq([&pos.chunk()]));
+
+        other.execute_batch("DROP TRIGGER full").unwrap();
+        game.wait_until_saved();
+        assert_eq!(chunks(), 1);
+    }
+
+    #[test]
+    fn a_stop_saves_everything_or_says_that_it_did_not() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let pos = ground(&game);
+        assert!(game.simulation.world.set_block(pos, 7));
+        game.player(&client).look = look(1.0, 0.5);
+        let left = game.player(&client).state();
+        game.simulation.stop().unwrap();
+        assert!(!folder.path().join("world.db-wal").exists());
+
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        assert_eq!(client.spawn, left.position);
+        assert_eq!(game.player(&client).state(), left);
+        game.load(&mut client);
+        assert_eq!(game.simulation.world.block(pos), Some(7));
+
+        game.wait_until_saved();
+        (Connection::open(&path).unwrap())
+            .execute_batch(FILL_DISK)
+            .unwrap();
+        game.player(&client).body.position[0] += 1.0;
+        let error = game.simulation.stop().unwrap_err().to_string();
+        assert!(error.contains("NOT SAVED"), "{error}");
+        assert!(error.contains("the disk is full"), "{error}");
+    }
+
+    #[test]
+    fn a_returning_player_continues_in_the_same_place_or_above_it() {
+        let folder = TempDir::new().unwrap();
+        let mut game = Game::open(&folder.path().join("world.db"));
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        for _ in 0..40 {
+            client.send(Input {
+                yaw: 1.0,
+                pitch: 0.5,
+                ..NORTH_EAST
+            });
+            game.simulation.step();
+        }
+        for _ in 0..40 {
+            client.send(Input {
+                yaw: 1.0,
+                pitch: 0.5,
+                ..Input::default()
+            });
+            game.simulation.step();
+        }
+        let left = game.player(&client).state();
+        assert_ne!(left.position, client.spawn);
+        assert_eq!((left.yaw, left.pitch), (1.0, 0.5));
+        // Stays near, so that the land stays loaded.
+        let stranger = game.join("ann");
+        assert_eq!(stranger.spawn, game.simulation.spawn.position);
+        drop(client);
+        game.simulation.step();
+        assert_eq!(game.simulation.players.len(), 1);
+
+        let client = game.join("Ann");
+        assert_eq!(client.spawn, left.position);
+        assert_eq!(game.player(&client).state(), left);
+
+        // Someone builds there, and then nobody is near until it is unloaded.
+        let [x, y, z] = left.position.map(|value| value.floor() as i32);
+        let feet = BlockPos::new(x, y, z).unwrap();
+        let solid = game.simulation.world.block(ground(&game)).unwrap();
+        assert!(game.simulation.world.set_block(feet, solid));
+        drop((client, stranger));
+        game.wait_until("unloading", |simulation| is_unloaded(simulation, feet));
+        let mut client = game.join("Ann");
+        assert_eq!(client.spawn, left.position);
+        game.load(&mut client);
+        let [_, height, _] = game.player(&client).body.position;
+        assert_eq!(height, f64::from(y) + 1.0);
+    }
+
+    #[test]
+    fn a_second_connection_takes_over_the_player() {
+        let mut game = Game::start();
+        let mut old = game.join("Ann");
+        let mut other = game.join("Ben");
+        game.load(&mut old);
+        old.send(NORTH_EAST);
+        game.simulation.step();
+        let place = game.player(&old).body.position;
+        assert_ne!(place, old.spawn);
+
+        let mut new = game.join("Ann");
+
+        assert_eq!(new.spawn, place);
+        assert_ne!(new.id, old.id);
+        assert_eq!(old.replaced.try_recv(), Ok(()));
+        assert!(new.replaced.try_recv().is_err());
+        assert_eq!(game.simulation.players.len(), 2);
+        other.read();
+        game.simulation.step();
+        other.read();
+        assert_eq!(other.names, ["Ben", "Ann"]);
+        // What the old connection still sends has no effect.
+        assert!(old.inputs.try_send(NORTH_EAST).is_err());
     }
 }
