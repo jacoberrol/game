@@ -11,6 +11,8 @@ use crate::mesh::{BlockLook, Chance, Looks, Shape};
 use crate::random::Random;
 
 pub struct World {
+    pub catalog: Catalog,
+    pub numbers: ItemNumbers,
     pub movement: Settings,
     pub solid: SolidBlocks,
     pub looks: Looks,
@@ -50,6 +52,8 @@ impl World {
             solid: SolidBlocks::new(&catalog, &numbers),
             looks,
             materials,
+            catalog,
+            numbers,
         })
     }
 }
@@ -157,6 +161,7 @@ pub mod tests {
     pub const ITEMS: &str = include_str!("../../../data/items.toml");
     pub const RECIPES: &str = include_str!("../../../data/recipes.toml");
     pub const MOVEMENT: &str = include_str!("../../../data/movement.toml");
+    pub const BUILDING: &str = include_str!("../../../data/building.toml");
 
     #[test]
     fn everything_in_the_catalog_looks_different() {

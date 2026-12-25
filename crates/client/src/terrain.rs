@@ -14,7 +14,7 @@ use game_core::position::{BlockPos, ChunkPos};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 
-use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh, Shape};
+use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh, REACH, Shape};
 
 const CHUNK: f32 = CHUNK_SIZE as f32;
 /// How far to see sideways, in blocks.
@@ -91,6 +91,8 @@ struct Job {
 struct Meshed {
     detail: u8,
     running: bool,
+    /// A block has changed since the mesh was started.
+    outdated: bool,
 }
 
 /// Keeps the blocks and builds the meshes around the camera, nearest first.
@@ -143,7 +145,40 @@ impl Terrain {
 
     /// Adds the chunks of a column, from the bottom up.
     pub fn insert(&mut self, column: Column, chunks: Vec<Chunk>) {
-        self.columns.insert(column, Arc::new(chunks));
+        let chunks = Arc::new(chunks);
+        let earlier = self.columns.insert(column, chunks.clone());
+        // Meshes can be left from before the column was removed, and its blocks may have changed
+        // since.
+        if earlier.is_none_or(|earlier| earlier != chunks) {
+            for column in around(column) {
+                self.outdate(column);
+            }
+        }
+    }
+
+    /// Changes a block. Does nothing if its column is not here.
+    pub fn set_block(&mut self, pos: BlockPos, block: u16) {
+        let chunk = pos.chunk();
+        let column = IVec2::new(chunk.x() as i32, chunk.z() as i32);
+        let Some(chunks) = self.columns.get_mut(&column) else {
+            return;
+        };
+        // Meshes being built keep the blocks they started with.
+        Arc::make_mut(chunks)[chunk.y() as usize].set(pos.local(), block);
+        let place = IVec2::new(pos.x() as i32, pos.z() as i32);
+        let [low, high] = [-REACH, REACH].map(|reach| (place + reach) >> CHUNK_SIZE.ilog2());
+        for x in low.x..=high.x {
+            for z in low.y..=high.y {
+                self.outdate(IVec2::new(x, z));
+            }
+        }
+    }
+
+    /// Has the mesh of a column built again, if there is one.
+    fn outdate(&mut self, column: Column) {
+        if let Some(meshed) = self.meshed.get_mut(&column) {
+            meshed.outdated = true;
+        }
     }
 
     /// Forgets the blocks of a column. Its mesh stays until it is too far away.
@@ -218,10 +253,8 @@ impl Terrain {
         self.running -= 1;
         // It may be too far away by now.
         if let Some(meshed) = self.meshed.get_mut(&mesh.column) {
-            *meshed = Meshed {
-                detail: mesh.detail,
-                running: false,
-            };
+            meshed.detail = mesh.detail;
+            meshed.running = false;
             self.ready.push_back(mesh);
         }
     }
@@ -238,7 +271,7 @@ impl Terrain {
             }
             let now = meshed.map(|meshed| meshed.detail);
             let detail = detail(distance(column, position), now);
-            if now == Some(detail) {
+            if meshed.is_some_and(|meshed| meshed.detail == detail && !meshed.outdated) {
                 continue;
             }
             let around = around(column);
@@ -252,8 +285,12 @@ impl Terrain {
                     self.held_back = true;
                     return;
                 }
-                let running = true;
-                self.meshed.insert(column, Meshed { detail, running });
+                let meshed = Meshed {
+                    detail,
+                    running: true,
+                    outdated: false,
+                };
+                self.meshed.insert(column, meshed);
                 self.start(Job {
                     column,
                     detail,
@@ -579,6 +616,77 @@ mod tests {
         assert!(terrain.has_land_around(position));
         let (meshes, _) = build(&mut terrain, position);
         assert!(meshes.contains_key(&center));
+    }
+
+    #[test]
+    fn a_changed_block_is_built_again_wherever_it_shows() {
+        let mut terrain = terrain();
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, position);
+        let (before, _) = build(&mut terrain, position);
+
+        // In the middle of a column, and at a corner of it.
+        let column = IVec2::new(31, 31);
+        for (x, z, changed) in [(15, 15, 1), (0, 0, 4)] {
+            let start = column * CHUNK_SIZE as i32;
+            let pos = BlockPos::new(start.x + x, 50, start.y + z).unwrap();
+            terrain.set_block(pos, 1);
+            assert_eq!(terrain.block(pos), Some(1));
+            let (meshes, dropped) = build(&mut terrain, position);
+            assert!(dropped.is_empty());
+            assert_eq!(meshes.len(), changed);
+            assert_ne!(meshes[&column].pieces, before[&column].pieces);
+        }
+        assert!(build(&mut terrain, position).0.is_empty());
+
+        let missing = BlockPos::new(5, 5, 5).unwrap();
+        terrain.set_block(missing, 1);
+        assert_eq!(terrain.block(missing), None);
+    }
+
+    #[test]
+    fn a_change_during_a_build_is_built_after_it() {
+        let mut terrain = terrain();
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, position);
+        terrain.update(position);
+        let column = IVec2::new(31, 31);
+        assert!(terrain.meshed[&column].running);
+        let pos = BlockPos::new(31 * 32 + 15, 40, 31 * 32 + 15).unwrap();
+        terrain.set_block(pos, 1);
+
+        let mut newest = None;
+        while !terrain.is_complete() {
+            terrain.wait();
+            terrain.update(position);
+            let meshes = std::iter::from_fn(|| terrain.next_mesh());
+            newest = meshes
+                .filter(|mesh| mesh.column == column)
+                .last()
+                .or(newest);
+        }
+
+        let mut changed = self::terrain();
+        insert_around(&mut changed, position);
+        changed.set_block(pos, 1);
+        let (meshes, _) = build(&mut changed, position);
+        assert_eq!(newest.unwrap().pieces, meshes[&column].pieces);
+    }
+
+    #[test]
+    fn a_column_that_comes_back_different_is_built_again() {
+        let mut terrain = terrain();
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, position);
+        build(&mut terrain, position);
+
+        let column = IVec2::new(31, 31);
+        terrain.remove(column);
+        let mut chunks = chunks(column);
+        chunks[1].set(LocalPos::new(15, 15, 15).unwrap(), 1);
+        terrain.insert(column, chunks);
+
+        assert!(build(&mut terrain, position).0.contains_key(&column));
     }
 
     #[test]

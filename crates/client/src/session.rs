@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use game_core::building::BlockRules;
+use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
+use game_core::inventory::Inventory;
 use game_core::movement::{Input, Settings, SolidBlocks};
 use game_core::position::BlockPos;
 use glam::{DVec2, DVec3, Vec3};
@@ -28,6 +31,8 @@ pub struct Session {
     clock: Clock,
     /// The current game, or the last one after losing the connection.
     game: Option<Game>,
+    /// Where to look at the start of the first game, until it is taken.
+    first_look: Option<network::Look>,
     /// The player's newest position along x and z.
     position: watch::Sender<Option<DVec2>>,
 }
@@ -49,6 +54,15 @@ pub struct Game {
     pub terrain: Terrain,
     pub movement: Settings,
     solid: SolidBlocks,
+    /// What can be dug and placed, as the server decides it.
+    #[expect(dead_code, reason = "the controls for digging and placing use it")]
+    pub rules: BlockRules,
+    #[expect(dead_code, reason = "the controls for digging and placing use it")]
+    pub catalog: Catalog,
+    #[expect(dead_code, reason = "the controls for digging and placing use it")]
+    pub numbers: ItemNumbers,
+    /// What the player carries, as the server last said.
+    pub inventory: Inventory,
     clock: ServerClock,
     prediction: Prediction,
     others: Players,
@@ -75,6 +89,7 @@ impl Session {
             status: Status::Connecting,
             clock: Clock::new(Instant::now()),
             game: None,
+            first_look: None,
             position: watch::Sender::new(None),
         })
     }
@@ -86,6 +101,12 @@ impl Session {
 
     pub fn game_mut(&mut self) -> Option<&mut Game> {
         self.game.as_mut()
+    }
+
+    /// Where the player looked when leaving, once after joining for the first time. After losing
+    /// the connection, the player keeps looking where they do.
+    pub fn take_first_look(&mut self) -> Option<network::Look> {
+        self.first_look.take()
     }
 
     /// Takes in what arrived. Returns the colors of the blocks if a new game started.
@@ -127,6 +148,9 @@ impl Session {
     fn handle(&mut self, event: Event) -> Option<Vec<Material>> {
         match event {
             Event::Joined(joined) => {
+                if self.game.is_none() {
+                    self.first_look = Some(joined.look);
+                }
                 let (game, materials) = Game::new(*joined);
                 self.game = Some(game);
                 self.status = Status::Playing;
@@ -216,6 +240,10 @@ impl Game {
             terrain: Terrain::new(world.looks, VIEW_DISTANCE),
             movement: world.movement,
             solid: world.solid,
+            rules: joined.rules,
+            catalog: world.catalog,
+            numbers: world.numbers,
+            inventory: joined.inventory,
             clock: joined.clock,
             prediction: Prediction::new(joined.spawn, Instant::now()),
             others: Players::default(),
@@ -236,6 +264,12 @@ impl Game {
                     self.terrain.remove(column);
                 }
             }
+            Event::ChangedBlocks(blocks) => {
+                for (pos, block) in blocks {
+                    self.terrain.set_block(pos, block);
+                }
+            }
+            Event::Inventory(inventory) => self.inventory = inventory,
             // Handled by the session.
             Event::Positions(_) | Event::Joined(_) | Event::Disconnected { .. } => {}
         }
@@ -272,6 +306,7 @@ impl Game {
             jump: input.jump,
             yaw: input.yaw,
             pitch: input.pitch,
+            action: None,
         });
     }
 
@@ -323,7 +358,8 @@ mod tests {
     use game_core::WORLD_HEIGHT;
     use game_core::chunk::Chunk;
     use game_proto::{
-        ChunkColumn, PlayerList, Pong, Positions, ServerMessage, Welcome, server_message,
+        BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
+        ServerMessage, Welcome, server_message,
     };
     use game_server::{ClockOptions, Config};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -335,7 +371,7 @@ mod tests {
 
     use super::*;
     use crate::solo::Solo;
-    use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
+    use crate::world::tests::{BUILDING, ITEMS, MOVEMENT, RECIPES};
     use prost::Message as _;
 
     const CLOCK: &str = include_str!("../../../data/clock.toml");
@@ -871,6 +907,10 @@ mod tests {
             items: ITEMS.to_owned(),
             recipes: RECIPES.to_owned(),
             movement: MOVEMENT.to_owned(),
+            building: BUILDING.to_owned(),
+            item_numbers: [(1, "thing".to_owned())].into(),
+            yaw: 1.0,
+            pitch: 0.5,
             ..Default::default()
         })
     }
@@ -931,6 +971,49 @@ mod tests {
             others: vec![Default::default(); others],
             ..Default::default()
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changed_blocks_and_the_inventory_arrive_in_the_game() {
+        let block = |x, block| ChangedBlock {
+            position: Some(BlockPosition { x, y: 2, z: 3 }),
+            block,
+        };
+        let changed = server_message::Message::ChangedBlocks(ChangedBlocks {
+            blocks: vec![block(1, 1), block(2, 1), block(1, 0)],
+        });
+        let inventory = |count| {
+            server_message::Message::Inventory(game_proto::Inventory {
+                items: [(1, count)].into(),
+            })
+        };
+        let messages = [land(), vec![inventory(5), changed, inventory(6)]].concat();
+        let (address, _) = start_fake_server(messages, None).await;
+        let mut session = join(address, "builder");
+
+        let count = |session: &Session| {
+            let inventory = session.game.as_ref().map(|game| &game.inventory);
+            inventory.map_or(0, |inventory| inventory.count("thing"))
+        };
+        play_until(&mut session, "the inventory", |session| count(session) == 6).await;
+
+        let terrain = &session.game.as_ref().unwrap().terrain;
+        let at = |x| terrain.block(BlockPos::new(x, 2, 3).unwrap());
+        assert_eq!([at(1), at(2), at(3)], [Some(0), Some(1), Some(0)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_look_is_the_saved_one_and_is_given_once() {
+        let mut session = join(start_fake_server(vec![], None).await.0, "looker");
+        assert_eq!(session.take_first_look(), None);
+        play_until(&mut session, "the welcome", |session| {
+            session.game.is_some()
+        })
+        .await;
+
+        let look = session.take_first_look().unwrap();
+        assert_eq!((look.yaw, look.pitch), (1.0, 0.5));
+        assert_eq!(session.take_first_look(), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

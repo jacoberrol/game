@@ -57,7 +57,9 @@ impl Player {
                     Received::PlayerList(_)
                     | Received::Positions(_)
                     | Received::ChunkColumn(_)
-                    | Received::DropColumns(_),
+                    | Received::DropColumns(_)
+                    | Received::ChangedBlocks(_)
+                    | Received::Inventory(_),
                 ) => {}
                 other => return other,
             }

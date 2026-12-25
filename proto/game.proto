@@ -23,6 +23,8 @@ message ServerMessage {
     Positions positions = 4;
     ChunkColumn chunk_column = 5;
     DropColumns drop_columns = 6;
+    ChangedBlocks changed_blocks = 7;
+    Inventory inventory = 8;
   }
 }
 
@@ -39,14 +41,20 @@ message Welcome {
   uint32 player_id = 1;
   // Where the player's feet are.
   Vector spawn = 2;
-  // The text of the server's items.toml, recipes.toml and movement.toml.
+  // The text of the server's items.toml, recipes.toml, movement.toml and building.toml.
   string items = 3;
   string recipes = 4;
   string movement = 5;
+  string building = 8;
   // The item ID for each block number used in chunks. 0 is air and not listed.
   map<uint32, string> item_numbers = 6;
   // The date and time when this was sent.
   Clock clock = 7;
+  // What the player carries.
+  Inventory inventory = 9;
+  // Where the player looked when leaving, in radians, as in Input.
+  double yaw = 10;
+  double pitch = 11;
 }
 
 // A moment in the world, and how fast time moves on from there.
@@ -82,6 +90,27 @@ message Input {
   // In radians. Yaw grows to the right and is 0 along negative z. Pitch grows upward.
   double yaw = 5;
   double pitch = 6;
+  // What the player does before moving, at the block that the server finds in this look
+  // direction from its own position of the player. If that is not the block named here, or
+  // the action is not allowed, nothing happens.
+  oneof action {
+    // Digs the block looked at. It is gone after enough inputs in a row that dig it.
+    BlockPosition dig = 7;
+    Place place = 8;
+  }
+}
+
+message Place {
+  // The number of an item that the player carries.
+  uint32 item = 1;
+  // The empty place in front of the side looked at.
+  BlockPosition position = 2;
+}
+
+message BlockPosition {
+  int32 x = 1;
+  int32 y = 2;
+  int32 z = 3;
 }
 
 // Everyone on the server, including the receiver. Sent when someone joins or leaves.
@@ -96,7 +125,8 @@ message ListedPlayer {
 
 // Sent 10 times a second. Some are left out when the connection is slow.
 message Positions {
-  // The last input that was run or skipped, or 0 before the first.
+  // The last input that was run or skipped, or 0 before the first. Everything it changed for
+  // the receiver was sent before this.
   uint64 last_input = 1;
   // The receiver's own state after that input, exactly as the server has it.
   Vector position = 2;
@@ -136,6 +166,24 @@ message DropColumns {
 message ColumnPosition {
   int32 x = 1;
   int32 z = 2;
+}
+
+// Blocks that are different now, in columns that the receiver has. The server sends at most
+// MAX_CHANGED_BLOCKS of game-proto at once.
+message ChangedBlocks {
+  repeated ChangedBlock blocks = 1;
+}
+
+message ChangedBlock {
+  BlockPosition position = 1;
+  // As in chunks. 0 is air.
+  uint32 block = 2;
+}
+
+// Everything that the receiver carries. Sent after each change.
+message Inventory {
+  // How many of each item there are, by item number. None is 0.
+  map<uint32, uint32> items = 1;
 }
 
 message Ping {

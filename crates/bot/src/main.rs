@@ -274,7 +274,7 @@ async fn play(
                         return Err(format!("told to drop column {x}, {z} without having it").into());
                     }
                 },
-                Message::PlayerList(_) => {}
+                Message::PlayerList(_) | Message::ChangedBlocks(_) | Message::Inventory(_) => {}
                 Message::Welcome(_) => return Err("welcomed twice".into()),
             },
             () = sleep_until(deadline.unwrap_or(end)), if deadline.is_some() => {

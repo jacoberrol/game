@@ -27,6 +27,7 @@ const ITEMS: &str = include_str!("../../../data/items.toml");
 const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
+const BUILDING: &str = include_str!("../../../data/building.toml");
 
 const STEP: Duration = Duration::from_millis(1000 / TICKS_PER_SECOND as u64);
 /// Positions go out 10 times a second.
@@ -195,7 +196,12 @@ impl Simulation {
             item_numbers: (numbers.entries())
                 .map(|(number, id)| (number.into(), id.to_owned()))
                 .collect(),
+            building: BUILDING.to_owned(),
+            // Each player has their own.
             clock: None,
+            inventory: None,
+            yaw: 0.0,
+            pitch: 0.0,
         };
         Self {
             joins,
@@ -354,6 +360,8 @@ impl Simulation {
                 player_id: id,
                 spawn: Some(vector(state.position)),
                 clock: Some(self.clock.message()),
+                yaw: state.yaw,
+                pitch: state.pitch,
                 ..self.welcome.clone()
             });
             let (sender, inputs) = mpsc::channel(INPUT_QUEUE);
@@ -655,6 +663,7 @@ mod tests {
         jump: true,
         yaw: 0.0,
         pitch: 0.0,
+        action: None,
     };
 
     struct Game {
