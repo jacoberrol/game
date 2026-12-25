@@ -158,11 +158,13 @@ docker start "$box" >/dev/null
 wait_until is_booted
 ! on systemctl is-active --quiet game || die "the unchecked version runs"
 if on sudo game-admin release "$(basename "$good")"; then die "an old version met a newer world"; fi
+if on sudo game-admin restore ''; then die "a restore without a name"; fi
 if on sudo game-admin restore "$backup"; then die "a restore ran with the unchecked version"; fi
 ! on systemctl is-active --quiet game || die "the game runs"
 on sudo game-admin undo
 [ "$(version)" = "$good" ] || die "the version from before does not run"
 [ "$(world)" = "$saved" ] || die "the world was not put back"
+! on test -e /var/lib/game/next.db || die "the copy for going back is still there"
 build_something
 [ "$(world)" != "$saved" ] || die "the game does not use the world that was put back"
 
@@ -175,6 +177,9 @@ if on sudo game-admin restore "$backup" >"$work/output" 2>&1; then die "a restor
 cat "$work/output"
 grep -q "Too little space" "$work/output" || die "a restore does not say what is wrong"
 if on sudo game-admin backup; then die "a backup filled the disk"; fi
+process=$(pid)
+if on sudo game-admin release "$(basename "$good")"; then die "a release filled the disk"; fi
+[ "$(pid)" = "$process" ] || die "the game stopped for a release that has no space"
 [ "$(on ls /var/lib/game/backups)" = "$before" ] || die "half a copy is left"
 saved=$(world)
 build_something

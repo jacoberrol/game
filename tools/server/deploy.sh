@@ -3,7 +3,7 @@
 # version is not healthy, the version and the world from before run again.
 set -euo pipefail
 
-if [ $# -ne 1 ]; then
+if [ $# -ne 1 ] || [[ $1 != [!-]* ]]; then
   echo "Usage: tools/server/deploy.sh <ssh host>" >&2
   exit 2
 fi
@@ -23,7 +23,7 @@ COPYFILE_DISABLE=1 tar -cz --no-xattrs -C "$(dirname "$server")" "$(basename "$s
       echo 'Less than 200 MB are free on the server. Nothing was changed' >&2
       exit 1
     fi
-    sudo -n install -d -m 755 $folder &&
+    sudo -n mkdir -m 755 $folder &&
       { sudo -n tar -xz --no-same-owner -C $folder || { sudo -n rm -r $folder; exit 1; }; }"
 
 echo "Starting it. This usually takes less than a minute"

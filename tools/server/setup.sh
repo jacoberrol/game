@@ -3,12 +3,13 @@
 # listen address. See docs/deploy.md.
 set -euo pipefail
 
-if [ $# -ne 2 ] || ! [[ $2 =~ ^[][0-9a-fA-F.:]+:[0-9]+$ ]]; then
+if [ $# -ne 2 ] || [[ $1 != [!-]* ]] || ! [[ $2 =~ ^[][0-9a-fA-F.:]+:[0-9]+$ ]]; then
   echo "Usage: tools/server/setup.sh <ssh host> <listen address>, for example game 0.0.0.0:8000" >&2
   exit 2
 fi
 
-ssh "$1" sudo -n bash -s -- "$2" <<'REMOTE'
+# The quotes are for the shell of the server, because of the brackets in an IPv6 address.
+ssh "$1" sudo -n bash -s -- "'$2'" <<'REMOTE'
 set -euo pipefail
 if [ ! -d /run/systemd/system ]; then
   echo "This server does not run systemd, which starts the game and its backups. Nothing was changed." >&2

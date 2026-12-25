@@ -52,8 +52,9 @@ If the machine stops or restarts while a new version is checked, the game does n
 nobody knows whether that version works. `deploy.sh` and `game-admin` then refuse to do anything else
 and say so.
 
-1. Go back: `ssh game sudo game-admin undo`. The version from before runs again with the world from the
-   backup. If this fails, for example because the disk is full, solve that and repeat it.
+1. Go back with the command that they print, usually `ssh game sudo game-admin undo`. The
+   version from before runs again with the world from the backup. If this fails, the output says why.
+   Solve that and repeat it.
 2. The output says where the world of the interrupted version is kept. Usually nobody played in it.
 3. Deploy again.
 
@@ -75,7 +76,8 @@ A restore replaces the whole world for everyone. The world from before moves to
 `/var/lib/game/replaced`; nothing there is ever deleted, so remove old ones by hand. If the machine
 stops in the middle of a restore, the game does not start again until you repeat the restore.
 
-Backups, restores and deploys refuse to start if less than 100 MB would be left for the game to save.
+Backups and restores refuse to start if less than 100 MB would be left for the game to save. A deploy
+needs space for five copies of the world on top of that, so that going back always works.
 
 **Backups are only on the server itself.** If its disk is lost, so are they. A copy in S3 comes
 later and needs a bucket from Jake's `jacoberrol/infrastructure` repository. Until then, copy one
@@ -93,6 +95,9 @@ ssh game sudo journalctl -u game -n 50          # its last messages
 ssh game ls /opt/game/releases                  # the last versions
 ssh game sudo game-admin release <version>      # go back to one, like a deploy
 ```
+
+A deploy also stops with "The world is missing" if a version is installed but `world.db` is gone.
+Restore a backup then, or look in `/var/lib/game/replaced`.
 
 An older version refuses a world that a newer one has changed to a new format. Then the newer one
 runs again.
