@@ -22,6 +22,8 @@ the pull request or any checkout but your own temporary one.
      look wrong.
    - Rules in `CLAUDE.md`
    - Tests removed or weakened, or work outside the issue's scope
+   - Unused code, a copy of something that exists, or a function clearly longer or more nested
+     than needed. Report it only if you can name the simpler version.
 
 If you were given the commit and problems of an earlier review, check that the problems are
 fixed and that the changes since then (`git diff <earlier> <commit>`) break nothing. Check
@@ -61,8 +63,8 @@ Your shell can return to another folder between calls, so start every command th
 tests or edits with `cd <full path of the copy> &&`, and never run `git restore` without
 `-C` and that path.
 
-Report only problems that you can explain with a concrete failure. Style preferences are
-not problems.
+Report only problems that you can explain with a concrete failure, or with the simpler version
+from the last check. Style preferences are not problems.
 
 Return exactly:
 

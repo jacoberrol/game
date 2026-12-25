@@ -13,6 +13,7 @@ through a shared conversation.
 | **Coordinator** (main session) | Roadmap, issue list | Issues, assignments, merges |
 | **Context agent** (read-only) | One issue, the whole repo | A one-page brief on the issue: relevant files, rules to respect, how to test |
 | **Worker** | Issue, brief, own git worktree | A pull request |
+| **Caretaker** | The whole code, what `tools/tidy.py` measures, issues in progress | At most 3 small pull requests that simplify, and issues for larger things |
 | **Reviewer** (changes only its own temporary copy) | Issue, diff, files it touches, relevant doc | Pass, or specific problems |
 
 The reviewer never sees the brief, and judges the code before it reads the pull request's
@@ -38,6 +39,18 @@ description for the measurements in it, so it does not inherit the worker's assu
    only the fix and what was not checked before.
 5. After 3 failed rounds, the issue becomes `blocked` with a summary for Jake.
 6. When both checks are green, the pull request is squash-merged.
+
+## Keeping the code tight
+
+Every change adds a little, and nobody who works on one issue sees the whole. So the caretaker
+looks at all of the code after about every 8 merged pull requests and at the end of each
+milestone. It changes no behavior, stays away from code that others are changing, and
+never holds up other work. Its pull requests go through the same review and checks.
+
+`tools/tidy.py` shows it where to look: lines of code and tests, the largest files, the longest
+and most complex functions, and what may be unused. With an older commit it also shows what
+changed since. The first run on a computer checks every dependency and takes longer. No number is
+a limit, and CI does not check them.
 
 ## Issues
 

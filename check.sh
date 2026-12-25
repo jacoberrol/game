@@ -38,6 +38,7 @@ start test cargo test --workspace --locked
 start tools tools/test-secret.sh
 start commands tools/test-commands.sh
 start times tools/test-agent-times.sh
+start tidy tools/test-tidy.sh
 start server tools/test-server.sh
 # CI has no graphics card. Naming no package shares the build with the tests above.
 graphics() {
