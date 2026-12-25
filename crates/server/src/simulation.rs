@@ -1645,7 +1645,7 @@ mod tests {
 
     /// The next column arrives later than their own, and a roof goes on in it.
     #[test]
-    fn a_player_who_joins_on_a_roof_stays_there_until_all_of_it_is_loaded() {
+    fn a_player_who_joins_at_a_roof_stays_there_until_all_of_it_is_loaded() {
         let folder = TempDir::new().unwrap();
         let mut game = Game::open(&folder.path().join("world.db"));
         let mut client = game.join("Ann");
@@ -1659,11 +1659,30 @@ mod tests {
         let z = own.z * CHUNK_SIZE as i32 + 16;
         let numbers = game.simulation.numbers.clone();
         let [tile, stone] = ["roof_tile", "stone"].map(|name| numbers.number(name).unwrap());
-        let place = [f64::from(edge) - 0.2, 110.1, f64::from(z) + 0.5];
-        // Without a ceiling, a player could jump up, and with one end on top of it.
-        for ceiling in [AIR, stone] {
+        let on_roof = [f64::from(edge) - 0.2, 110.1, f64::from(z) + 0.5];
+        let with_ceiling = |block| {
             let roof = (0..3).map(|step| (edge + step, 110 + step, tile));
-            for (x, y, block) in roof.chain([(edge - 1, 112, ceiling), (edge, 112, ceiling)]) {
+            let ceiling = [(edge - 1, 112, block), (edge, 112, block)];
+            roof.chain(ceiling).collect::<Vec<_>>()
+        };
+        // Another one goes down to the next column, with the head just below its underside.
+        let above = (0..3).map(|step| (edge + step, 115 - step, tile)).collect();
+        let slope::Role::Slope(thickness) = game.simulation.spaces.role(Some(tile)) else {
+            panic!("roof tiles form no slopes");
+        };
+        let movement = &game.simulation.movement;
+        let under_roof = [
+            f64::from(edge) + 0.05 - movement.width() / 2.0,
+            115.94 - thickness - movement.height(),
+            on_roof[2],
+        ];
+        // Without a ceiling, a player could jump up, and with one end on top of it.
+        for (blocks, place, stands) in [
+            (with_ceiling(AIR), on_roof, true),
+            (with_ceiling(stone), on_roof, true),
+            (above, under_roof, false),
+        ] {
+            for (x, y, block) in blocks {
                 for z in z - 2..=z + 2 {
                     let pos = BlockPos::new(x, y, z).unwrap();
                     assert!(game.simulation.world.set_block(pos, block));
@@ -1678,15 +1697,18 @@ mod tests {
             player.arriving = true;
             player.allowance = MAX_ALLOWANCE;
             player.columns.remove(&next);
-            game.wait_until("the player to stand", |simulation| {
+            game.wait_until("the player to arrive", |simulation| {
                 let player = &simulation.players[0];
                 let away = [0, 1, 2].map(|axis| player.body.position[axis] - place[axis]);
-                assert!(away.iter().all(|away| away.abs() < 1e-6), "{away:?}");
+                let is_there = away.iter().all(|away| away.abs() < 1e-6);
+                assert!(is_there || !stands && !player.arriving, "{away:?}");
                 !player.arriving
             });
+            assert!(game.simulation.world.is_settled(next));
             for _ in 0..5 {
                 game.simulation.step();
-                assert!((game.player(&client).body.position[1] - place[1]).abs() < 1e-6);
+                let away = game.player(&client).body.position[1] - place[1];
+                assert!(away < 1e-6 && (away > -1e-6 || !stands), "{away}");
             }
             client.columns.clear();
             client.read();

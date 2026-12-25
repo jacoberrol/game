@@ -75,8 +75,11 @@ inputs = { ore = 1, coal = 1 }
 - **`door = true`** makes a block that players open and close. Closed, it fills its whole block, and
   open, nothing. It cannot be a storage or a ladder too.
 - **`ladder = true`** makes a block that players climb. It must not be solid.
-- **`slopes = true`**, a part of `block`, makes blocks that become smooth slopes where they are laid
-  as steps. It must be a solid cube that cannot be seen through.
+- **`slopes = { thickness = 0.7, inside = { pattern = "planks" } }`**, a part of `block`, makes blocks
+  that become smooth slopes where they are laid as steps. `thickness` goes from the top straight
+  down to the underside, from 0.1 to 1 block, and `inside` is the look of the underside, with the
+  same parts as `look`. Both looks must be of a cube that cannot be seen through, and the block
+  must be solid.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
   - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick`,
     `glass`, `tiles`, `cloth`, `plates`, `lamp`, `chest`, `door` or `ladder`. `leaves` also makes one soft surface
@@ -364,6 +367,8 @@ only as a hash.
   half a metre.
   Random details depend on the place in the world, never on the chunk or the loading order.
 - The shape of a slope follows only from the blocks up to 2 away, so it is neither saved nor sent.
+  It also has a part in the empty place below, which is still air for everything but movement and
+  looks.
   `slope.rs` in `crates/core` works it out, for movement and for what players point at on both
   sides, and `slopes.rs` in the client draws the same shape with sharp edges. Players are boxes that
   stand on the highest place under them. On a slope, people are drawn a little lower, so that
@@ -422,8 +427,8 @@ only as a hash.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
 - A changed block replaces the old one at once, and all chunks that show it are built again:
-  those within 1 block, and within 4 for leaves, doors and slopes. Threads of their own build them
-  ahead of new land. They appear in the same frame, so there is no hole or seam between them. The
+  those within 1 block, within 2 of a slope that changes, and within 4 for leaves and doors.
+  Threads of their own build them ahead of new land. They appear in the same frame, so there is no hole or seam between them. The
   light of all chunks that the change can reach is part of this.
 - The client finds the block looked at with the same code as the server. It shows how far digging
   is, but only the server changes blocks and items. If the server refuses, digging starts again.

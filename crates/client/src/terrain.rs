@@ -358,7 +358,7 @@ impl Terrain {
                         Some(Shape::Clump | Shape::Door) => pos.clamp(origin, last) == pos,
                         _ => {
                             let away = (pos - place).abs().max_element();
-                            self.looks.role(block) == Role::Slope && away <= slope::REACH
+                            self.looks.role(block).is_slope() && away <= slope::REACH
                         }
                     })
                 })
@@ -392,9 +392,10 @@ impl Terrain {
 
     /// What is cut off the block at a position.
     pub fn slope(&self, pos: BlockPos) -> Slope {
-        Slope::at(pos, |pos| {
+        let slope = Slope::at(pos, |pos| {
             (self.block(pos)).map_or(Role::Solid, |block| self.looks.role(block))
-        })
+        });
+        slope.unwrap_or(Slope::WHOLE)
     }
 
     /// Whether no block hides `to` from `from`. Glass and plants hide nothing, and neither does
@@ -806,6 +807,7 @@ pub mod tests {
             autumn: Chance::default(),
             light: 0,
             role: Role::Solid,
+            inside: 0,
         };
         Terrain::new(Looks(vec![look]), VIEW)
     }
@@ -1074,52 +1076,55 @@ pub mod tests {
     }
 
     /// Seven walls without slopes around the corner of a chunk with slopes: beside it, along its
-    /// edges and at its corner. After every single change, so that no later one can make up for a
+    /// edges and at its corner, below and above it. After every single change, so that no later one can make up for a
     /// chunk that was not built again.
     #[test]
     fn walls_next_to_a_chunk_with_slopes_are_built_again_when_those_change() {
         let position = Vec3::splat(1000.0);
-        let corner = IVec3::new(31 * 32, 64, 31 * 32);
-        let mut terrain = terrain_of_many_kinds();
-        let place = |terrain: &mut Terrain, offset: IVec3, block| {
-            let at = corner + offset;
-            terrain.set_block(BlockPos::new(at.x, at.y, at.z).unwrap(), block);
-        };
-        let range = || -4..4;
-        for (x, y, z) in
-            range().flat_map(|x| range().flat_map(move |y| range().map(move |z| (x, y, z))))
-        {
-            let offset = IVec3::new(x, y, z);
-            if offset.max_element() >= 0 {
-                place(&mut terrain, offset, 1);
-            }
-        }
-        let mut drawn = HashMap::new();
-        draw(&mut terrain, position, &mut drawn);
-        for step in 0..400 {
-            let random = |salt| mesh::hash(IVec3::new(step, 0, 0), salt);
-            let offset = (Vec3::new(random(1), random(2), random(3)) * 6.0 - 4.0).floor();
-            let is_wall = offset.max_element() >= 0.0;
-            let block = if random(4) < 0.4 {
-                0
-            } else if is_wall {
-                1
-            } else {
-                8
+        for is_above in [false, true] {
+            let corner = IVec3::new(31 * 32, 64, 31 * 32);
+            let mut terrain = terrain_of_many_kinds();
+            let place = |terrain: &mut Terrain, offset: IVec3, block| {
+                let up = if is_above { -1 - offset.y } else { offset.y };
+                let at = corner + offset.with_y(up);
+                terrain.set_block(BlockPos::new(at.x, at.y, at.z).unwrap(), block);
             };
-            place(&mut terrain, offset.as_ivec3(), block);
+            let range = || -4..4;
+            for (x, y, z) in
+                range().flat_map(|x| range().flat_map(move |y| range().map(move |z| (x, y, z))))
+            {
+                let offset = IVec3::new(x, y, z);
+                if offset.max_element() >= 0 {
+                    place(&mut terrain, offset, 1);
+                }
+            }
+            let mut drawn = HashMap::new();
             draw(&mut terrain, position, &mut drawn);
-            for index in 0..8 {
-                let origin = corner - (IVec3::new(index, index >> 1, index >> 2) & 1) * 32;
-                let column = column_of(origin);
-                let around = neighborhood(&terrain.columns, column).unwrap();
-                let detail = terrain.meshed[&column].built.unwrap();
-                let expected = build_chunk(&terrain.looks, origin, detail, &around);
-                let pieces = drawn.get(&origin).map_or(&[][..], |(pieces, _)| pieces);
-                assert!(
-                    pieces == expected,
-                    "{origin} after change {step} at {offset}"
-                );
+            for step in 0..400 {
+                let random = |salt| mesh::hash(IVec3::new(step, 0, 0), salt);
+                let offset = (Vec3::new(random(1), random(2), random(3)) * 6.0 - 4.0).floor();
+                let is_wall = offset.max_element() >= 0.0;
+                let block = if random(4) < 0.4 {
+                    0
+                } else if is_wall {
+                    1
+                } else {
+                    8
+                };
+                place(&mut terrain, offset.as_ivec3(), block);
+                draw(&mut terrain, position, &mut drawn);
+                for index in 0..8 {
+                    let origin = corner - (IVec3::new(index, index >> 1, index >> 2) & 1) * 32;
+                    let column = column_of(origin);
+                    let around = neighborhood(&terrain.columns, column).unwrap();
+                    let detail = terrain.meshed[&column].built.unwrap();
+                    let expected = build_chunk(&terrain.looks, origin, detail, &around);
+                    let pieces = drawn.get(&origin).map_or(&[][..], |(pieces, _)| pieces);
+                    assert!(
+                        pieces == expected,
+                        "{origin} after change {step} at {offset}, above: {is_above}"
+                    );
+                }
             }
         }
     }
@@ -1128,8 +1133,8 @@ pub mod tests {
     const OPEN_DOOR: u16 = 7 | 7 << 13;
 
     /// Air, and blocks of many kinds: 1 and 2 are cubes, 3 is leaves, 4 is glass, 5 is a cube that
-    /// shines, 6 a plant that shines a little, 7 a door and
-    /// 8 forms slopes.
+    /// shines, 6 a plant that shines a little, 7 a door and 8
+    /// forms slopes.
     pub fn terrain_of_many_kinds() -> Terrain {
         let look = |shape, rounding| BlockLook {
             shape,
@@ -1143,6 +1148,7 @@ pub mod tests {
             },
             light: 0,
             role: Role::Solid,
+            inside: 0,
         };
         let shining = |shape, light| BlockLook {
             light,
@@ -1158,7 +1164,7 @@ pub mod tests {
             shining(Shape::Plant, 4),
             look(Shape::Door, 0.0),
             BlockLook {
-                role: Role::Slope,
+                role: Role::Slope(0.7),
                 ..look(Shape::Cube, 0.08)
             },
         ];

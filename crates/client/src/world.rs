@@ -17,7 +17,7 @@ pub struct World {
     pub movement: Settings,
     pub spaces: Spaces,
     pub looks: Looks,
-    /// For the same numbers as `looks`.
+    /// For the same numbers as `looks`, and then the undersides of slopes.
     pub materials: Vec<Material>,
 }
 
@@ -61,10 +61,13 @@ impl World {
 }
 
 /// How each block number looks. The first is for numbers without an item ID, and an item
-/// without look data gets a plain look that depends on its ID.
+/// without look data gets a plain look that depends on its ID. After them come the undersides of
+/// slopes.
 fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Looks, Vec<Material>) {
     let unknown = std::iter::once((None, ""));
     let entries = unknown.chain((numbers.entries()).map(|(number, id)| (Some(number), id)));
+    let known = 1 + numbers.entries().count();
+    let mut insides = Vec::new();
     let looks = entries.map(|(number, id)| {
         let block = catalog.item(id).and_then(|item| item.block.as_ref());
         let mut look = block
@@ -76,9 +79,14 @@ fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Looks, V
         let (mut shape, material) = look_of(&look);
         shape.light = catalog.item(id).and_then(|item| item.light).unwrap_or(0);
         shape.role = spaces.role(number);
+        if let Some(slopes) = block.and_then(|block| block.slopes.as_ref()) {
+            shape.inside = (known + insides.len()) as u16;
+            insides.push(look_of(&slopes.inside));
+        }
         (shape, material)
     });
-    let (looks, materials) = looks.unzip();
+    let looks: Vec<_> = looks.collect();
+    let (looks, materials) = looks.into_iter().chain(insides).unzip();
     (Looks(looks), materials)
 }
 
@@ -110,6 +118,7 @@ fn block_look(look: &Look) -> BlockLook {
         autumn: chance(&look.autumn),
         light: 0,
         role: Role::Solid,
+        inside: 0,
     }
 }
 
@@ -171,6 +180,8 @@ pub fn to_linear(Color(channels): Color) -> LinearColor {
 
 #[cfg(test)]
 pub mod tests {
+    use game_core::catalog::Item;
+
     use super::*;
 
     pub const ITEMS: &str = include_str!("../../../data/items.toml");
@@ -187,7 +198,9 @@ pub mod tests {
 
         let (looks, materials) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
 
-        assert_eq!(looks.0.len(), catalog.items().len() + 2);
+        let has_slopes = |item: &&Item| item.block.as_ref().is_some_and(|b| b.slopes.is_some());
+        let undersides = catalog.items().iter().filter(has_slopes).count();
+        assert_eq!(looks.0.len(), catalog.items().len() + 2 + undersides);
         assert_eq!(materials.len(), looks.0.len());
         for (index, material) in materials.iter().enumerate() {
             for other in &materials[..index] {

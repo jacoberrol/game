@@ -15,8 +15,9 @@ struct Input {
     @location(6) edge_2: vec3f,
     @location(7) edge_3: vec3f,
     @location(8) edge_4: vec3f,
-    @location(9) cracks: f32,
-    @location(10) lift: f32,
+    @location(9) edge_5: vec3f,
+    @location(10) cracks: f32,
+    @location(11) lift: f32,
 }
 
 struct VertexOutput {
@@ -33,6 +34,7 @@ struct VertexOutput {
     @location(6) edge_2: vec3f,
     @location(7) edge_3: vec3f,
     @location(8) edge_4: vec3f,
+    @location(9) edge_5: vec3f,
 }
 
 @vertex
@@ -45,17 +47,17 @@ fn vertex(input: Input) -> VertexOutput {
         position.z = nearer.z / nearer.w * position.w;
     }
     return VertexOutput(position, world, input.at, input.normal, input.cracks,
-        input.edge_0, input.edge_1, input.edge_2, input.edge_3, input.edge_4);
+        input.edge_0, input.edge_1, input.edge_2, input.edge_3, input.edge_4, input.edge_5);
 }
 
 @fragment
 fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let pixel = length(fwidth(input.world)) * 0.7;
-    let edges = array(input.edge_0, input.edge_1, input.edge_2, input.edge_3, input.edge_4);
+    let edges = array(input.edge_0, input.edge_1, input.edge_2, input.edge_3, input.edge_4, input.edge_5);
     var edge = 9.0;
     var along = 0.0;
     var long = 1.0;
-    for (var i = 0; i < 5; i++) {
+    for (var i = 0; i < 6; i++) {
         let on_edge = clamp(edges[i].y, 0.0, edges[i].z);
         let away = length(vec2f(edges[i].x, edges[i].y - on_edge));
         if away < edge {
@@ -114,10 +116,10 @@ fn cracks(at: vec3f, normal: vec3f, spread: f32, pixel: f32) -> f32 {
             border = min(border, dot(0.5 * (to + nearest), normalize(between)));
         }
     }
-    // As if a slope were as far from the middle of the block as its sides.
-    let is_slope = normal.y > 0.5 && normal.y < 0.9;
-    let from_center = length(at - 0.5);
-    let from_middle = select(from_center, length(vec2f(from_center, 0.5)), is_slope) - 0.5;
+    // As if a slope, from above or below, were as far from the middle of the block as its sides.
+    let is_slope = abs(normal.y) > 0.5 && abs(normal.y) < 0.9;
+    let from_center = select(at - 0.5, vec3f(at.xz - 0.5, 0.5), is_slope);
+    let from_middle = length(from_center) - 0.5;
     let reached = spread * 0.42 - from_middle + 0.10 * (noise3(at * 4.0 + 9.0) - 0.5);
     let width = 0.042 * smoothstep(0.0, 0.22, reached) * (0.6 + 0.6 * spread);
     return smoothstep(width + 1.6 * pixel, width - 1.6 * pixel, border) * smoothstep(0.0, 0.03, reached);

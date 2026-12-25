@@ -5,7 +5,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use game_core::building::{self, BlockRules};
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
-use game_core::movement::{self, Input, Player, Settings, Space, Spaces};
+use game_core::movement::{self, Flight, Input, Player, Settings, Space, Spaces};
 use game_core::position::BlockPos;
 use game_core::slope::Slope;
 
@@ -17,6 +17,14 @@ const BUILDING: &str = include_str!("../../../data/building.toml");
 const TILE: u16 = 1;
 const STONE: u16 = 2;
 const DOOR: u16 = 3;
+const LADDER: u16 = 4;
+
+/// How thick a roof of the game is, straight down.
+fn thickness() -> f64 {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let block = catalog.item("roof_tile").unwrap().block.clone();
+    block.unwrap().slopes.unwrap().thickness
+}
 
 const HALF_WIDTH: f64 = 0.3;
 const HEIGHT: f64 = 1.8;
@@ -34,7 +42,7 @@ struct World {
 impl World {
     fn new(blocks: impl IntoIterator<Item = ([i32; 3], u16)>) -> Self {
         let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
-        let names = ["roof_tile", "stone_brick", "door"].map(str::to_owned);
+        let names = ["roof_tile", "stone_brick", "door", "ladder"].map(str::to_owned);
         let numbers = ItemNumbers::from_entries((1..).zip(names)).unwrap();
         let building = building::Settings::parse(BUILDING).unwrap();
         Self {
@@ -89,7 +97,10 @@ impl World {
             let pos = BlockPos::new(x.floor() as i32, y, z.floor() as i32)?;
             match self.space(pos) {
                 Space::Solid => Some(f64::from(y) + 1.0),
-                Space::Slope(slope) => Some(f64::from(y) + slope.height(x.fract(), z.fract())),
+                Space::Slope(slope) => {
+                    let [low, high] = slope.between(x.fract(), z.fract());
+                    (low < high).then_some(f64::from(y) + high)
+                }
                 _ => None,
             }
         };
@@ -109,7 +120,8 @@ impl World {
                     match self.space(pos) {
                         Space::Solid => true,
                         Space::Slope(slope) => {
-                            y.fract() < slope.height(x.fract(), z.fract()) - TINY
+                            let [low, high] = slope.between(x.fract(), z.fract());
+                            y.fract() > low + TINY && y.fract() < high - TINY
                         }
                         _ => false,
                     }
@@ -329,7 +341,7 @@ fn the_highest_place_in_any_part_is_found() {
             };
             let heights = steps(x).flat_map(|x| steps(z).map(move |z| slope.height(x, z)));
             let most = heights.fold(0.0, f64::max);
-            let top = slope.top(x, z);
+            let top = slope.reach(x, z).unwrap()[1];
             assert!(
                 top >= most - 1e-9 && top < most + 0.08,
                 "{top} {most} {slope:?} {x:?} {z:?}"
@@ -379,7 +391,7 @@ fn nobody_slides_down_a_slope() {
 
 #[test]
 fn a_roof_can_be_walked_along_and_left_at_the_eaves_and_the_gable() {
-    let mut world = gabled();
+    let world = gabled();
     // Along the slope, at one height.
     let mut player = world.land([41.5, 24.0, 41.0]);
     let height = player.position[1];
@@ -399,15 +411,6 @@ fn a_roof_can_be_walked_along_and_left_at_the_eaves_and_the_gable() {
         player = world.step(player, walk(WEST));
     }
     assert_eq!((player.position[1], player.on_ground), (10.0, true));
-
-    // Under the roof, the upright back of a step is a wall.
-    world.blocks.insert([42, 19, 45], STONE);
-    let mut player = world.land([42.4, 20.0, 45.5]);
-    for _ in 0..20 {
-        player = world.step(player, walk(WEST));
-    }
-    let [x, y, _] = player.position;
-    assert!(x > 41.0 + HALF_WIDTH && y == 20.0, "{player:?}");
 }
 
 #[test]
@@ -535,10 +538,15 @@ fn looks_hit_what_is_left_of_a_block_and_go_on_through_the_rest() {
                 let pos = BlockPos::new(x as i32, y as i32, z as i32)?;
                 let is_solid = match world.space(pos) {
                     Space::Solid => true,
-                    Space::Slope(slope) => y.fract() <= slope.height(x.fract(), z.fract()),
+                    Space::Slope(slope) => {
+                        let [low, high] = slope.between(x.fract(), z.fract());
+                        low < high && (low..=high).contains(&y.fract())
+                    }
                     _ => false,
                 };
-                is_solid.then_some(pos)
+                // What hangs below a block belongs to it.
+                let up = i32::from(world.block(pos) == Some(AIR));
+                is_solid.then(|| BlockPos::new(x as i32, y as i32 + up, z as i32).unwrap())
             };
             let first = (0..5000).find_map(|step| solid_at(f64::from(step) / 1000.0));
             let found = (world.rules).find_target(eye, yaw, pitch, |pos| world.block(pos));
@@ -572,4 +580,280 @@ fn a_new_block_goes_to_the_side_where_the_look_came_in() {
     };
     assert!(!can_place(41, 21));
     assert!(can_place(40, 21));
+}
+
+#[test]
+fn a_roof_is_as_thick_everywhere_and_goes_down_to_what_is_below_it() {
+    let thickness = thickness();
+    let mut random = random(6);
+    for _ in 0..60 {
+        let mut world = random_roof(&mut random);
+        let tiles: Vec<_> = world.blocks.keys().copied().collect();
+        for &[x, y, z] in &tiles {
+            if random() < 0.2 {
+                world.blocks.insert([x, y - 1, z], STONE);
+            }
+        }
+        for [x, y, z] in tiles {
+            let slope = world.slope([x, y, z]);
+            for (by_x, by_z) in [(0.0, 0.0), (0.3, 0.6), (0.5, 0.5), (1.0, 0.2)] {
+                let [low, high] = slope.between(by_x, by_z);
+                assert_eq!(high, slope.height(by_x, by_z));
+                let below = match world.space(BlockPos::new(x, y - 1, z).unwrap()) {
+                    Space::Slope(below) => below.between(by_x, by_z),
+                    Space::Solid => [0.0, 1.0],
+                    _ => [1.0, 1.0],
+                };
+                let is_free = world.block(BlockPos::new(x, y - 1, z).unwrap()) == Some(AIR);
+                let expected = if slope == Slope::WHOLE || !is_free {
+                    high
+                } else {
+                    thickness
+                };
+                let solid = high - low + if is_free { below[1] - below[0] } else { 0.0 };
+                assert!((solid - expected).abs() < 1e-9, "{solid} at {x} {y} {z}");
+                // In one piece.
+                assert!(low == 0.0 || below[0] == below[1], "{low} {below:?}");
+                assert_eq!(below[1], 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn heads_stop_at_the_underside_of_a_roof() {
+    let mut world = gabled();
+    for x in 40..47 {
+        for z in 40..52 {
+            world.blocks.insert([x, 18, z], STONE);
+        }
+    }
+    let edge = |player: Player, side: f64| {
+        let [x, y, _] = player.position;
+        // The underside above the outer edge of the player, which is the lowest there.
+        let outer = x + side * HALF_WIDTH;
+        let surface = 20.0 + (outer - 40.0).min(47.0 - outer);
+        surface - thickness() - (y + HEIGHT)
+    };
+    // On the way out to the eaves, with nothing but a tiny gap.
+    for (yaw, side) in [(WEST, -1.0), (EAST, 1.0)] {
+        let mut player = world.land([43.5, 19.0, 45.5]);
+        for _ in 0..60 {
+            player = world.step(player, walk(yaw));
+        }
+        assert!((0.0..0.01).contains(&edge(player, side)), "{player:?}");
+        // Along the slope and back, nobody sticks to it.
+        let along = world.step(player, walk(SOUTH));
+        assert!((along.position[2] - player.position[2] - WALK_PER_TICK).abs() < 1e-9);
+        let back = world.step(player, walk(-yaw));
+        assert!(((back.position[0] - player.position[0]).abs() - WALK_PER_TICK).abs() < 1e-9);
+        // And up.
+        let jump = Input { jump: true, ..IDLE };
+        let jumped = world.step(player, jump);
+        assert!((0.0..0.01).contains(&edge(jumped, side)), "{jumped:?}");
+    }
+}
+
+#[test]
+fn flying_players_stop_at_the_underside_of_a_roof_and_slide_along_it() {
+    let world = gabled();
+    let fly = |player, yaw, forward| {
+        let flight = Flight {
+            up: 1.0,
+            fast: true,
+        };
+        let input = Input {
+            forward,
+            fly: Some(flight),
+            ..walk(yaw)
+        };
+        world.step(player, input)
+    };
+    // How far the underside is above the western edge of the head, where it is the lowest.
+    let gap = |player: Player| {
+        let [x, y, _] = player.position;
+        x - HALF_WIDTH - 20.0 - thickness() - (y + HEIGHT)
+    };
+    let start = Player {
+        position: [41.5, 16.0, 45.5],
+        velocity: [0.0; 3],
+        on_ground: false,
+    };
+    let below = (0..20).fold(start, |player, _| fly(player, 0.0, 0.0));
+    assert!((0.0..0.01).contains(&gap(below)), "{below:?}");
+    // Along the roof, to its lower side, and up with it.
+    let along = (0..5).fold(below, |player, _| fly(player, SOUTH, 1.0));
+    assert!(along.position[2] > below.position[2] + 1.0, "{along:?}");
+    assert!((0.0..0.01).contains(&gap(along)), "{along:?}");
+    let lower = (0..5).fold(below, |player, _| fly(player, WEST, 1.0));
+    assert!(
+        (lower.position[0] - below.position[0]).abs() < 0.01,
+        "{lower:?}"
+    );
+    let higher = (0..5).fold(below, |player, _| fly(player, EAST, 1.0));
+    assert!(higher.position[1] > below.position[1] + 1.0, "{higher:?}");
+}
+
+#[test]
+fn walks_and_jumps_under_random_roofs_never_enter_them() {
+    let mut random = random(7);
+    for _ in 0..40 {
+        let mut world = random_roof(&mut random);
+        for x in 38..62 {
+            for z in 38..62 {
+                world.blocks.entry([x, 18, z]).or_insert(STONE);
+            }
+        }
+        for _ in 0..10 {
+            let [x, z] = [0, 1].map(|_| (random() * 20.0) as i32 + 40);
+            world.blocks.entry([x, 19, z]).or_insert(STONE);
+        }
+        world
+            .blocks
+            .retain(|&[x, y, z], _| y != 19 || (x, z) != (49, 49));
+        let position = [49.5, 19.0, 49.5];
+        if world.is_inside(position) {
+            continue;
+        }
+        let mut player = world.land(position);
+        let mut input = IDLE;
+        for tick in 0..400 {
+            if tick % 25 == 0 {
+                input = Input {
+                    jump: random() < 0.4,
+                    ..walk(random() * 2.0 * PI)
+                };
+            }
+            let [x, _, z] = player.position;
+            if !(42.0..58.0).contains(&x) || !(42.0..58.0).contains(&z) {
+                input.yaw = (49.0 - x).atan2(z - 49.0);
+            }
+            player = world.step(player, input);
+        }
+    }
+}
+
+/// For example when a ladder or a block on top of the roof is dug.
+#[test]
+fn a_wedge_that_appears_around_a_player_lets_them_out() {
+    let mut world = gabled();
+    let step = |world: &World, player, input| {
+        movement::step(&world.settings, player, input, |pos| world.space(pos))
+    };
+    // In the air, down. The head is in what hangs from the tile.
+    let player = Player {
+        position: [41.5, 19.3, 45.5],
+        velocity: [0.0; 3],
+        on_ground: false,
+    };
+    assert!(world.is_inside(player.position));
+    let hover = Some(Flight::default());
+    for fly in [None, hover] {
+        let out = step(&world, player, Input { fly, ..IDLE });
+        assert!(!world.is_inside(out.position), "{out:?}");
+    }
+
+    // On the ground, to where the roof is higher, but not deeper into it.
+    for x in 38..49 {
+        for z in 38..54 {
+            world.blocks.insert([x, 18, z], STONE);
+        }
+    }
+    // The head is 0.1 blocks too high for the underside.
+    let start = 20.7 + thickness() - 20.0 + 40.0 + HALF_WIDTH;
+    let player = Player {
+        position: [start, 19.0, 45.5],
+        on_ground: true,
+        ..player
+    };
+    assert!(world.is_inside(player.position));
+    for fly in [None, hover] {
+        let go = |yaw| {
+            let input = Input { fly, ..walk(yaw) };
+            (0..20).fold(player, |player, _| step(&world, player, input))
+        };
+        let out = go(EAST);
+        assert!(!world.is_inside(out.position), "{out:?}");
+        let deeper = go(WEST);
+        assert!(deeper.position[0] > start - 0.3, "{deeper:?}");
+    }
+}
+
+#[test]
+fn the_underside_belongs_to_the_block_that_it_hangs_from() {
+    let mut world = gabled();
+    // Up through the empty place below the tile at y = 21, whose west half is filled.
+    let eye = [41.2, 18.5, 45.5];
+    let look = |world: &World| {
+        let target = (world.rules).find_target(eye, 0.0, 1.55, |pos| world.block(pos));
+        target.map(|target| (target.block, target.side))
+    };
+    let tile = BlockPos::new(41, 21, 45).unwrap();
+    let below = BlockPos::new(41, 20, 45).unwrap();
+    assert_eq!(look(&world), Some((tile, Some([0, -1, 0]))));
+
+    // So a block goes into that place, and closes against the tile.
+    let can_place = (world.rules).can_place(
+        &world.settings,
+        STONE,
+        below,
+        [41.5, 17.0, 45.5],
+        &[],
+        |pos| world.block(pos),
+    );
+    assert!(can_place);
+    world.blocks.insert([41, 20, 45], STONE);
+    assert_eq!(world.space(below), Space::Solid);
+    let slope = world.slope([41, 21, 45]);
+    assert_eq!(slope.between(0.7, 0.5), [0.0, slope.height(0.7, 0.5)]);
+    assert_eq!(look(&world), Some((below, Some([0, -1, 0]))));
+}
+
+#[test]
+fn no_roof_block_is_placed_whose_underside_is_in_a_player() {
+    let mut world = gabled();
+    world.blocks.remove(&[41, 21, 45]);
+    let tile = BlockPos::new(41, 21, 45).unwrap();
+    let can_place = |feet: f64, block| {
+        // Someone who stays in the air there.
+        let player = Player {
+            position: [41.5, feet, 45.5],
+            velocity: [0.0; 3],
+            on_ground: false,
+        };
+        let hover = Input {
+            fly: Some(Flight::default()),
+            ..IDLE
+        };
+        let player = world.step(player, hover).position;
+        assert_eq!(player, [41.5, feet, 45.5]);
+        let builder = [44.0, 18.0, 45.5];
+        let block_at = |pos| world.block(pos);
+        (world.rules).can_place(&world.settings, block, tile, builder, &[player], block_at)
+    };
+    // The head is below the block itself, but not below what hangs from it.
+    let below_block = 21.0 - HEIGHT - 0.01;
+    assert!(!can_place(below_block + 1.0, TILE));
+    assert!(!can_place(below_block, TILE));
+    assert!(can_place(below_block, STONE));
+    assert!(can_place(21.2 - thickness() - HEIGHT - 0.01, TILE));
+}
+
+/// The tile goes down to whatever is below it.
+#[test]
+fn nothing_is_placed_that_makes_a_roof_go_down_into_a_player() {
+    let world = gabled();
+    let below = BlockPos::new(41, 20, 45).unwrap();
+    // The head is just under the tile, beside the place below it.
+    let underside = |x: f64| 21.0 + (x - HALF_WIDTH - 41.0) - thickness();
+    let x = 41.0 + HALF_WIDTH + thickness() + (1.0 - thickness()) / 2.0;
+    let player = [x, underside(x) - HEIGHT - 0.01, 45.5];
+    let can_place = |player| {
+        let builder = [44.0, 18.0, 45.5];
+        let block_at = |pos| world.block(pos);
+        (world.rules).can_place(&world.settings, LADDER, below, builder, &[player], block_at)
+    };
+    assert!(!world.is_inside(player));
+    assert_eq!(can_place(player), thickness() == 1.0);
+    assert!(can_place([x, 21.0 - HEIGHT - 0.01, 45.5]));
 }

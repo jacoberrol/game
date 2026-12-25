@@ -174,9 +174,10 @@ fn grown_position(input: Input) -> vec3f {
     let at = at_edges(input.place) * select(1.0 - outer_edges(input.packed), vec4f(1.0), sloped);
     let grow = at * distance(world, view.camera.xyz) * GAP_COVER;
     let along = SIDE_U[side] * (grow.y - grow.x) + SIDE_V[side] * (grow.w - grow.z);
-    // Within its plane, up or down along the slope. The sides below it reach
-    // a little higher, because at a flat angle one could see in between.
-    let away = 2.0 * input.place.w * distance(world, view.camera.xyz) * GAP_COVER;
+    // Within its plane, up or down along the slope. The sides next to it reach
+    // a little further, because at a flat angle one could see in between.
+    let further = select(select(0.0, -2.0, input.place.w > 0.0), 2.0, input.place.w > 0.9);
+    let away = further * distance(world, view.camera.xyz) * GAP_COVER;
     let up = select(away, -dot(along, input.normal.xyz) / input.normal.y, sloped);
     return world + along + vec3f(0.0, up, 0.0);
 }
@@ -262,9 +263,9 @@ fn seen_color(input: VertexOutput) -> vec4f {
     return vec4f(in_air(shining, input.world), color.a);
 }
 
-// Whether this is the top of a block that is cut off.
+// Whether this is the top or the underside of a slope.
 fn is_sloped(side: u32, normal: vec3f) -> bool {
-    return side == UP && abs(normal.y - 0.70711) < 0.01;
+    return (side == UP || side == DOWN) && abs(abs(normal.y) - 0.70711) < 0.01;
 }
 
 fn color_of(input: VertexOutput, number: u32) -> vec3f {
