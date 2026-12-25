@@ -758,7 +758,7 @@ pub fn columns_in_view(position: Vec3, view_distance: f32) -> Vec<Column> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::HashSet;
 
     use super::*;
@@ -1024,7 +1024,7 @@ mod tests {
 
     /// Air, and blocks of many kinds: 1 and 2 are cubes, 3 is leaves, 4 is glass, 5 is a cube that
     /// shines and 6 a plant that shines a little.
-    fn terrain_of_many_kinds() -> Terrain {
+    pub fn terrain_of_many_kinds() -> Terrain {
         let look = |shape, rounding| BlockLook {
             shape,
             rounding,
@@ -1099,7 +1099,7 @@ mod tests {
     }
 
     /// The light in all chunks of a terrain that are drawn, worked out from nothing.
-    fn light_from_nothing(terrain: &Terrain) -> HashMap<IVec3, Vec<Brick>> {
+    pub fn light_from_nothing(terrain: &Terrain) -> HashMap<IVec3, Vec<Brick>> {
         let mut light = HashMap::new();
         for &column in terrain.meshed.keys() {
             let around = neighborhood(&terrain.columns, column).unwrap();

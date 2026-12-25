@@ -379,6 +379,13 @@ const GLOW_PAGE: u32 = GLOW_ROW * GLOW_ROW * GLOW_LAYERS;
 /// view, up to the sky.
 const GLOW_PAGES: usize = 8;
 
+/// Lets tests read back the light on the graphics device.
+const READ_IN_TESTS: (wgpu::BufferUsages, wgpu::TextureUsages) = if cfg!(test) {
+    (wgpu::BufferUsages::COPY_SRC, wgpu::TextureUsages::COPY_SRC)
+} else {
+    (wgpu::BufferUsages::empty(), wgpu::TextureUsages::empty())
+};
+
 /// The light of blocks on the graphics device. New pages are added without touching those before,
 /// so that this never takes long.
 struct GlowMap {
@@ -398,7 +405,7 @@ impl GlowMap {
             index: device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("glow index"),
                 contents: bytemuck::cast_slice(slots.index()),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | READ_IN_TESTS.0,
             }),
             slots,
             pages: Vec::new(),
@@ -468,7 +475,9 @@ fn create_glow_texture(device: &wgpu::Device, [x, y, z]: [u32; 3]) -> wgpu::Text
         sample_count: 1,
         dimension: wgpu::TextureDimension::D3,
         format: wgpu::TextureFormat::Rg8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | READ_IN_TESTS.1,
         view_formats: &[],
     })
 }
@@ -1269,10 +1278,158 @@ fn next_upload(terrain: &mut Terrain) -> Option<Upload> {
 
 #[cfg(test)]
 mod tests {
-    use game_core::catalog::Pattern;
+    use game_core::catalog::{AIR, Pattern};
     use wgpu::naga;
 
     use super::*;
+    use crate::terrain::tests::{light_from_nothing, terrain_of_many_kinds};
+
+    /// Builds and uploads until nothing is left to do.
+    fn upload_all(gpu: &Gpu, scene: &mut Scene, terrain: &mut Terrain, camera: &Camera) {
+        loop {
+            scene.update(gpu, terrain, camera, u64::MAX);
+            if terrain.is_complete() && scene.upload.is_none() {
+                return;
+            }
+            terrain.wait();
+        }
+    }
+
+    /// Fails unless the graphics device has exactly the light of the terrain that is drawn.
+    fn check_light(gpu: &Gpu, scene: &Scene, terrain: &Terrain) {
+        // Rows in a buffer must be this long.
+        const ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let size = PADDED_BRICK as u32;
+        let read = |length: u64, copy: &dyn Fn(&mut wgpu::CommandEncoder, &wgpu::Buffer)| {
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: length,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            copy(&mut encoder, &buffer);
+            gpu.queue.submit([encoder.finish()]);
+            buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+            (gpu.device.poll(wgpu::PollType::wait_indefinitely())).unwrap();
+            buffer.get_mapped_range(..).unwrap().to_vec()
+        };
+        let map = &scene.glow;
+        let index = read(map.index.size(), &|encoder, buffer| {
+            encoder.copy_buffer_to_buffer(&map.index, 0, buffer, 0, map.index.size());
+        });
+        let index: &[u32] = bytemuck::cast_slice(&index);
+        let expected = light_from_nothing(terrain);
+        let expected: Vec<_> = expected.values().flatten().collect();
+        // Nothing else is lit, such as land that is gone.
+        let lit = index.iter().filter(|number| **number > 0).count();
+        assert_eq!(lit, expected.len());
+
+        for brick in expected {
+            // Found in the same way as in `common.wgsl`.
+            let cube = brick.origin / BRICK;
+            let around = cube & (INDEX_WIDTH - 1);
+            let at = (around.z * INDEX_HEIGHT + cube.y) * INDEX_WIDTH + around.x;
+            let slot = index[at as usize].checked_sub(1).expect("it is dark");
+            let (page, slot) = (slot / GLOW_PAGE, slot % GLOW_PAGE);
+            let corner = [slot, slot / GLOW_ROW, slot / GLOW_ROW.pow(2)];
+            let found = read(u64::from(ROW * size * size), &|encoder, buffer| {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        origin: wgpu::Origin3d {
+                            x: corner[0] % GLOW_ROW * size,
+                            y: corner[1] % GLOW_ROW * size,
+                            z: corner[2] * size,
+                        },
+                        ..map.textures[page as usize].as_image_copy()
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(ROW),
+                            rows_per_image: Some(size),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: size,
+                        height: size,
+                        depth_or_array_layers: size,
+                    },
+                );
+            });
+            let rows = found.chunks(ROW as usize);
+            let found: Vec<u8> = rows
+                .flat_map(|row| &row[..2 * size as usize])
+                .copied()
+                .collect();
+            let texels: &[u8] = bytemuck::cast_slice(&brick.texels);
+            assert!(found == texels, "wrong light at {}", brick.origin);
+        }
+    }
+
+    /// Run it with `cargo test -p game-client -- --ignored the_graphics_device_has`.
+    #[test]
+    #[ignore = "needs a graphics device"]
+    fn the_graphics_device_has_the_light_of_all_land_that_is_drawn() {
+        const CUBE: u16 = 1;
+        const LAMP: u16 = 5;
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let gpu = Gpu::open(&instance, None).unwrap();
+        let mut scene = Scene::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut terrain = terrain_of_many_kinds();
+        let mut camera = Camera::new(Vec3::splat(1000.0), 0.0, 0.0);
+        let column = Column::new(31, 31);
+        let corner = IVec3::new(column.x, 0, column.y) * CHUNK_SIZE as i32;
+        let at = |x, y, z| BlockPos::new(corner.x + x, y, corner.z + z).unwrap();
+        // Something to draw in all chunks of the column, so that it has many pieces.
+        for y in 0..4 {
+            terrain.set_block(at(16, 32 * y + 16, 16), CUBE);
+        }
+        // Next to the columns on both sides, too.
+        let lamps = [at(-20, 70, 5), at(2, 70, 5), at(45, 70, 5)];
+        for lamp in lamps {
+            terrain.set_block(lamp, LAMP);
+        }
+
+        // Until only some of the column is there.
+        let is_half = |scene: &Scene| {
+            (scene.upload.as_ref()).is_some_and(|upload| {
+                upload.column == column && !upload.done.is_empty() && !upload.waiting.is_empty()
+            })
+        };
+        while !is_half(&scene) {
+            assert!(!scene.columns.contains_key(&column), "it came as a whole");
+            scene.update(&gpu, &mut terrain, &camera, 1);
+            if !is_half(&scene) && scene.upload.is_none() {
+                terrain.wait();
+            }
+        }
+        // One light goes out and another comes.
+        terrain.set_block(lamps[1], AIR);
+        terrain.set_block(at(20, 40, 20), LAMP);
+        terrain.update(camera.position);
+        terrain.wait();
+        assert!(is_half(&scene));
+        upload_all(&gpu, &mut scene, &mut terrain, &camera);
+        check_light(&gpu, &scene, &terrain);
+
+        // And after it is all there.
+        terrain.set_block(lamps[1], LAMP);
+        upload_all(&gpu, &mut scene, &mut terrain, &camera);
+        check_light(&gpu, &scene, &terrain);
+
+        // Some land is too far away now, and then comes back.
+        let before = scene.columns.len();
+        for x in [130.0, 0.0] {
+            camera.position.x = 1000.0 + x;
+            upload_all(&gpu, &mut scene, &mut terrain, &camera);
+            assert_eq!(scene.columns.len() < before, x > 0.0);
+            check_light(&gpu, &scene, &terrain);
+            assert!(!light_from_nothing(&terrain).is_empty());
+        }
+    }
 
     #[test]
     fn outlines_are_drawn_up_to_where_they_have_faded() {
