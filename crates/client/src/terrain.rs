@@ -885,10 +885,8 @@ mod tests {
         assert_eq!(terrain.block(missing), None);
     }
 
-    /// Changes in quick succession, also of leaves and at corners, end up exactly as if the
-    /// blocks had always been like that.
-    #[test]
-    fn changes_give_the_same_meshes_as_building_everything() {
+    /// Air, and blocks of many kinds: 1 and 2 are cubes, 3 is leaves and 4 is glass.
+    fn terrain_of_many_kinds() -> Terrain {
         let look = |shape, rounding| BlockLook {
             shape,
             rounding,
@@ -900,23 +898,27 @@ mod tests {
                 colors: 3,
             },
         };
-        let terrain = || {
-            let looks = vec![
-                look(Shape::Cube, 0.0),
-                look(Shape::Cube, 0.1),
-                look(Shape::Cube, 0.4),
-                look(Shape::Clump, 0.0),
-                look(Shape::Pane, 0.03),
-            ];
-            let mut terrain = Terrain::new(Looks(looks), VIEW);
-            for column in columns_in_view(Vec3::splat(1000.0), VIEW + 1.5 * CHUNK) {
-                terrain.insert(column, vec![Chunk::default(); 4]);
-            }
-            terrain
-        };
+        let looks = vec![
+            look(Shape::Cube, 0.0),
+            look(Shape::Cube, 0.1),
+            look(Shape::Cube, 0.4),
+            look(Shape::Clump, 0.0),
+            look(Shape::Pane, 0.03),
+        ];
+        let mut terrain = Terrain::new(Looks(looks), VIEW);
+        for column in columns_in_view(Vec3::splat(1000.0), VIEW + 1.5 * CHUNK) {
+            terrain.insert(column, vec![Chunk::default(); 4]);
+        }
+        terrain
+    }
+
+    /// Changes in quick succession, also of leaves and at corners, end up exactly as if the
+    /// blocks had always been like that.
+    #[test]
+    fn changes_give_the_same_meshes_as_building_everything() {
         let position = Vec3::splat(1000.0);
         let corner = IVec3::new(31 * 32, 64, 31 * 32);
-        let mut changed = terrain();
+        let mut changed = terrain_of_many_kinds();
         let mut drawn = HashMap::new();
         let mut blocks = HashMap::new();
         for step in 0..150 {
@@ -938,7 +940,7 @@ mod tests {
             }
 
             draw(&mut changed, position, &mut drawn);
-            let mut at_once = terrain();
+            let mut at_once = terrain_of_many_kinds();
             for (pos, block) in &blocks {
                 at_once.set_block(*pos, *block);
             }
@@ -949,6 +951,71 @@ mod tests {
                 assert!(drawn[origin] == *pieces, "{origin} after {step} changes");
             }
         }
+    }
+
+    /// Leaves bend away from blocks near them, also from those in the next chunk that do not
+    /// touch the chunk of the leaves.
+    #[test]
+    fn a_change_near_leaves_shows_across_the_border_of_a_chunk() {
+        let position = Vec3::splat(1000.0);
+        let border = IVec3::new(31 * 32, 80, 31 * 32 + 16);
+        let at = |offset: IVec3| {
+            let place = border + offset;
+            BlockPos::new(place.x, place.y, place.z).unwrap()
+        };
+        let mut terrain = terrain_of_many_kinds();
+        let mut at_once = terrain_of_many_kinds();
+        for terrain in [&mut terrain, &mut at_once] {
+            for index in 0..27 {
+                terrain.set_block(at(IVec3::new(index % 3, index / 3 % 3, index / 9)), 3);
+            }
+        }
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
+        let before = drawn.clone();
+
+        let change = at(IVec3::new(-2, 1, 1));
+        terrain.set_block(change, 1);
+        draw(&mut terrain, position, &mut drawn);
+
+        at_once.set_block(change, 1);
+        let mut expected = HashMap::new();
+        draw(&mut at_once, position, &mut expected);
+        let leaves = IVec3::new(31, 2, 31) * CHUNK_SIZE as i32;
+        assert!(
+            expected[&leaves] != before[&leaves],
+            "the change does not show"
+        );
+        assert!(drawn == expected);
+    }
+
+    #[test]
+    fn a_change_of_a_column_that_waits_to_be_drawn_loses_nothing() {
+        let mut terrain = terrain();
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        insert_around(&mut terrain, position);
+        let column = IVec2::new(31, 31);
+        let waits = |terrain: &Terrain| terrain.ready.iter().any(|mesh| mesh.column == column);
+        terrain.update(position);
+        while !waits(&terrain) {
+            terrain.wait();
+        }
+        let pos = BlockPos::new(31 * 32 + 15, 40, 31 * 32 + 15).unwrap();
+        terrain.set_block(pos, 1);
+        terrain.update(position);
+        terrain.wait();
+        assert!(waits(&terrain) && !terrain.patches.is_empty());
+
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
+
+        let mut at_once = self::terrain();
+        insert_around(&mut at_once, position);
+        at_once.set_block(pos, 1);
+        let mut expected = HashMap::new();
+        draw(&mut at_once, position, &mut expected);
+        assert_eq!(drawn.len(), expected.len());
+        assert!(drawn == expected);
     }
 
     #[test]
@@ -992,6 +1059,28 @@ mod tests {
         let mut expected = HashMap::new();
         draw(&mut changed, position, &mut expected);
         assert!(drawn == expected);
+    }
+
+    /// Not even for a moment, because a block that is gone would come back.
+    #[test]
+    fn a_mesh_from_before_a_change_is_never_handed_out() {
+        let position = Vec3::new(1000.0, 50.0, 1000.0);
+        let column = IVec2::new(31, 31);
+        let pos = BlockPos::new(31 * 32 + 15, 40, 31 * 32 + 15).unwrap();
+        let mut at_once = terrain();
+        insert_around(&mut at_once, position);
+        at_once.set_block(pos, 1);
+        let (expected, _) = build(&mut at_once, position);
+
+        let mut terrain = terrain();
+        insert_around(&mut terrain, position);
+        terrain.update(position);
+        assert!(terrain.meshed[&column].running);
+        terrain.set_block(pos, 1);
+
+        // This fails if the column comes twice.
+        let (handed_out, _) = build(&mut terrain, position);
+        assert!(handed_out[&column].pieces == expected[&column].pieces);
     }
 
     #[test]

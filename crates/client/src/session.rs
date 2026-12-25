@@ -439,6 +439,7 @@ fn position(pos: BlockPos) -> BlockPosition {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::path::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures_util::{SinkExt, StreamExt};
@@ -449,7 +450,7 @@ mod tests {
         BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
         ServerMessage, Welcome, server_message,
     };
-    use game_server::{ClockOptions, Config};
+    use game_server::{ClockOptions, Config, WorldFile};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -1205,34 +1206,80 @@ mod tests {
         hold(&mut session, ahead, hands, placed).await;
     }
 
+    /// A server that saves the world, and what stops it and waits until it is saved.
+    async fn start_saving_server(world: &Path) -> (SocketAddr, impl AsyncFnOnce()) {
+        let (listener, address) = listen().await;
+        let config = Config {
+            world: Some(WorldFile::open(world, None).unwrap()),
+            ..Config::default()
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async {
+            let stopped = async { drop(stopped.await) };
+            game_server::serve_until(listener, config, stopped).await
+        });
+        (address, async move || {
+            stop.send(()).unwrap();
+            server.await.unwrap().unwrap();
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dig_that_the_server_refuses_starts_again() {
-        let mut session = join(start_server().await, "full");
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("test.world");
+        let (address, stop) = start_saving_server(&world).await;
+        let mut session = join(address, "full");
         play_until(&mut session, "land", can_walk).await;
         Walk::settle(&mut session).await;
+        drop(session);
+        stop().await;
+
+        // From now on, the player has no room for anything.
+        let settings = game_core::building::Settings::parse(BUILDING).unwrap();
+        let file = rusqlite::Connection::open(&world).unwrap();
+        let fill = "INSERT INTO inventories SELECT 'full', min(number), ? FROM items";
+        file.execute(fill, [settings.carry_limit()]).unwrap();
+        file.close().unwrap();
+        let (address, stop) = start_saving_server(&world).await;
+        let mut session = join(address, "full");
+        play_until(&mut session, "land", can_walk).await;
+        Walk::settle(&mut session).await;
+
         let down = Input {
             pitch: -1.5,
             ..Input::default()
         };
-        // This client is wrong: it believes that it has a tool that digs faster. So it expects
-        // the block to be gone before the server does.
-        let game = session.game.as_mut().unwrap();
-        let tool = game.catalog.items().iter().find(|item| item.tool.is_some());
-        let tool = tool.unwrap().id.clone();
-        game.inventory = Inventory::with_items(10, [(tool, 1)]).unwrap();
+        let game = session.game.as_ref().unwrap();
+        assert_eq!(game.inventory.total(), settings.carry_limit());
+        let eye = game.movement.eye(game.prediction.body().position);
+        let target = game.target(eye.into(), down.yaw, down.pitch);
+        let ground = target.unwrap().block;
+        let kind = game.terrain.block(ground);
+        assert!(game.dig_steps(ground).is_some());
 
         let dig = Hands {
             dig: true,
             place: None,
         };
-        let full = |session: &Session| {
-            (session.digging(Instant::now())).is_some_and(|(_, part)| part >= 1.0)
+        let part = |session: &Session| {
+            let digging = session.digging(Instant::now());
+            digging.map_or(0.0, |(block, part)| {
+                assert_eq!(block, ground);
+                part
+            })
         };
-        let again = |session: &Session| {
-            (session.digging(Instant::now())).is_some_and(|(_, part)| part < 0.9)
-        };
-        hold(&mut session, down, dig, full).await;
-        hold(&mut session, down, dig, again).await;
+        // The player holds the button all the time.
+        for _ in 0..3 {
+            hold(&mut session, down, dig, |session| part(session) > 0.8).await;
+            hold(&mut session, down, dig, |session| part(session) < 0.5).await;
+            assert!(session.game.as_ref().unwrap().digging.is_some());
+        }
+        let game = session.game.as_ref().unwrap();
+        assert_eq!(game.terrain.block(ground), kind);
+        assert_eq!(game.inventory.total(), settings.carry_limit());
+        drop(session);
+        stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

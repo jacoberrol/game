@@ -1041,6 +1041,7 @@ dependencies = [
  "png",
  "pollster",
  "prost",
+ "rusqlite",
  "serde",
  "tempfile",
  "tokio",
