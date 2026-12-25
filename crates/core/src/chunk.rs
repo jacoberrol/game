@@ -8,35 +8,136 @@ use crate::catalog::AIR;
 use crate::position::LocalPos;
 
 /// Number of blocks in a chunk.
-const VOLUME: usize = (CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize;
+pub(crate) const VOLUME: usize = (CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) as usize;
 
 /// First byte of the compact form. Change it whenever the format changes.
 const FORMAT_VERSION: u8 = 1;
 
 /// The blocks of one chunk, as numbers from the world's
 /// [`ItemNumbers`](crate::catalog::ItemNumbers).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Chunk {
-    /// Always `VOLUME` long.
-    blocks: Vec<u16>,
+    blocks: Blocks,
+}
+
+/// The fewer kinds of blocks there are, the less memory they take. A palette lists the kinds,
+/// and may still hold some that are gone.
+#[derive(Debug, Clone)]
+enum Blocks {
+    /// All blocks are of one kind.
+    Same(u16),
+    /// For up to 16 kinds: palette positions, two per byte with the first in the low half.
+    Half {
+        palette: Vec<u16>,
+        positions: Vec<u8>,
+    },
+    /// For up to 256 kinds: palette positions.
+    Byte {
+        palette: Vec<u16>,
+        positions: Vec<u8>,
+    },
+    /// For any number of kinds: the block numbers.
+    Full(Vec<u16>),
 }
 
 impl Default for Chunk {
     /// A chunk of air.
     fn default() -> Self {
         Self {
-            blocks: vec![AIR; VOLUME],
+            blocks: Blocks::Same(AIR),
         }
     }
 }
 
+impl PartialEq for Chunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_numbers() == other.to_numbers()
+    }
+}
+
+impl Eq for Chunk {}
+
 impl Chunk {
     pub fn get(&self, pos: LocalPos) -> u16 {
-        self.blocks[pos.index()]
+        let index = pos.index();
+        match &self.blocks {
+            Blocks::Same(block) => *block,
+            Blocks::Half { palette, positions } => {
+                let position = positions[index / 2] >> (index % 2 * 4) & 0xf;
+                palette[usize::from(position)]
+            }
+            Blocks::Byte { palette, positions } => palette[usize::from(positions[index])],
+            Blocks::Full(numbers) => numbers[index],
+        }
     }
 
     pub fn set(&mut self, pos: LocalPos, block: u16) {
-        self.blocks[pos.index()] = block;
+        let index = pos.index();
+        match &mut self.blocks {
+            Blocks::Same(same) if *same == block => return,
+            Blocks::Same(_) => {}
+            Blocks::Half { palette, positions } => {
+                if let Some(position) = position_in(palette, block, 16) {
+                    let shift = index % 2 * 4;
+                    let pair = &mut positions[index / 2];
+                    *pair = *pair & !(0xf << shift) | position << shift;
+                    return;
+                }
+            }
+            Blocks::Byte { palette, positions } => {
+                if let Some(position) = position_in(palette, block, 256) {
+                    positions[index] = position;
+                    return;
+                }
+            }
+            Blocks::Full(numbers) => {
+                numbers[index] = block;
+                return;
+            }
+        }
+        // There is no room for another kind.
+        let mut numbers = self.to_numbers();
+        numbers[index] = block;
+        *self = Self::from_numbers(numbers);
+    }
+
+    /// The numbers of all blocks, in storage order.
+    fn to_numbers(&self) -> Vec<u16> {
+        match &self.blocks {
+            Blocks::Same(block) => vec![*block; VOLUME],
+            Blocks::Half { palette, positions } => (positions.iter())
+                .flat_map(|pair| [pair & 0xf, pair >> 4])
+                .map(|position| palette[usize::from(position)])
+                .collect(),
+            Blocks::Byte { palette, positions } => (positions.iter())
+                .map(|&position| palette[usize::from(position)])
+                .collect(),
+            Blocks::Full(numbers) => numbers.clone(),
+        }
+    }
+
+    /// Stores `VOLUME` block numbers in the smallest way.
+    pub(crate) fn from_numbers(numbers: Vec<u16>) -> Self {
+        let mut palette = Vec::new();
+        let mut positions = Vec::with_capacity(VOLUME);
+        for run in numbers.chunk_by(|a, b| a == b) {
+            let Some(position) = position_in(&mut palette, run[0], 256) else {
+                return Self {
+                    blocks: Blocks::Full(numbers),
+                };
+            };
+            positions.resize(positions.len() + run.len(), position);
+        }
+        let blocks = match palette.len() {
+            1 => Blocks::Same(palette[0]),
+            2..=16 => {
+                let (pairs, _) = positions.as_chunks();
+                let positions = pairs.iter().map(|[a, b]| a | b << 4).collect();
+                Blocks::Half { palette, positions }
+            }
+            _ => Blocks::Byte { palette, positions },
+        };
+        Self { blocks }
     }
 
     /// The compact form, for saving and sending.
@@ -48,7 +149,7 @@ impl Chunk {
         let mut palette = Vec::new();
         let mut positions = HashMap::new();
         let mut runs = Vec::new();
-        for run in self.blocks.chunk_by(|a, b| a == b) {
+        for run in self.to_numbers().chunk_by(|a, b| a == b) {
             let position = *positions.entry(run[0]).or_insert_with(|| {
                 palette.push(run[0]);
                 palette.len() - 1
@@ -102,8 +203,22 @@ impl Chunk {
         if !bytes.is_empty() {
             return Err(DecodeError::TooLarge);
         }
-        Ok(Self { blocks })
+        Ok(Self::from_numbers(blocks))
     }
+}
+
+/// Where `block` is in the palette. Adds it if it is new, or returns `None` if there are
+/// already `limit` kinds, which is at most 256.
+fn position_in(palette: &mut Vec<u16>, block: u16, limit: usize) -> Option<u8> {
+    let position = palette.iter().position(|&kind| kind == block);
+    let position = position.unwrap_or(palette.len());
+    if position == limit {
+        return None;
+    }
+    if position == palette.len() {
+        palette.push(block);
+    }
+    Some(position as u8)
 }
 
 fn write_number(bytes: &mut Vec<u8>, mut number: usize) {
