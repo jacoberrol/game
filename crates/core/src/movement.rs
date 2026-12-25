@@ -95,6 +95,26 @@ impl Settings {
         self.eye_height
     }
 
+    /// Where the eyes of a player at `position` are.
+    pub fn eye(&self, position: [f64; 3]) -> [f64; 3] {
+        let [x, y, z] = position;
+        [x, y + self.eye_height, z]
+    }
+
+    /// Whether any part of a player at `position` is in a block. Touching is not being in.
+    pub fn is_in_block(&self, position: [f64; 3], block: BlockPos) -> bool {
+        let body = Body {
+            settings: self,
+            position,
+            is_solid: |_| false,
+        };
+        let low = [block.x(), block.y(), block.z()].map(f64::from);
+        (0..3).all(|axis| {
+            let (start, end) = body.ends(axis);
+            start < low[axis] + 1.0 && end > low[axis]
+        })
+    }
+
     /// The upward speed that peaks at exactly `jump_height` when moving in ticks.
     ///
     /// A jump rises by `rise`, then by `slowdown` less each tick. Over `ticks` ticks that is

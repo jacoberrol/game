@@ -1,5 +1,5 @@
 use game_core::catalog::{
-    AIR, Catalog, CatalogError, Color, ItemNumbers, ItemNumbersError, Look, Lumps, Pattern,
+    AIR, Catalog, CatalogError, Color, Dig, ItemNumbers, ItemNumbersError, Look, Lumps, Pattern,
     Sprinkle,
 };
 
@@ -182,6 +182,98 @@ fn rejects_looks_that_cannot_be_drawn() {
     ] {
         let error = parse_look(&format!(", look = {{ {look} }}")).unwrap_err();
         assert!(matches!(error, CatalogError::Items(_)), "{look}: {error}");
+    }
+}
+
+fn dig(catalog: &Catalog, id: &str) -> Option<Dig> {
+    catalog.item(id)?.block.as_ref()?.dig.clone()
+}
+
+#[test]
+fn parses_digging_and_tools() {
+    let catalog = Catalog::parse(
+        &items(&[
+            (
+                "rock",
+                "block = { solid = true, dig = { seconds = 600, gives = { mud = 2, pick = 1 } } }",
+            ),
+            ("mud", "block = { solid = true, dig = { seconds = 0.1 } }"),
+            ("base", "block = { solid = true }"),
+            ("pick", "tool = { speed = 1.5 }"),
+        ]),
+        NO_RECIPES,
+    )
+    .unwrap();
+    let rock = dig(&catalog, "rock").unwrap();
+    assert_eq!(rock.seconds, 600.0);
+    assert_eq!((rock.gives["mud"].get(), rock.gives["pick"].get()), (2, 1));
+    assert!(dig(&catalog, "mud").unwrap().gives.is_empty());
+    assert_eq!(dig(&catalog, "base"), None);
+    let speed = |id| catalog.item(id).unwrap().tool.as_ref().map(|t| t.speed);
+    assert_eq!((speed("pick"), speed("mud")), (Some(1.5), None));
+}
+
+#[test]
+fn rejects_impossible_digging_and_tools() {
+    let parse = |extra: &str| Catalog::parse(&items(&[("mud", extra)]), NO_RECIPES).unwrap_err();
+    let parse_dig = |dig| parse(&format!("block = {{ solid = true, dig = {{ {dig} }} }}"));
+    for dig in [
+        "seconds = 0.0",
+        "seconds = -1.0",
+        "seconds = 600.1",
+        "seconds = nan",
+        "seconds = 1.0, gives = { sand = 1 }",
+    ] {
+        let error = parse_dig(dig);
+        assert!(
+            matches!(&error, CatalogError::Dig { item, .. } if item == "mud"),
+            "{dig}: {error}"
+        );
+    }
+    for dig in [
+        "gives = { mud = 1 }",
+        "seconds = 1.0, gives = { mud = 0 }",
+        "seconds = 1.0, gives = { mud = -1 }",
+        "seconds = 1.0, gives = { mud = 1.5 }",
+        "seconds = 1.0, speed = 1.0",
+    ] {
+        assert!(matches!(parse_dig(dig), CatalogError::Items(_)), "{dig}");
+    }
+    for speed in ["0.9", "100.1", "nan", "-inf"] {
+        let error = parse(&format!("tool = {{ speed = {speed} }}"));
+        assert!(
+            matches!(&error, CatalogError::Tool { item } if item == "mud"),
+            "{speed}: {error}"
+        );
+    }
+}
+
+#[test]
+fn deposits_are_the_only_blocks_that_cannot_be_dug() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    for item in catalog.items().iter().filter(|item| item.block.is_some()) {
+        let is_deposit = item.id.ends_with("_deposit");
+        assert_eq!(dig(&catalog, &item.id).is_none(), is_deposit, "{}", item.id);
+    }
+}
+
+/// Otherwise placing and digging would create or lose items.
+#[test]
+fn blocks_that_players_can_get_give_themselves() {
+    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let crafted = catalog.recipes().iter().map(|r| r.output.item.clone());
+    let dug = (catalog.items().iter())
+        .filter_map(|item| dig(&catalog, &item.id))
+        .flat_map(|dig| dig.gives.into_keys());
+    for id in crafted.chain(dug) {
+        if let Some(dig) = dig(&catalog, &id) {
+            let gives: Vec<_> = dig
+                .gives
+                .iter()
+                .map(|(i, n)| (i.as_str(), n.get()))
+                .collect();
+            assert_eq!(gives, [(id.as_str(), 1)]);
+        }
     }
 }
 

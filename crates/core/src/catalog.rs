@@ -25,7 +25,19 @@ pub struct Item {
     pub block: Option<Block>,
     /// Light level the item gives off.
     pub light: Option<u8>,
+    pub tool: Option<Tool>,
 }
+
+/// Behavior of an item that makes digging faster for whoever carries it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tool {
+    /// How many times as fast as by hand, from 1 to 100.
+    pub speed: f64,
+}
+
+/// How many of each item, by item ID.
+pub type ItemCounts = BTreeMap<String, NonZeroU32>;
 
 /// Behavior of an item that can be placed in the world.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -33,8 +45,21 @@ pub struct Item {
 pub struct Block {
     /// Whether players collide with it.
     pub solid: bool,
+    /// Without it, the block cannot be dug.
+    pub dig: Option<Dig>,
     /// Without one, the client makes up a plain look from the item's ID.
     pub look: Option<Look>,
+}
+
+/// How a block is dug.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dig {
+    /// Time it takes by hand, above 0 and at most 600.
+    pub seconds: f64,
+    /// May be nothing.
+    #[serde(default)]
+    pub gives: ItemCounts,
 }
 
 /// How a block is drawn. Every part is optional.
@@ -166,8 +191,7 @@ impl Look {
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     pub output: RecipeOutput,
-    /// Count needed of each item, by item ID.
-    pub inputs: BTreeMap<String, NonZeroU32>,
+    pub inputs: ItemCounts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -216,6 +240,8 @@ impl Catalog {
             index,
         };
         catalog.check_looks()?;
+        catalog.check_digging()?;
+        catalog.check_tools()?;
         catalog.check_references()?;
         catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
@@ -233,6 +259,37 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    fn check_digging(&self) -> Result<(), CatalogError> {
+        for item in &self.items {
+            let Some(dig) = item.block.as_ref().and_then(|block| block.dig.as_ref()) else {
+                continue;
+            };
+            // Not a number is in no range.
+            let problem = if !(dig.seconds > 0.0 && dig.seconds <= 600.0) {
+                "seconds must be above 0 and at most 600"
+            } else if dig.gives.keys().any(|id| self.item(id).is_none()) {
+                "it gives an unknown item"
+            } else {
+                continue;
+            };
+            return Err(CatalogError::Dig {
+                item: item.id.clone(),
+                problem,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_tools(&self) -> Result<(), CatalogError> {
+        let is_wrong = |tool: &Tool| !(1.0..=100.0).contains(&tool.speed);
+        match (self.items.iter()).find(|item| item.tool.as_ref().is_some_and(is_wrong)) {
+            Some(item) => Err(CatalogError::Tool {
+                item: item.id.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 
     fn check_references(&self) -> Result<(), CatalogError> {
@@ -290,10 +347,12 @@ impl Catalog {
 
     /// The recipes players can use: those whose output is not retired.
     pub fn craftable_recipes(&self) -> impl Iterator<Item = &Recipe> {
-        self.recipes.iter().filter(|recipe| {
-            self.item(&recipe.output.item)
-                .is_some_and(|item| !item.retired)
-        })
+        (self.recipes.iter()).filter(|recipe| self.is_craftable(recipe))
+    }
+
+    pub(crate) fn is_craftable(&self, recipe: &Recipe) -> bool {
+        self.item(&recipe.output.item)
+            .is_some_and(|item| !item.retired)
     }
 }
 
@@ -309,6 +368,15 @@ pub enum CatalogError {
     Look {
         item: String,
         problem: &'static str,
+    },
+    /// The digging data of a block is wrong.
+    Dig {
+        item: String,
+        problem: &'static str,
+    },
+    /// The speed of a tool is out of range.
+    Tool {
+        item: String,
     },
     UnknownItem {
         output: String,
@@ -330,6 +398,12 @@ impl fmt::Display for CatalogError {
             Self::Recipes(error) => write!(f, "invalid recipes: {error}"),
             Self::DuplicateItem(id) => write!(f, "item ID \"{id}\" is used twice"),
             Self::Look { item, problem } => write!(f, "invalid look of \"{item}\": {problem}"),
+            Self::Dig { item, problem } => {
+                write!(f, "invalid digging data of \"{item}\": {problem}")
+            }
+            Self::Tool { item } => {
+                write!(f, "invalid tool \"{item}\": speed must be from 1 to 100")
+            }
             Self::UnknownItem { output, item } => {
                 write!(
                     f,

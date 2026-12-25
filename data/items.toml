@@ -1,6 +1,8 @@
 # Every item in the game. Blocks are items with a `block` behavior.
 # IDs are permanent: add each new one to published_ids.txt, and retire an item with
 # `retired = true` instead of deleting it.
+# `block.dig` has the seconds it takes to dig by hand and what that gives. A block without it
+# cannot be dug.
 
 # Raw resources
 
@@ -47,6 +49,7 @@ name = "Grass"
 category = "terrain"
 texture = "grass"
 block.solid = true
+block.dig = { seconds = 0.5, gives = { dirt = 1 } }
 [item.block.look]
 pattern = "grass"
 colors = ["#a8b864", "#bfc877", "#c9966a"]
@@ -60,6 +63,7 @@ name = "Dirt"
 category = "terrain"
 texture = "dirt"
 block.solid = true
+block.dig = { seconds = 0.5, gives = { dirt = 1 } }
 [item.block.look]
 pattern = "dirt"
 colors = ["#c9966a", "#d6aa80", "#a87650"]
@@ -71,6 +75,7 @@ name = "Rock"
 category = "terrain"
 texture = "rock"
 block.solid = true
+block.dig = { seconds = 2.5, gives = { stone = 1 } }
 [item.block.look]
 pattern = "rock"
 colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
@@ -82,6 +87,7 @@ name = "Coal seam"
 category = "terrain"
 texture = "coal_seam"
 block.solid = true
+block.dig = { seconds = 3.0, gives = { coal = 2 } }
 [item.block.look]
 pattern = "rock"
 colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
@@ -94,6 +100,7 @@ name = "Ore vein"
 category = "terrain"
 texture = "ore_vein"
 block.solid = true
+block.dig = { seconds = 3.0, gives = { ore = 2 } }
 [item.block.look]
 pattern = "rock"
 colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
@@ -106,6 +113,7 @@ name = "Log"
 category = "terrain"
 texture = "log"
 block.solid = true
+block.dig = { seconds = 1.5, gives = { wood = 1 } }
 [item.block.look]
 pattern = "log"
 colors = ["#9a6e52", "#b1866a", "#e6c897"]
@@ -117,6 +125,7 @@ name = "Leaves"
 category = "terrain"
 texture = "leaves"
 block.solid = true
+block.dig = { seconds = 0.5 }
 [item.block.look]
 pattern = "leaves"
 colors = ["#6f9e63", "#9dba6a", "#4d7d64"]
@@ -128,6 +137,7 @@ name = "Fiber plant"
 category = "terrain"
 texture = "fiber_plant"
 block.solid = false
+block.dig = { seconds = 0.5, gives = { fiber = 2 } }
 [item.block.look]
 pattern = "plant"
 colors = ["#6f9e63", "#9dba6a", "#fbeed0"]
@@ -200,6 +210,7 @@ name = "Planks"
 category = "building"
 texture = "planks"
 block.solid = true
+block.dig = { seconds = 1.0, gives = { planks = 1 } }
 [item.block.look]
 pattern = "planks"
 colors = ["#dcae74", "#e8c491"]
@@ -211,6 +222,7 @@ name = "Stone brick"
 category = "building"
 texture = "stone_brick"
 block.solid = true
+block.dig = { seconds = 1.0, gives = { stone_brick = 1 } }
 [item.block.look]
 pattern = "brick"
 colors = ["#c8bfae", "#d9d1c0", "#938b82"]
@@ -222,6 +234,7 @@ name = "Glass"
 category = "building"
 texture = "glass"
 block.solid = true
+block.dig = { seconds = 1.0, gives = { glass = 1 } }
 [item.block.look]
 pattern = "glass"
 colors = ["#bcdcd8", "#fffaf0"]
@@ -232,28 +245,32 @@ id = "roof_tile"
 name = "Roof tile"
 category = "building"
 texture = "roof_tile"
-block = { solid = true }
+block.solid = true
+block.dig = { seconds = 1.0, gives = { roof_tile = 1 } }
 
 [[item]]
 id = "cloth_block"
 name = "Cloth block"
 category = "building"
 texture = "cloth_block"
-block = { solid = true }
+block.solid = true
+block.dig = { seconds = 1.0, gives = { cloth_block = 1 } }
 
 [[item]]
 id = "metal_block"
 name = "Metal block"
 category = "building"
 texture = "metal_block"
-block = { solid = true }
+block.solid = true
+block.dig = { seconds = 1.0, gives = { metal_block = 1 } }
 
 [[item]]
 id = "lantern"
 name = "Lantern"
 category = "lighting"
 texture = "lantern"
-block = { solid = true }
+block.solid = true
+block.dig = { seconds = 0.5, gives = { lantern = 1 } }
 light = 12
 
 [[item]]
@@ -273,6 +290,7 @@ id = "better_tools"
 name = "Better tools"
 category = "tools"
 texture = "better_tools"
+tool = { speed = 3.0 }
 
 [[item]]
 id = "storage"
