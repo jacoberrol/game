@@ -1,0 +1,112 @@
+//! Kills a program while it saves.
+//!
+//! This is a test program of its own, because a new process shares the open files of the one that
+//! starts it for a moment. Tests beside it that open worlds would find them still locked.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use game_core::chunk::Chunk;
+use game_core::position::{ChunkPos, LocalPos};
+use game_server::WorldFile;
+use game_server::saving::{Changes, PlayerState, Saver};
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+/// The world file, and the first count to save.
+const WORLD: &str = "KILL_TEST_WORLD";
+const FIRST: &str = "KILL_TEST_FIRST";
+
+fn corner() -> LocalPos {
+    LocalPos::new(0, 0, 0).unwrap()
+}
+
+/// Does nothing in a normal run. The test below runs it in another process and kills that. It
+/// saves chunks and players that all hold the same count, and tells which counts are saved.
+#[test]
+fn save_until_killed() {
+    let Some(path) = std::env::var_os(WORLD) else {
+        return;
+    };
+    let first: u16 = std::env::var(FIRST).unwrap().parse().unwrap();
+    let file = WorldFile::open(Path::new(&path), None).unwrap();
+    let mut saver = Saver::start(file.writer);
+    for count in first..=u16::MAX {
+        let mut chunk = Chunk::default();
+        chunk.set(corner(), count);
+        let player = PlayerState {
+            position: [count.into(); 3],
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        saver.write(Changes {
+            chunks: (0..4)
+                .map(|y| (ChunkPos::new(3, y, 3).unwrap(), chunk.clone()))
+                .collect(),
+            players: ["Ann", "Ben"].map(|name| (name.to_owned(), player)).into(),
+        });
+        saver.wait().unwrap();
+        println!("\n{count}");
+    }
+}
+
+/// The one count that everything in the file holds, or 0 if nothing was saved.
+fn saved_count(path: &Path) -> u16 {
+    // Also checks that the server can use the file again.
+    drop(WorldFile::open(path, None).unwrap());
+    let file = Connection::open(path).unwrap();
+    let mut chunks = file.prepare("SELECT blocks FROM chunks").unwrap();
+    let chunks = chunks
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap();
+    let mut counts: Vec<_> = chunks
+        .map(|blocks| Chunk::decode(&blocks.unwrap()).unwrap().get(corner()))
+        .collect();
+    let mut players = file.prepare("SELECT x FROM players").unwrap();
+    let players = players.query_map([], |row| row.get::<_, f64>(0)).unwrap();
+    counts.extend(players.map(|x| x.unwrap() as u16));
+    if counts.is_empty() {
+        return 0;
+    }
+    assert_eq!(counts, [counts[0]; 6]);
+    counts[0]
+}
+
+#[test]
+fn after_a_kill_the_file_holds_one_moment_and_everything_reported_as_saved() {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("world.db");
+    let mut last = 0;
+    for round in 0..12 {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "save_until_killed", "--nocapture"])
+            .env(WORLD, &path)
+            .env(FIRST, (last + 1).to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // The first rounds also end while the program starts and makes the file.
+        thread::sleep(Duration::from_millis(round * 17));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut output = String::new();
+        (child.stdout.take().unwrap())
+            .read_to_string(&mut output)
+            .unwrap();
+        let mut reported = output.lines().filter_map(|line| line.parse::<u16>().ok());
+        let reported = reported.next_back().unwrap_or(last);
+
+        // The kill can come between the save and the report.
+        let saved = saved_count(&path);
+        assert!(
+            (reported..=reported + 1).contains(&saved),
+            "{reported} {saved}"
+        );
+        last = saved;
+    }
+    assert!(last > 0, "nothing was ever saved");
+}

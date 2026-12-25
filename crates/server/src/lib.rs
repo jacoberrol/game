@@ -1,7 +1,8 @@
 //! The game server. This file is the network side; one thread in [`simulation`] owns the game.
 
 mod clock;
-mod saving;
+#[doc(hidden)]
+pub mod saving;
 mod simulation;
 mod world;
 

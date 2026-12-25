@@ -19,6 +19,10 @@ use crate::{encode, log};
 /// Few, to leave the simulation a processor on a small host.
 pub const GENERATOR_THREADS: usize = 2;
 
+/// Fills a column that cannot be read. No item gets this number, so clients and the server take
+/// it for something solid, and nobody can take it for real land.
+const UNREADABLE: u16 = u16::MAX;
+
 /// All chunks at one place, counted in chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColumnPos {
@@ -111,7 +115,10 @@ pub struct World {
     /// gets it with its changes, and what the generator threads read is never out of date.
     /// Without a file, that is every chunk that was ever changed.
     pub unsaved: Unsaved<ChunkPos>,
-    /// Columns being loaded, and those that failed to load.
+    /// Columns that could not be read from the file. They are never loaded again, because
+    /// generating them would later replace what was built there.
+    unreadable: HashSet<ColumnPos>,
+    /// Columns being loaded.
     requested: HashSet<ColumnPos>,
     requests: Sender<ColumnPos>,
     loaded: Receiver<(ColumnPos, Result<Column, saving::Error>)>,
@@ -142,6 +149,7 @@ impl World {
         Self {
             columns: HashMap::new(),
             unsaved: Unsaved::default(),
+            unreadable: HashSet::new(),
             requested: HashSet::new(),
             requests,
             loaded,
@@ -161,18 +169,20 @@ impl World {
     /// Takes in the columns loaded since the last call.
     pub fn receive(&mut self) {
         for (pos, column) in self.loaded.try_iter() {
+            self.requested.remove(&pos);
             match column {
                 Ok(column) => {
-                    self.requested.remove(&pos);
                     self.columns.insert(pos, column);
                 }
-                // Stays requested and therefore missing, which stops players like something
-                // solid. Generating it again would later replace what was built there.
-                Err(error) => log(format!(
-                    "cannot load the land at chunk {}, {} from the world file: {error}. It is \
-                     missing until the server starts again",
-                    pos.x, pos.z
-                )),
+                Err(error) => {
+                    log(format!(
+                        "cannot read the land at chunk {}, {} from the world file: {error}. It \
+                         is a solid block until the server starts again. The file keeps what it \
+                         has there",
+                        pos.x, pos.z
+                    ));
+                    self.unreadable.insert(pos);
+                }
             }
         }
     }
@@ -180,6 +190,15 @@ impl World {
     /// The message that sends a column. If it is not loaded, starts loading it.
     pub fn message(&mut self, pos: ColumnPos) -> Option<Bytes> {
         if let Some(column) = self.columns.get_mut(&pos) {
+            return Some(column.message(pos));
+        }
+        if self.unreadable.contains(&pos) {
+            // Clients wait for all land around them, so they have to get something.
+            let chunk = Chunk::filled(UNREADABLE);
+            let mut column = Column {
+                chunks: pos.chunks().map(|_| chunk.clone()).collect(),
+                message: None,
+            };
             return Some(column.message(pos));
         }
         if self.requested.insert(pos) {
@@ -190,7 +209,7 @@ impl World {
         None
     }
 
-    /// The block at a position, or `None` if it is not loaded.
+    /// The block at a position, or `None` if it is not loaded or cannot be read.
     pub fn block(&self, pos: BlockPos) -> Option<u16> {
         let chunk = pos.chunk();
         let chunks = &self.columns.get(&ColumnPos::of(chunk))?.chunks;
@@ -213,8 +232,10 @@ impl World {
         true
     }
 
-    pub fn is_loaded(&self, pos: ColumnPos) -> bool {
-        self.columns.contains_key(&pos)
+    /// Whether nothing more will be known about a column by waiting: it is loaded, or it cannot
+    /// be read and is solid.
+    pub fn is_settled(&self, pos: ColumnPos) -> bool {
+        self.columns.contains_key(&pos) || self.unreadable.contains(&pos)
     }
 
     /// Copies all unsaved chunks for a write. `unsaved` has to be told how that ends.

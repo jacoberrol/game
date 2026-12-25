@@ -498,14 +498,14 @@ impl Player {
         }
     }
 
-    /// Whether the land the player stands in is loaded, which can be up to four columns.
+    /// Whether it is known what the player stands in, which can be up to four columns.
     fn has_land(&self, settings: &movement::Settings, world: &World) -> bool {
         let [x, y, z] = self.body.position;
         let side = settings.width() / 2.0;
         [(-side, -side), (-side, side), (side, -side), (side, side)]
             .map(|(right, back)| ColumnPos::at([x + right, y, z + back]))
             .into_iter()
-            .all(|column| world.is_loaded(column) || !column.is_in_world())
+            .all(|column| world.is_settled(column) || !column.is_in_world())
     }
 
     /// Takes in new inputs. Returns false if the player left.
@@ -634,6 +634,7 @@ fn vector([x, y, z]: [f64; 3]) -> Vector {
 
 #[cfg(test)]
 mod tests {
+    use game_core::WORLD_HEIGHT;
     use game_core::position::BlockPos;
     use game_proto::ServerMessage;
     use game_proto::server_message::Message;
@@ -1058,7 +1059,8 @@ mod tests {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
         let mut game = Game::open(&path);
-        game.visit("Ann");
+        let mut client = game.join("Ann");
+        game.load(&mut client);
         let pos = ground(&game);
         let far = BlockPos::new(pos.x() as i32 + 64, pos.y() as i32, pos.z() as i32).unwrap();
         // Nothing can be written while another program is writing.
@@ -1069,6 +1071,7 @@ mod tests {
         let block = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
         let block = block.unwrap();
         assert!(game.simulation.world.set_block(pos, 7));
+        drop(client);
 
         game.wait_until("unloading", |simulation| is_unloaded(simulation, far));
         game.visit("Ben");
@@ -1088,11 +1091,64 @@ mod tests {
     }
 
     #[test]
+    fn a_column_that_cannot_be_read_is_solid_and_stays_in_the_file() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("world.db");
+        let game = Game::open(&path);
+        let ground = ground(&game);
+        game.simulation.stop().unwrap();
+        let file = Connection::open(&path).unwrap();
+        let chunk = ground.chunk();
+        let damaged = (chunk.x(), chunk.y(), chunk.z(), b"damaged".to_vec());
+        let sql = "INSERT INTO chunks (x, y, z, blocks) VALUES (?, ?, ?, ?)";
+        file.execute(sql, damaged.clone()).unwrap();
+
+        // The player joins inside the damaged column and gets all land, this column included.
+        let mut game = Game::open(&path);
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let column = ColumnPos::at(client.spawn);
+        for y in 0..WORLD_HEIGHT as i32 {
+            let pos = BlockPos::new(ground.x() as i32, y, ground.z() as i32).unwrap();
+            assert_eq!(game.simulation.world.block(pos), None);
+            assert!(!game.simulation.world.set_block(pos, 7));
+            let sent = sent_block(&mut game, pos);
+            assert!(game.simulation.solid.is_solid(Some(sent)));
+        }
+        let beside = BlockPos::new(ground.x() as i32, 0, ground.z() as i32 - 32).unwrap();
+        assert_ne!(
+            ColumnPos::at([beside.x(), 0, beside.z()].map(f64::from)),
+            column
+        );
+        assert!(game.simulation.world.block(beside).is_some());
+
+        // The player stands on top of it, and can walk off to the land beside it.
+        let top = f64::from(WORLD_HEIGHT);
+        assert_eq!(game.player(&client).body.position[1], top);
+        game.wait_until("the player to land", |_| {
+            let _ = client.inputs.try_send(NORTH_EAST);
+            client.read();
+            let place = client.positions.position.unwrap_or_default();
+            place.y < top - 10.0 && client.positions.on_ground
+        });
+        assert_ne!(game.player(&client).column(), column);
+
+        game.simulation.stop().unwrap();
+        let sql = "SELECT x, y, z, blocks FROM chunks";
+        let row = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+        let rows: Result<Vec<_>, _> =
+            (file.prepare(sql).unwrap().query_map([], row).unwrap()).collect();
+        assert_eq!(rows.unwrap(), [damaged]);
+    }
+
+    #[test]
     fn a_slow_disk_does_not_delay_the_steps() {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
         let mut game = Game::open(&path);
-        game.visit("Ann");
+        // Stays, so that the land stays loaded.
+        let mut client = game.join("Ann");
+        game.load(&mut client);
         game.wait_until_saved();
         let mut other = Connection::open(&path).unwrap();
         let block = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
@@ -1178,7 +1234,8 @@ mod tests {
 
     #[test]
     fn a_returning_player_continues_in_the_same_place_or_above_it() {
-        let mut game = Game::start();
+        let folder = TempDir::new().unwrap();
+        let mut game = Game::open(&folder.path().join("world.db"));
         let mut client = game.join("Ann");
         game.load(&mut client);
         for _ in 0..40 {
@@ -1200,23 +1257,24 @@ mod tests {
         let left = game.player(&client).state();
         assert_ne!(left.position, client.spawn);
         assert_eq!((left.yaw, left.pitch), (1.0, 0.5));
+        // Stays near, so that the land stays loaded.
+        let stranger = game.join("ann");
+        assert_eq!(stranger.spawn, game.simulation.spawn.position);
         drop(client);
         game.simulation.step();
-        assert!(game.simulation.players.is_empty());
+        assert_eq!(game.simulation.players.len(), 1);
 
         let client = game.join("Ann");
         assert_eq!(client.spawn, left.position);
         assert_eq!(game.player(&client).state(), left);
-        let stranger = game.join("ann");
-        assert_eq!(stranger.spawn, game.simulation.spawn.position);
-        drop((client, stranger));
-        game.simulation.step();
 
         // Someone builds there, and then nobody is near until it is unloaded.
         let [x, y, z] = left.position.map(|value| value.floor() as i32);
         let feet = BlockPos::new(x, y, z).unwrap();
         let solid = game.simulation.world.block(ground(&game)).unwrap();
         assert!(game.simulation.world.set_block(feet, solid));
+        drop((client, stranger));
+        game.wait_until("unloading", |simulation| is_unloaded(simulation, feet));
         let mut client = game.join("Ann");
         assert_eq!(client.spawn, left.position);
         game.load(&mut client);

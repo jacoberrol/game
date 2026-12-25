@@ -1,4 +1,6 @@
 //! Keeps a world in one SQLite file. `docs/architecture.md` describes the format.
+//!
+//! Only public so that `tests/kill.rs` can save without a whole game.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -58,7 +60,7 @@ const FAILURES_PER_LOG: u32 = 60;
 
 /// What is saved about a player, apart from the name.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PlayerState {
+pub struct PlayerState {
     /// The middle of the feet.
     pub position: [f64; 3],
     pub yaw: f64,
@@ -69,7 +71,7 @@ pub(crate) struct PlayerState {
 /// It is written in one transaction, so anything that has to stay consistent with the blocks
 /// and players belongs in here too.
 #[derive(Debug, Default)]
-pub(crate) struct Changes {
+pub struct Changes {
     pub chunks: Vec<(ChunkPos, Chunk)>,
     pub players: Vec<(String, PlayerState)>,
 }
@@ -130,11 +132,11 @@ pub struct WorldFile {
     pub(crate) players: HashMap<String, PlayerState>,
     /// One for each generator thread.
     pub(crate) readers: Vec<Connection>,
-    pub(crate) writer: Writer,
+    pub writer: Writer,
 }
 
 /// The only connection that changes the file.
-pub(crate) struct Writer {
+pub struct Writer {
     path: PathBuf,
     connection: Connection,
     /// Last, so that it is held until the connection is closed.
@@ -379,7 +381,7 @@ pub(crate) fn read_column(
 }
 
 /// Writes changes on a thread of its own, one set at a time.
-pub(crate) struct Saver {
+pub struct Saver {
     path: PathBuf,
     changes: Sender<Changes>,
     results: Receiver<rusqlite::Result<()>>,
@@ -486,10 +488,6 @@ impl Saver {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
-
     use game_core::position::LocalPos;
     use tempfile::TempDir;
 
@@ -681,91 +679,5 @@ mod tests {
 
         drop(world);
         WorldFile::open(&path, None).unwrap();
-    }
-
-    const KILL_TEST_WORLD: &str = "KILL_TEST_WORLD";
-
-    /// Does nothing in a normal run. The test below runs it in a program of its own and kills
-    /// that. It saves chunks and players that all hold the same count, and tells which counts
-    /// are saved.
-    #[test]
-    fn save_until_killed() {
-        let Some(path) = std::env::var_os(KILL_TEST_WORLD) else {
-            return;
-        };
-        let file = WorldFile::open(Path::new(&path), None).unwrap();
-        let first = saved_count(&file).map_or(1, |count| count + 1);
-        let mut saver = Saver::start(file.writer);
-        for count in first..=u16::MAX {
-            let mut chunk = Chunk::default();
-            chunk.set(LocalPos::new(0, 0, 0).unwrap(), count);
-            let player = PlayerState {
-                position: [count.into(); 3],
-                yaw: 0.0,
-                pitch: 0.0,
-            };
-            saver.write(Changes {
-                chunks: (0..4)
-                    .map(|y| (ChunkPos::new(3, y, 3).unwrap(), chunk.clone()))
-                    .collect(),
-                players: ["Ann", "Ben"].map(|name| (name.to_owned(), player)).into(),
-            });
-            saver.wait().unwrap();
-            println!("\n{count}");
-        }
-    }
-
-    /// The one count that everything in the file holds, or `None` if nothing was saved.
-    fn saved_count(file: &WorldFile) -> Option<u16> {
-        let chunks = read_column(&file.readers[0], 3, 3).unwrap();
-        let mut counts: Vec<_> = (chunks.values())
-            .map(|chunk| chunk.get(LocalPos::new(0, 0, 0).unwrap()))
-            .collect();
-        counts.extend(
-            file.players
-                .values()
-                .map(|player| player.position[0] as u16),
-        );
-        if counts.is_empty() {
-            return None;
-        }
-        assert_eq!(counts, [counts[0]; 6]);
-        Some(counts[0])
-    }
-
-    #[test]
-    fn after_a_kill_the_file_holds_one_moment_and_everything_reported_as_saved() {
-        let folder = TempDir::new().unwrap();
-        let path = folder.path().join("world.db");
-        let mut last = 0;
-        for round in 0..12 {
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "saving::tests::save_until_killed", "--nocapture"])
-                .env(KILL_TEST_WORLD, &path)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            // The first rounds also end while the program starts and makes the file.
-            thread::sleep(Duration::from_millis(round * 17));
-            child.kill().unwrap();
-            child.wait().unwrap();
-            let mut output = String::new();
-            (child.stdout.take().unwrap())
-                .read_to_string(&mut output)
-                .unwrap();
-            let mut reported = output.lines().filter_map(|line| line.parse::<u16>().ok());
-            let reported = reported.next_back().unwrap_or(last);
-
-            let file = WorldFile::open(&path, None).unwrap();
-            let saved = saved_count(&file).unwrap_or(0);
-            // The kill can come between the save and the report.
-            assert!(
-                (reported..=reported + 1).contains(&saved),
-                "{reported} {saved}"
-            );
-            last = saved;
-        }
-        assert!(last > 0, "nothing was ever saved");
     }
 }

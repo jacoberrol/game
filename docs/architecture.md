@@ -174,7 +174,8 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 - A column of chunks stays loaded until its changes are written, so what is read from the file is
   never out of date. Without a file, changed columns stay loaded until the end.
 - Land that cannot be read from the file is not generated again, because that would replace what
-  was built there. It is missing until the next start, and the log says why.
+  was built there. The log says why, and until the next start the whole column is one solid block
+  that nobody can change. Whoever joins inside it starts on top of it, and all other land works.
 - Until there is a login, a player is known by name, exactly as written. Players continue where
   they were, or above it if that place is solid by then. That is decided once the land there is
   loaded. If someone joins with the name of a player who is playing, the new connection takes

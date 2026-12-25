@@ -58,6 +58,13 @@ impl PartialEq for Chunk {
 impl Eq for Chunk {}
 
 impl Chunk {
+    /// A chunk of one kind of block.
+    pub fn filled(block: u16) -> Self {
+        Self {
+            blocks: Blocks::Same(block),
+        }
+    }
+
     pub fn get(&self, pos: LocalPos) -> u16 {
         let index = pos.index();
         match &self.blocks {
