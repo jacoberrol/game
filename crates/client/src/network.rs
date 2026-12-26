@@ -812,7 +812,7 @@ mod tests {
     #[test]
     fn refusals_need_an_input_that_was_sent_and_a_known_reason() {
         let read = |input, reason| read_later(Message::Refused(Refused { input, reason }));
-        let reason = Refusal::SomeoneInTheWay;
+        let reason = Refusal::DoorwayNotClear;
         let refused = read(5, reason.into());
         assert!(matches!(refused, Ok(Event::Refused(5, why)) if why == reason));
         assert!(read(6, reason.into()).is_err());

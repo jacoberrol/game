@@ -64,7 +64,14 @@ impl Simulation {
         let players = self.positions();
         let builder = player.body.position;
         let block_at = |pos| self.world.block(pos);
-        if !(self.rules).can_place(&self.movement, block, place, builder, &players, block_at) {
+        let can_place = |players: &[_]| {
+            (self.rules).can_place(&self.movement, block, place, builder, players, block_at)
+        };
+        if !can_place(&players) {
+            // The player's own body is in the way in ordinary play, when jumping to build below.
+            if can_place(&[]) {
+                self.players[index].refuse(Refusal::SomeoneThere);
+            }
             return;
         }
         let block = self.rules.placed(block, yaw, side, place, block_at);
@@ -92,7 +99,7 @@ impl Simulation {
         let Some(parts) = parts else {
             let is_door = |block| self.rules.is_open(block).is_some();
             if self.world.block(pos).is_some_and(is_door) {
-                self.players[index].refuse(Refusal::SomeoneInTheWay);
+                self.players[index].refuse(Refusal::DoorwayNotClear);
             }
             return;
         };
@@ -388,8 +395,15 @@ mod tests {
             for _ in 0..30 {
                 client.send(Input { action, ..look });
                 game.simulation.step();
+                client.read();
             }
             assert!(land(&game) == land_before, "{index}");
+            // Only where someone else is in the way of a real block.
+            let told = client.refusal.take();
+            let blocks = [dirt, brick].map(|block| place(block, in_front));
+            let is_ben_in_the_way = look == level && blocks.contains(&action);
+            let why = is_ben_in_the_way.then_some(Refusal::SomeoneThere);
+            assert_eq!(told, why, "{index}");
             assert_eq!(game.stock(), before, "{index}");
         }
         let odd_looks = [f64::NAN, f64::INFINITY, 1e300];
@@ -543,6 +557,35 @@ mod tests {
     }
 
     #[test]
+    fn nobody_is_told_that_their_own_body_is_in_the_way() {
+        let mut game = Game::start();
+        let (mut ann, ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        let feet = beside(ground(&game), 0, 1, 0);
+        let dirt = game.number("dirt");
+        game.give(&ann, &[("dirt", 1)]);
+        let place = Input {
+            action: place(dirt, feet),
+            ..DOWN
+        };
+        let mut refusal = |game: &mut Game| {
+            assert!(!game.act(&mut ann, place, feet));
+            ann.refusal.take()
+        };
+        // Both stand there, and then Ann alone.
+        assert_eq!(refusal(&mut game), None);
+        game.player(&ben).body.position[0] += 3.0;
+        assert_eq!(refusal(&mut game), None);
+        // Ann is just high enough, but Ben is not.
+        game.player(&ben).body.position[0] -= 3.0;
+        let id = game.simulation.players[0].id;
+        assert_ne!(id, ben.id);
+        let body = &mut game.simulation.players[0].body;
+        body.position[1] += 1.1;
+        assert_eq!(refusal(&mut game), Some(Refusal::SomeoneThere));
+    }
+
+    #[test]
     fn a_door_does_not_close_while_a_player_is_in_any_part_of_it() {
         let mut game = Game::start();
         let (mut ann, ben) = (game.join("Ann"), game.join("Ben"));
@@ -569,7 +612,7 @@ mod tests {
                 body.velocity = [0.0; 3];
             };
             hold(&mut game);
-            let blocked = ([true; 3], Some(Refusal::SomeoneInTheWay));
+            let blocked = ([true; 3], Some(Refusal::DoorwayNotClear));
             assert_eq!(close(&mut game, false), blocked, "{x} {y}");
         }
         // Right beside it is not in it.

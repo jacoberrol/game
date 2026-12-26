@@ -1950,6 +1950,16 @@ mod tests {
         .await;
         Walk::settle(&mut session).await;
         session.game_mut().unwrap().notices = Notices::default();
+        let digs = |session: &Session| session.game.as_ref().unwrap().digging.is_some();
+        hold(&mut session, down, dig, digs).await;
+        // Something from before the player started to dig is refused late, such as a door. It is
+        // told once and does not stay.
+        let game = session.game_mut().unwrap();
+        let before = game.digging.as_ref().unwrap().first - 1;
+        game.receive(Event::Refused(before, Refusal::DoorwayNotClear));
+        let late = Notice::Refused(Refusal::DoorwayNotClear);
+        assert_eq!(notices(&session, Instant::now()), [late]);
+        session.game_mut().unwrap().notices = Notices::default();
         hold(&mut session, down, dig, |session| part(session) > 0.8).await;
         assert_eq!(notices(&session, Instant::now()), []);
         let game = session.game.as_ref().unwrap();

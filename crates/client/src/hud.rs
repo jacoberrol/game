@@ -132,7 +132,8 @@ fn reason(why: Refusal) -> &'static str {
     match why {
         Refusal::InventoryFull => "Inventory full",
         Refusal::StorageNotEmpty => "This storage is not empty",
-        Refusal::SomeoneInTheWay => "Someone is in the way",
+        Refusal::DoorwayNotClear => "The doorway is not clear",
+        Refusal::SomeoneThere => "Someone is standing there",
     }
 }
 

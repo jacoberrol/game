@@ -446,7 +446,7 @@ mod tests {
             assert_eq!(player.messages_waiting(), 1);
             game.simulation.step();
         }
-        game.player(&client).refuse(Refusal::SomeoneInTheWay);
+        game.player(&client).refuse(Refusal::DoorwayNotClear);
         while client.messages.try_recv().is_ok() {}
         client.last_number = 100;
         for _ in 0..STEPS_PER_POSITIONS {
@@ -456,7 +456,7 @@ mod tests {
             assert!(client.read_one());
             assert!(client.positions.last_input < 100);
         }
-        assert_eq!(client.refusal.take(), Some(Refusal::SomeoneInTheWay));
+        assert_eq!(client.refusal.take(), Some(Refusal::DoorwayNotClear));
         client.read();
         assert_eq!((client.refusal, client.positions.last_input), (None, 100));
     }

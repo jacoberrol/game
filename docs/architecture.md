@@ -352,9 +352,12 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 - **`Refused` says why the server did not do what an input asked for,** with a reason from the list
   `Refusal`. It comes before the positions with that input. An action refuses with `Player::refuse`,
   and only the newest refusal waits for a player, so nobody can fill their own queue. To add a
-  reason, add it to the list and its text to `hud.rs`. An action that is late or makes no sense, such
-  as a block that the player does not look at, gets no answer, because the player can do nothing
-  about it. The client finds the block with the same rules, so that is rare.
+  reason, add it to the list and its text to `hud.rs`, and raise `PROTOCOL_VERSION`, because a client
+  drops the connection at a reason that it does not know.
+- An action that is late or makes no sense, such as a block that the player does not look at, gets no
+  answer, because the player can do nothing about it. The client finds the block with the same rules,
+  so that is rare. Placing a block where the player's own body is gets none either, because jumping
+  and placing below is ordinary play.
 - A client message can be at most 64 KiB and a server message at most 4 MiB. Larger ones are
   rejected before they are buffered.
 - The server closes a connection that breaks the protocol and gives a short reason. Other
