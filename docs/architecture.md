@@ -197,8 +197,8 @@ Catalog changes take effect when the server restarts. To see an item while chang
   saved and sent as a whole after each change.
 - **Every client knows all estates,** also far away. They come after joining and before the first
   positions, and later those that change. A client that shows the land of others needs nothing more.
-  When a player does not explore land, it still learns who owns it. The map of explored land has to
-  change that.
+  When a player does not explore land, it still learns who owns it. The map hides that, but a changed
+  client could show it until the server decides what is explored.
 - A storage that is open closes as soon as its player may no longer use it, because someone claimed
   the land or removed them.
 - The shape of a slope follows from blocks up to 2 away, so building at a border can still change the
@@ -593,10 +593,17 @@ cargo play --server <url>                          # join from then on
   free, and keys do nothing in the game.
 - The page of a storage (`storage.rs`) opens when the contents arrive, and closes when the server
   says so or the connection is lost.
-- The page for land (`land.rs`) stands at one side, so that the world can still be seen. Its map
-  has a pixel for each block, from the land that the client has. A few plots are drawn in each frame,
-  and again when `Terrain::last_change` says so. Of land that is not here, it shows neither the ground
-  nor the owner.
+- The map (`map.rs`) has a picture with a pixel for each block, from the land that the client has. At
+  most 2 plots are drawn in each frame, and again when their blocks, owners or explored parts change.
+  The picture goes around: a plot that comes near replaces one that is far away, so that walking on moves
+  nothing. The graphics card turns it, together with the player. Deposits are the blocks that cannot be
+  dug and are not retired.
+- `explored.rs` keeps one bit for each 4 x 4 blocks of the world. It is saved every 30 seconds and at the end,
+  as `game-client/maps/<hash>.txt` in the folder where the system keeps the data of programs. A broken file
+  counts as nothing explored. The server does not say which world it runs, so a new world at the same
+  address, for the same name, still shows as explored what was explored in the old one. A solo game without
+  a file for its world remembers nothing.
+- The page for land (`land.rs`) draws the same map larger, and finds the plot of a click on it.
 - `Sign` in `land.rs` tells whose land the player walked onto, but only when the owner changes.
 - `page.rs` holds whichever page is open, and has what all pages share: the frame, the header with
   the search, categories, scrolling, buttons and text. To add a page, write a file with a struct for
@@ -648,8 +655,8 @@ cargo play --server <url>                          # join from then on
   limit. Without a page, `--pickups 3` and `--full` show the messages over the bar.
 - With `--building`, `--storage storage` shows the page of the item with that ID, and
   `--stored 4988` says how much is in it.
-- `--land 3,1` shows the page for land with made-up owners southeast of spawn. The chosen plot is that
-  many plots from the one of spawn. With `--building`, `--full` adds a refusal, and `--entered` shows
+- `--map` shows the small map with made-up owners and players, and `--land 3,1` the large one. The chosen
+  plot is that many plots from the one of the camera. With `--building`, `--full` adds a refusal, and `--entered` shows
   the sign for the land where the camera is.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.

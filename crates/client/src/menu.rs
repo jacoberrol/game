@@ -354,11 +354,13 @@ fn draw_button(ui: &mut Ui, rect: Rect, text: &str, recipe: u32, is_once: bool) 
 
 #[cfg(test)]
 pub mod tests {
+    use egui::epaint::ClippedShape;
     use egui::{Context, Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton};
     use egui::{FontId, RawInput, Shape, TouchPhase};
     use game_core::catalog::ITEMS;
 
     use super::*;
+    use crate::map::Map;
     use crate::page::{self, is_typing, thousands};
 
     /// A page without a window.
@@ -366,6 +368,8 @@ pub mod tests {
         pub context: Context,
         pub size: Vec2,
         pub page: page::Page,
+        /// Only used by the page for land.
+        pub map: Map,
     }
 
     impl Page {
@@ -380,6 +384,7 @@ pub mod tests {
                 context: Context::default(),
                 size: vec2(1280.0, 720.0),
                 page,
+                map: Map::new(None),
             }
         }
 
@@ -390,8 +395,8 @@ pub mod tests {
             }
         }
 
-        /// Draws once and returns the texts that can be seen, and where.
-        pub fn draw(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
+        /// Draws once and returns everything that was drawn.
+        pub fn shapes(&mut self, events: Vec<Event>) -> Vec<ClippedShape> {
             let screen = Rect::from_min_size(Pos2::ZERO, self.size);
             let input = RawInput {
                 screen_rect: Some(screen),
@@ -400,10 +405,16 @@ pub mod tests {
                 events,
                 ..RawInput::default()
             };
-            let mut output = self.context.run_ui(input, |ui| self.page.draw(ui, screen));
+            let (page, map) = (&mut self.page, &mut self.map);
+            let mut output = (self.context).run_ui(input, |ui| page.draw(ui, screen, map));
             output.textures_delta.clear();
+            output.shapes
+        }
+
+        /// Draws once and returns the texts that can be seen, and where.
+        pub fn draw(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
             let mut texts = Vec::new();
-            for clipped in output.shapes {
+            for clipped in self.shapes(events) {
                 if let Shape::Text(text) = clipped.shape {
                     let rect = text.galley.rect.translate(text.pos.to_vec2());
                     let content = text.galley.text().to_owned();

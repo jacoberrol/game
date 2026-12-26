@@ -154,7 +154,7 @@ impl BarFile {
         // Also if it fails, so that it is not tried again and again.
         self.saved = bar.clone();
         if let Some(path) = &self.path
-            && let Err(error) = write(path, &bar.text())
+            && let Err(error) = write(path, bar.text())
         {
             eprintln!("cannot remember the bar: {error}");
         }
@@ -162,12 +162,12 @@ impl BarFile {
 }
 
 /// Replaces the file at once, so that it is never half written.
-pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let new = path.with_extension("new");
-    fs::write(&new, text)?;
+    fs::write(&new, content)?;
     fs::rename(new, path)
 }
 
@@ -186,10 +186,10 @@ pub fn folder() -> Option<PathBuf> {
     Some(folder.join("game-client"))
 }
 
-/// The file for the bar of a player in a world, which can be any text that names it.
-pub fn path(world: &str, player: &str) -> Option<PathBuf> {
+/// The file in a folder for a player in a world, which can be any text that names it.
+pub fn path(folder_name: &str, world: &str, player: &str) -> Option<PathBuf> {
     let name = random::hash(&format!("{world}\n{player}"));
-    Some(folder()?.join("bars").join(format!("{name:016x}.txt")))
+    Some(folder()?.join(folder_name).join(format!("{name:016x}.txt")))
 }
 
 #[cfg(test)]
@@ -332,8 +332,10 @@ mod tests {
 
     #[test]
     fn each_player_and_world_has_a_file() {
-        let paths = [("a", "b"), ("a", "c"), ("b", "b")].map(|(world, name)| path(world, name));
+        let paths =
+            [("a", "b"), ("a", "c"), ("b", "b")].map(|(world, name)| path("bars", world, name));
         assert!(paths[0] != paths[1] && paths[0] != paths[2] && paths[1] != paths[2]);
-        assert_eq!(paths[0], path("a", "b"));
+        assert_eq!(paths[0], path("bars", "a", "b"));
+        assert_ne!(paths[0], path("maps", "a", "b"));
     }
 }

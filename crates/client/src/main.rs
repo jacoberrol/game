@@ -8,12 +8,14 @@ mod audio;
 mod backdrop;
 mod bar;
 mod canvas;
+mod explored;
 mod hud;
 mod icons;
 mod inventory;
 mod land;
 mod limiter;
 mod login;
+mod map;
 mod menu;
 mod network;
 mod noise;
@@ -50,7 +52,7 @@ use crate::login::Login;
 use crate::session::Session;
 use crate::solo::Solo;
 use crate::start_page::StartPage;
-use crate::window::First;
+use crate::window::{Files, First};
 
 /// The name of players who did not choose one.
 const DEFAULT_NAME: &str = "Player";
@@ -188,12 +190,15 @@ fn play(args: Args) -> Result<(), Box<dyn Error>> {
         // Such a world is a new one each time.
         (None, false) => args.server.clone(),
     };
-    let bar = world.and_then(|world| bar::path(&world, &name));
+    let bar = (world.as_ref()).and_then(|world| bar::path("bars", world, &name));
+    // Without a file, the next world is another one.
+    let is_kept = !args.solo || args.world.is_some();
+    let map = (world.filter(|_| is_kept)).and_then(|world| bar::path("maps", &world, &name));
     let server = (solo.as_ref().map(|solo| solo.url.clone())).or(args.server);
     let server = server.ok_or("there is no server to join")?;
     let session = Session::new(server.clone(), name.clone(), login, everything)?;
     if let Some(count) = args.people {
         strollers::start(server, session.position(), &name, count)?;
     }
-    window::run(First::Game(Box::new(session), bar), solo)
+    window::run(First::Game(Box::new(session), Files { bar, map }), solo)
 }
