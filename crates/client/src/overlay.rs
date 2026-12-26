@@ -57,7 +57,8 @@ pub struct Contents<'a> {
     pub hud: Option<&'a Hud>,
     /// Shown instead of what is needed for building.
     pub page: Option<&'a mut Page>,
-    /// Whose land the player just walked onto, and how strongly to show it, from 0 to 1.
+    /// Whose land the player just walked onto, and how strongly to show it, from 0 to 1. Only shown
+    /// without a page.
     pub sign: Option<(&'a str, f32)>,
 }
 
@@ -80,7 +81,7 @@ pub fn draw(
             let painter = context.layer_painter(egui::LayerId::background());
             hud::draw(&painter, context.content_rect(), hud);
         }
-        if let Some((text, strength)) = contents.sign {
+        if let (None, Some((text, strength))) = (&contents.page, contents.sign) {
             let painter = context.layer_painter(egui::LayerId::background());
             land::draw_sign(&painter, context.content_rect(), text, strength);
         }

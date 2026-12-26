@@ -338,7 +338,7 @@ impl GameWindow {
             self.controls.forget_taps();
         }
         if let Some(game) = self.session.game_mut() {
-            self.sign.follow(game, now);
+            self.sign.follow(game, self.page.is_some(), now);
             let noises = game.take_noises();
             self.hear(noises);
         }

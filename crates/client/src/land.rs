@@ -19,7 +19,7 @@ use crate::hud::{WORN, paper, reason};
 use crate::notices::strength;
 use crate::overlay::{INK, PAPER};
 use crate::page::{MISSING, draw_sheet, plain, press, strong, width, write};
-use crate::session::{Game, LandUse};
+use crate::session::{Game, LandUse, plot_place};
 
 /// Whose land it is, for the player who looks at it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +78,10 @@ pub struct LandPage {
     /// The player has to say again that they give up the chosen plot.
     asks: bool,
     choice: Option<LandUse>,
-    /// Why the server refused something, and how strongly to show it.
+    /// Why the server refused the last choice for the chosen plot, and how strongly to show it.
     refusal: Option<(&'static str, f32)>,
+    /// The player went on, so the refusal is over.
+    went_on: bool,
 }
 
 /// The plot of a place.
@@ -104,7 +106,7 @@ impl LandPage {
     /// The plot of the player is chosen.
     pub fn new(game: &Game) -> Self {
         let mut page = Self::at(game.place(), map_colors(&game.catalog, &game.numbers));
-        page.follow(game, Instant::now());
+        page.show(game, Instant::now());
         page
     }
 
@@ -123,6 +125,7 @@ impl LandPage {
             asks: false,
             choice: None,
             refusal: None,
+            went_on: false,
         }
     }
 
@@ -145,7 +148,15 @@ impl LandPage {
     }
 
     /// Shows what is there now.
-    pub fn follow(&mut self, game: &Game, now: Instant) {
+    pub fn follow(&mut self, game: &mut Game, now: Instant) {
+        let changed_hands = game.owner_name(self.chosen) != self.owner.as_deref();
+        if std::mem::take(&mut self.went_on) || changed_hands {
+            game.refused_land = None;
+        }
+        self.show(game, now);
+    }
+
+    fn show(&mut self, game: &Game, now: Instant) {
         self.player = game.place();
         let corner = plot_at(self.player.0) - ACROSS / 2;
         if corner != self.corner {
@@ -157,8 +168,20 @@ impl LandPage {
         self.show_land(&game.terrain, game.owners(), TILES);
         self.asks &= self.land(self.chosen) == Land::Own;
         self.owner = game.owner_name(self.chosen).map(str::to_owned);
-        let refusal = game.notices.refusal(now);
-        self.refusal = refusal.map(|(why, strength)| (reason(why), strength));
+        self.refusal = (game.refused_land)
+            .filter(|(plot, ..)| plot_place(*plot) == self.chosen)
+            .map(|(_, why, at)| (reason(why), strength(at, now)))
+            .filter(|(_, strength)| *strength > 0.0);
+    }
+
+    fn choose(&mut self, land: Option<LandUse>) {
+        self.choice = land;
+        self.go_on();
+    }
+
+    /// What the server refused before is no longer of interest.
+    fn go_on(&mut self) {
+        (self.refusal, self.went_on) = (None, true);
     }
 
     fn plots(&self) -> impl Iterator<Item = IVec2> + use<> {
@@ -296,6 +319,7 @@ fn draw_map(ui: &mut Ui, map: Rect, page: &mut LandPage) {
         // Land that is not here cannot be claimed, and nobody should learn whose it is.
         if page.drawn.get(&plot).is_some_and(Option::is_some) && plot != page.chosen {
             (page.chosen, page.asks) = (plot, false);
+            page.go_on();
         }
     }
 
@@ -446,7 +470,7 @@ fn draw_chosen(ui: &mut Ui, row: Rect, page: &mut LandPage) {
     let title = match land {
         Land::Open => {
             if button(ui, "Claim", true) {
-                page.choice = plot.map(LandUse::Claim);
+                page.choose(plot.map(LandUse::Claim));
             }
             "Open land".to_owned()
         }
@@ -456,7 +480,7 @@ fn draw_chosen(ui: &mut Ui, row: Rect, page: &mut LandPage) {
                 page.asks = false;
             }
             if button(ui, "Give up", false) {
-                page.choice = plot.map(LandUse::GiveUp);
+                page.choose(plot.map(LandUse::GiveUp));
                 page.asks = false;
             }
             "Give it up?".to_owned()
@@ -490,13 +514,17 @@ pub struct Sign {
 }
 
 impl Sign {
-    pub fn follow(&mut self, game: &Game, now: Instant) {
+    /// With a page open, it says nothing, also not later.
+    pub fn follow(&mut self, game: &Game, has_page: bool, now: Instant) {
         let plot = plot_at(game.place().0);
         let land = game
             .owners()
             .get(&plot)
             .map_or(Land::Open, |(_, land)| *land);
         self.enter(land, game.owner_name(plot), now);
+        if has_page {
+            self.text = None;
+        }
     }
 
     /// The player is on this land now. Where they join is nothing to tell.
@@ -537,15 +565,15 @@ pub mod tests {
     use game_core::catalog::ITEMS;
     use game_core::chunk::Chunk;
     use game_core::movement::Spaces;
-    use game_draw::looks;
+    use game_core::position::BlockPos;
+    use game_draw::{Camera, looks};
 
     use super::*;
     use crate::menu::tests::Page;
     use crate::page;
 
-    /// A page with the player in the middle of a plot, on a flat world of one kind of block. The
-    /// plots are counted from that one.
-    fn page(owners: &[(i32, i32, u32)], missing: &[(i32, i32)]) -> Page {
+    /// A flat world of one kind of block, 32 high. The plots are counted from the one in the middle.
+    fn world(missing: &[(i32, i32)]) -> (Terrain, Catalog, ItemNumbers) {
         let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
@@ -559,14 +587,23 @@ pub mod tests {
                 terrain.insert(HERE + IVec2::new(x, z), chunks.to_vec());
             }
         }
+        (terrain, catalog, numbers)
+    }
+
+    /// Where the player is: in the middle of a plot.
+    fn player() -> (Vec3, f32) {
+        let middle = (HERE.as_vec2() + 0.5) * PLOT_SIZE as f32;
+        (Vec3::new(middle.x, 33.0, middle.y), 0.4)
+    }
+
+    fn page(owners: &[(i32, i32, u32)], missing: &[(i32, i32)]) -> Page {
+        let (terrain, catalog, numbers) = world(missing);
         let owners = owners.iter().map(|&(x, z, owner)| {
             let land = if owner == 0 { Land::Own } else { Land::Other };
             (HERE + IVec2::new(x, z), (owner, land))
         });
-        let middle = (HERE.as_vec2() + 0.5) * PLOT_SIZE as f32;
-        let player = (Vec3::new(middle.x, 33.0, middle.y), 0.4);
         let world = (&terrain, &catalog, &numbers);
-        let sample = LandPage::sample(player, world, &owners.collect(), HERE, None, None);
+        let sample = LandPage::sample(player(), world, &owners.collect(), HERE, None, None);
         Page::of(page::Page::Land(Box::new(sample)))
     }
 
@@ -668,6 +705,74 @@ pub mod tests {
         assert_eq!(land(&mut page).land(there), Land::Open);
         click_plot(&mut page, 2, 1);
         assert_eq!(land(&mut page).chosen, HERE);
+    }
+
+    #[test]
+    fn the_map_shows_each_block_at_its_place_and_follows_changes() {
+        let (mut terrain, catalog, numbers) = world(&[]);
+        let owners = Owners::new();
+        let mut page = LandPage::at(player(), map_colors(&catalog, &numbers));
+        page.show_land(&terrain, &owners, usize::MAX);
+        let (_, flat) = page.tiles.pop().unwrap();
+        page.tiles.clear();
+
+        let there = HERE + IVec2::new(2, -1);
+        let other = numbers.number("bedrock").unwrap();
+        // The block and its shade, which is south of it.
+        let mut expected = Vec::new();
+        for (x, z) in [(3, 1), (25, 6)] {
+            let corner = there * SIZE;
+            let pos = BlockPos::new(corner.x + x, 32, corner.y + z).unwrap();
+            terrain.set_block(pos, other);
+            expected.extend([(x, z), (x, z + 1)]);
+
+            page.show_land(&terrain, &owners, usize::MAX);
+            let (plot, tile) = page.tiles.pop().unwrap();
+            assert_eq!(plot, there);
+            assert!(page.tiles.is_empty(), "the others are the same");
+            let pixels = tile.pixels().iter().zip(flat.pixels());
+            let changed = (0..).zip(pixels).filter(|(_, (new, old))| new != old);
+            let places: Vec<_> = changed
+                .map(|(index, _)| (index % SIZE, index / SIZE))
+                .collect();
+            assert_eq!(places, expected);
+        }
+    }
+
+    #[test]
+    fn the_arrow_points_where_the_player_looks() {
+        for yaw in [0.0, 0.4, 1.6, 3.0, -1.2] {
+            let mut page = page(&[], &[]);
+            land(&mut page).player.1 = yaw;
+            let screen = Rect::from_min_size(Pos2::ZERO, page.size);
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = (page.context).run_ui(input, |ui| page.page.draw(ui, screen));
+            output.textures_delta.clear();
+            // Of all lines that close, only the one of the arrow has four corners.
+            let arrows = output.shapes.into_iter().filter_map(|clipped| {
+                let Shape::Path(path) = clipped.shape else {
+                    return None;
+                };
+                let is_line = path.closed && path.fill == Color32::TRANSPARENT;
+                <[Pos2; 4]>::try_from(path.points).ok().filter(|_| is_line)
+            });
+            let [corners] = arrows.collect::<Vec<_>>().try_into().unwrap();
+            let middle = corners
+                .iter()
+                .fold(Vec2::ZERO, |sum, at| sum + at.to_vec2())
+                / 4.0;
+            // The tip is the farthest from the others.
+            let away = corners.map(|at| at.to_vec2() - middle);
+            let tip = (away.into_iter())
+                .max_by(|one, other| one.length().total_cmp(&other.length()))
+                .unwrap()
+                .normalized();
+            let ahead = Camera::new(Vec3::ZERO, yaw, 0.0).direction();
+            assert!(tip.dot(vec2(ahead.x, ahead.z)) > 0.99, "{yaw}: {tip:?}");
+        }
     }
 
     #[test]

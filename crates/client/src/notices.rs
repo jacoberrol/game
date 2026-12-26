@@ -65,22 +65,16 @@ impl Notices {
         self.refusal = Some((why, now));
     }
 
-    /// Why the server last refused something, and how strongly to show that.
-    pub fn refusal(&self, now: Instant) -> Option<(Refusal, f32)> {
-        let (why, at) = self.refusal?;
-        Some((why, strength(at, now))).filter(|(_, strength)| *strength > 0.0)
-    }
-
     /// What to show, and how strongly, from 0 to 1.
     pub fn shown(&self, now: Instant) -> impl Iterator<Item = (Notice<'_>, f32)> {
         let gained = self.gained.iter().map(|Gained { item, count, at }| {
             let count = *count;
             (Notice::Gained { item, count }, *at)
         });
-        let refusal = self.refusal(now);
-        (gained.map(move |(notice, at)| (notice, strength(at, now))))
+        let refusal = self.refusal.map(|(why, at)| (Notice::Refused(why), at));
+        (gained.chain(refusal))
+            .map(move |(notice, at)| (notice, strength(at, now)))
             .filter(|(_, strength)| *strength > 0.0)
-            .chain(refusal.map(|(why, strength)| (Notice::Refused(why), strength)))
     }
 }
 

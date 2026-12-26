@@ -88,6 +88,11 @@ pub struct Game {
     plots: Plots,
     /// The same by plot, as this player sees it.
     owners: Owners,
+    /// What the player chose to do with plots and the server has not answered yet, with the number
+    /// of the input.
+    asked: Vec<(u64, LandUse)>,
+    /// The last of these that the server refused: the plot, why, and when.
+    pub refused_land: Option<(PlotPos, Refusal, Instant)>,
     /// Where the player looked in the last tick.
     yaw: f32,
     outbound: UnboundedSender<client_message::Message>,
@@ -116,6 +121,14 @@ pub struct Hands {
 pub enum LandUse {
     Claim(PlotPos),
     GiveUp(PlotPos),
+}
+
+impl LandUse {
+    fn plot(self) -> PlotPos {
+        match self {
+            Self::Claim(plot) | Self::GiveUp(plot) => plot,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,7 +271,7 @@ impl Session {
                 game.tick(playing, input, hands);
                 (hands.place, hands.craft) = (None, None);
                 (hands.storage, hands.door) = (None, None);
-                hands.land = None;
+                // What to do with land is not sent again before the answer.
             }
         }
         due > 0
@@ -343,6 +356,8 @@ impl Game {
             id: joined.id,
             plots: Plots::default(),
             owners: Owners::new(),
+            asked: Vec::new(),
+            refused_land: None,
             yaw: 0.0,
             outbound: joined.outbound,
             #[cfg(test)]
@@ -395,7 +410,12 @@ impl Game {
                 (self.storage).take_if(|open| open.block == block && open.contents.is_some());
             }
             Event::Refused(input, reason) => {
-                self.notices.refused(reason, Instant::now());
+                let now = Instant::now();
+                self.notices.refused(reason, now);
+                let mut answered = self.asked.extract_if(.., |(number, _)| *number == input);
+                if let Some((_, land)) = answered.next() {
+                    self.refused_land = Some((land.plot(), reason, now));
+                }
                 // It can also be about something from before the player started to dig.
                 if let Some(digging) = &mut self.digging
                     && input >= digging.first
@@ -430,6 +450,7 @@ impl Game {
         self.others.update(update.received, &update.others);
         // What an input changed always arrives before this.
         (self.expected).retain(|_, number| *number > update.last_input);
+        (self.asked).retain(|(number, _)| *number > update.last_input);
         // A storage without contents was not opened. The input can also have been skipped.
         (self.storage).take_if(|open| open.contents.is_none() && open.asked <= update.last_input);
         // So if the last input for a block
@@ -562,7 +583,10 @@ impl Game {
         if let Some(craft) = hands.craft {
             return Some(Action::Craft(craft));
         }
-        if let Some(land) = hands.land {
+        // Another click while the player waits for the answer changes nothing.
+        let is_asked = |land: &LandUse| self.asked.iter().any(|(_, asked)| asked == land);
+        if let Some(land) = hands.land.filter(|land| !is_asked(land)) {
+            self.asked.push((self.prediction.last_number() + 1, land));
             let position = |plot: PlotPos| PlotPosition {
                 x: plot.x() as i32,
                 z: plot.z() as i32,
@@ -718,7 +742,7 @@ impl Game {
     }
 }
 
-fn plot_place(plot: PlotPos) -> IVec2 {
+pub fn plot_place(plot: PlotPos) -> IVec2 {
     IVec2::new(plot.x() as i32, plot.z() as i32)
 }
 
@@ -2234,43 +2258,42 @@ mod tests {
         }
     }
 
+    /// Joins and opens the page for land.
+    async fn join_with_map(address: SocketAddr, name: &str) -> Front {
+        let mut front = Front::join(address, name, Camera::new(Vec3::ZERO, 0.0, 0.0)).await;
+        let game = front.session.game_mut().unwrap();
+        let bar = Bar::default();
+        front.page = Some(page::Page::new(PageKeys::Land, game, &front.icons, &bar));
+        // The map is drawn over a few frames.
+        for _ in 0..20 {
+            front.step();
+        }
+        front
+    }
+
+    /// Uses the page for land as if it was drawn: chooses a plot, counted from the one of the
+    /// player, or stays at the last one with 0, and then clicks the buttons.
+    fn click(front: &mut Front, x: i32, buttons: &[&str]) {
+        let mut shown = Page::of(front.page.take().unwrap());
+        if x != 0 {
+            land::tests::click_plot(&mut shown, x, 0);
+        }
+        buttons.iter().for_each(|button| shown.click(button));
+        front.page = Some(shown.page);
+    }
+
+    fn shows(front: &mut Front, text: &str) -> bool {
+        let mut shown = Page::of(front.page.take().unwrap());
+        let has = shown.has(text);
+        front.page = Some(shown.page);
+        has
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn land_is_claimed_and_given_up_on_its_page() {
         let address = start_server().await;
-        let ahead = || Camera::new(Vec3::ZERO, 0.0, 0.0);
-        let mut ann = Front::join(address, "Ann", ahead()).await;
-        let mut ben = Front::join(address, "Ben", ahead()).await;
-        let show = |front: &mut Front| {
-            let game = front.session.game_mut().unwrap();
-            front.page = Some(page::Page::new(
-                PageKeys::Land,
-                game,
-                &front.icons,
-                &Bar::default(),
-            ));
-        };
-        // Uses the page as if it was drawn. The plots are counted from the one of the player.
-        let click = |front: &mut Front, x: i32, buttons: &[&str]| {
-            let mut shown = Page::of(front.page.take().unwrap());
-            if x != 0 {
-                land::tests::click_plot(&mut shown, x, 0);
-            }
-            buttons.iter().for_each(|button| shown.click(button));
-            front.page = Some(shown.page);
-        };
-        let shows = |front: &mut Front, text: &str| {
-            let mut shown = Page::of(front.page.take().unwrap());
-            let has = shown.has(text);
-            front.page = Some(shown.page);
-            has
-        };
-        for front in [&mut ann, &mut ben] {
-            show(front);
-            // The map is drawn over a few frames.
-            for _ in 0..20 {
-                front.step();
-            }
-        }
+        let mut ann = join_with_map(address, "Ann").await;
+        let mut ben = join_with_map(address, "Ben").await;
 
         // Here is where new players start.
         click(&mut ann, 0, &["Claim"]);
@@ -2296,6 +2319,143 @@ mod tests {
         click(&mut ann, 0, &["Give up"]);
         ann.until("open land", |ann| shows(ann, "Open land")).await;
         ben.until("open land", |ben| shows(ben, "Open land")).await;
+
+        // The same again, because the first time was answered.
+        click(&mut ann, 0, &["Claim"]);
+        ann.until("her land", |ann| shows(ann, "Your land")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_is_about_one_claim() {
+        const WHY: &str = "The land around the start stays open to all";
+        let mut ann = join_with_map(start_server().await, "Ann").await;
+        let refused = async |ann: &mut Front| {
+            click(ann, 0, &["Claim"]);
+            ann.until("the refusal", |ann| shows(ann, WHY)).await;
+        };
+        let is_over = |ann: &mut Front| {
+            let at_once = !shows(ann, WHY);
+            ann.step();
+            at_once && !shows(ann, WHY)
+        };
+
+        refused(&mut ann).await;
+        // Another plot, and also not again on the way back.
+        click(&mut ann, 1, &[]);
+        assert!(is_over(&mut ann));
+        click(&mut ann, -1, &[]);
+        assert!(is_over(&mut ann));
+
+        // A new choice for the same plot.
+        refused(&mut ann).await;
+        click(&mut ann, 0, &["Claim"]);
+        assert!(!shows(&mut ann, WHY));
+        ann.until("the next refusal", |ann| shows(ann, WHY)).await;
+
+        // Something else that was refused.
+        click(&mut ann, 1, &[]);
+        ann.step();
+        let game = ann.game();
+        let number = game.prediction.last_number();
+        game.receive(Event::Refused(number, Refusal::PlotNearSpawn));
+        assert!(is_over(&mut ann));
+
+        // The plot belongs to someone now.
+        refused(&mut ann).await;
+        let game = ann.game();
+        let (plot, ..) = game.refused_land.unwrap();
+        let mut estate = game_core::plots::Estate::default();
+        estate.plots.push(plot);
+        game.receive(Event::Estates(vec![("Ben".to_owned(), estate)]));
+        ann.step();
+        assert!(shows(&mut ann, "Land of Ben") && !shows(&mut ann, WHY));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_is_sent_once_until_it_is_answered() {
+        let mut ann = join_with_map(start_server().await, "Ann").await;
+        // From now on, nothing arrives at the server, so there is no answer.
+        let (outbound, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let _to_server = std::mem::replace(&mut ann.game().outbound, outbound);
+        let mut claims = async |ann: &mut Front| {
+            // So long that several inputs are due at once.
+            sleep(Duration::from_millis(100)).await;
+            ann.step();
+            let inputs = std::iter::from_fn(|| sent.try_recv().ok());
+            let claims = inputs.filter_map(|message| match message {
+                client_message::Message::Input(input) => {
+                    matches!(input.action, Some(Action::ClaimPlot(_))).then_some(input.number)
+                }
+                _ => None,
+            });
+            claims.collect::<Vec<_>>()
+        };
+        click(&mut ann, 2, &["Claim"]);
+        let first = claims(&mut ann).await;
+        assert_eq!(first.len(), 1);
+        click(&mut ann, 0, &["Claim"]);
+        assert_eq!(claims(&mut ann).await, []);
+        // Another plot does not have to wait, and the first one still does.
+        click(&mut ann, 1, &["Claim"]);
+        assert_eq!(claims(&mut ann).await.len(), 1);
+        click(&mut ann, 2, &["Claim"]);
+        assert_eq!(claims(&mut ann).await, []);
+
+        let refused = Event::Refused(first[0], Refusal::PlotApart);
+        ann.game().receive(refused);
+        click(&mut ann, 0, &["Claim"]);
+        assert_eq!(claims(&mut ann).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_hides_the_sign_for_good() {
+        let mut session = join(start_fake_server(vec![], None).await.0, "Ann");
+        play_until(&mut session, "the welcome", |session| {
+            session.game.is_some()
+        })
+        .await;
+        let game = session.game.as_mut().unwrap();
+        let plot = (game.place().0 / game_core::PLOT_SIZE as f32).as_ivec3();
+        let mut sign = land::Sign::default();
+        // The plot where the player stands changes hands, which is the same as walking.
+        let mut shown = |owner: &str, has_page| {
+            let mut estate = game_core::plots::Estate::default();
+            estate.plots.push(PlotPos::new(plot.x, plot.z).unwrap());
+            let nothing = |name: &str| (name.to_owned(), game_core::plots::Estate::default());
+            game.receive(Event::Estates(["Ben", "Cleo"].map(nothing).into()));
+            game.receive(Event::Estates(vec![(owner.to_owned(), estate)]));
+            let now = Instant::now();
+            sign.follow(game, has_page, now);
+            sign.shown(now).map(|(text, _)| text.to_owned())
+        };
+        assert_eq!(shown("Ben", false), None);
+        assert_eq!(shown("Cleo", true), None);
+        // Closing the page does not bring it back.
+        assert_eq!(shown("Cleo", false), None);
+        assert_eq!(shown("Ben", false).as_deref(), Some("Land of Ben"));
+        assert_eq!(shown("Ben", true), None);
+        assert_eq!(shown("Ben", false), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn players_know_their_land_also_if_the_names_arrive_later() {
+        let mut session = join(start_fake_server(vec![], None).await.0, "Ann");
+        play_until(&mut session, "the welcome", |session| {
+            session.game.is_some()
+        })
+        .await;
+        let game = session.game.as_mut().unwrap();
+        let estates = [("Ann", 5), ("Ben", 6)].map(|(name, x)| {
+            let mut estate = game_core::plots::Estate::default();
+            estate.plots.push(PlotPos::new(x, 5).unwrap());
+            (name.to_owned(), estate)
+        });
+        game.receive(Event::Estates(estates.into()));
+        let names = [(game.id, "Ann"), (game.id + 1, "Ben")];
+        let names = names.map(|(id, name)| (id, name.to_owned()));
+        game.receive(Event::PlayerList(names.into()));
+        let land = |x| game.owners()[&IVec2::new(x, 5)].1;
+        assert_eq!((land(5), land(6)), (Land::Own, Land::Other));
     }
 
     #[tokio::test(flavor = "multi_thread")]
