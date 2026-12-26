@@ -634,9 +634,13 @@ mod tests {
         let mut client = game.join("Ann");
         let clocks = |client: &mut Client| {
             let mut clocks = 0;
-            while let Ok(bytes) = client.messages.try_recv() {
+            while let Ok(frame) = client.messages.try_recv() {
+                // Land that is ready early brings a ping.
+                let Frame::Binary(bytes) = frame else {
+                    continue;
+                };
                 if let Some(Message::Positions(positions)) =
-                    ServerMessage::decode(bytes.into_data()).unwrap().message
+                    ServerMessage::decode(bytes).unwrap().message
                 {
                     clocks += u32::from(positions.clock.is_some());
                 }
