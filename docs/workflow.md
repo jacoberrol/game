@@ -44,10 +44,10 @@ description for the measurements in it, so it does not inherit the worker's assu
 
 The client is built and tested on Windows by a workflow of its own, `windows`, because it takes too long
 for pull requests. It runs every night if `main` has changed since its last good run, and by hand with
-`gh workflow run windows.yml`. The coordinator looks at the last run when starting work, and makes
-an issue of a failure:
+`gh workflow run windows.yml`. The coordinator looks at the last runs when starting work, and makes
+an issue of a failure. The newest may still be running, and a night without a change has none:
 
-    gh run list --workflow windows.yml --branch main --limit 1
+    gh run list --workflow windows.yml --branch main --limit 3
 
 Each run keeps the picture that it drew with DirectX 12: `gh run download <run> --name picture`.
 

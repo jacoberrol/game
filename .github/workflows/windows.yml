@@ -64,11 +64,12 @@ jobs:
       # Not the tests of the server as a program of its own, which nobody runs on Windows.
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --locked -p game-client -p game-server --lib --no-fail-fast
-      - if: ${{ !cancelled() }}
+      # Without a build, the picture would be an old one from the cache.
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: picture
-          path: target/tmp/*.png
+          path: target/tmp/picture.png
       # Also after a failure, so that the next try is faster.
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
