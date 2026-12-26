@@ -18,7 +18,7 @@ use game_core::TICKS_PER_SECOND;
 use game_core::building::{self, BlockRules, Target};
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::inventory::Inventory;
-use game_core::movement::{self, Spaces};
+use game_core::movement::{self, Space, Spaces};
 use game_core::position::BlockPos;
 use game_core::slope;
 use game_core::worldgen::{self, WorldGenerator};
@@ -58,6 +58,9 @@ const KEEP_REACH: i32 = 11;
 
 /// Steps a player can catch up after a pause in their inputs.
 const MAX_ALLOWANCE: u32 = 10;
+/// Steps that a player in the air waits for late inputs before falling without them. A quarter of a
+/// second covers most gaps in a connection, and hardly shows when someone does it on purpose.
+const MAX_BEHIND: u32 = TICKS_PER_SECOND / 4;
 
 /// The built-in rules for building.
 ///
@@ -314,12 +317,31 @@ impl Simulation {
             player.body = movement::raise(&self.movement, player.body, space);
             player.arriving = false;
         }
-        if player.allowance < MAX_ALLOWANCE {
-            player.allowance += 1;
-        } else if player.waiting.is_empty() && !player.arriving {
+        let [x, y, z] = player.body.position.map(|value| value.floor() as i32);
+        let on_ladder = BlockPos::new(x, y, z).is_some_and(|feet| space(feet) == Space::Ladder);
+        let waits = player.waiting.is_empty() && !player.arriving;
+        // Where the player gets without an input. It matters only to those whose inputs are late.
+        let next = (waits || player.behind > 0)
+            .then(|| movement::step(&self.movement, player.body, player.look, space));
+        // Just after an edge the body still counts as on the ground, but the next step falls.
+        let on_ground = player.body.on_ground && next.is_none_or(|next| next.on_ground);
+        let in_air = !on_ground && !on_ladder && player.look.fly.is_none();
+        player.behind += u32::from(in_air);
+        let goes_on = if in_air {
+            player.behind > MAX_BEHIND
+        } else {
+            player.allowance == MAX_ALLOWANCE
+        };
+        if let Some(next) = next
+            && waits
+            && goes_on
+        {
             // Without inputs for this long, the player still falls or flies. This uses up the step
-            // that did not fit in the allowance.
-            player.body = movement::step(&self.movement, player.body, player.look, space);
+            // instead of saving it.
+            player.body = next;
+            player.behind = player.behind.saturating_sub(1);
+        } else {
+            player.allowance = (player.allowance + 1).min(MAX_ALLOWANCE);
         }
         while let Some((input, action)) = self.players[index].next_input(self.solo) {
             // First, because the player chose it before moving.
@@ -476,6 +498,7 @@ fn vector([x, y, z]: [f64; 3]) -> Vector {
 #[cfg(test)]
 mod tests {
     pub(super) mod game;
+    mod gaps;
 
     use game_core::CHUNK_SIZE;
     use game_core::block::BlockState;

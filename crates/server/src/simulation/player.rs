@@ -58,6 +58,9 @@ pub(super) struct Player {
     /// How many inputs may run now. It grows by one each step, so that nobody moves faster
     /// than real time.
     pub(super) allowance: u32,
+    /// How many steps in the air the player has waited for inputs. Only a step that the player
+    /// makes takes one off again, so a new gap gives no new time.
+    pub(super) behind: u32,
     /// Number of the last input that ran or was skipped.
     pub(super) last_input: u64,
     pub(super) outbound: mpsc::Sender<Frame>,
@@ -118,6 +121,7 @@ impl Player {
             requests,
             waiting: VecDeque::new(),
             allowance: 0,
+            behind: 0,
             last_input: 0,
             outbound,
             pace: Pace::new(),
@@ -176,6 +180,7 @@ impl Player {
         }
         let input = self.waiting.pop_front()?;
         self.allowance -= 1;
+        self.behind = self.behind.saturating_sub(1);
         self.last_input = input.number;
         let action = input.action;
         let input = movement::Input {
