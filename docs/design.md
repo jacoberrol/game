@@ -40,7 +40,7 @@ as wind and birds, mobile clients.
   still walk, build and tell blocks apart.
 - **Only light follows the days of the world.** Upkeep, auctions, NPC limits and all other
   economic rules count real days.
-- The sun moves on while the server is down. Upkeep and machines do not.
+- The sun moves on while the server is down. Upkeep, machines and cut trees do not.
 
 ## How people look
 
@@ -59,15 +59,40 @@ as wind and birds, mobile clients.
   the head turns, follows from the name too.
 - NPC traders will be made from the same parts, so they belong to the same world.
 
-## Resources and deposits
+## Resources, deposits and forests
 
-Players gather by hand anywhere. Machines only work on **deposits**: marked rich spots,
-one resource each, that never run out. Deposits are clustered by region, so no single
-area has everything and players have reasons to trade.
+Players gather by hand anywhere. Machines work only where their resource is:
 
-Deposits matter because plain land will not be scarce. The world has 4,096 plots, and 20
-players with 30 plots each would use only 600. Start with about 60 deposits, so good ones
-are worth competing for.
+| Resource | Where machines will work |
+|---|---|
+| Ore, coal, fiber | On a **deposit**: a marked rich spot of one resource that never runs out |
+| Wood | In a **forest** |
+| Stone | On any rock of one's own land, because stone is under every plot |
+
+Wood has no deposits, because it comes from trees that grow back, and stone has none either
+**(chosen by Jake)**. Herds of animals will replace the fiber deposits.
+
+Ore, coal, fiber and forests are clustered by region, and each quarter of the world lacks one of
+them. So no single area has everything and players have reasons to trade.
+
+These places matter because plain land will not be scarce. The world has 4,096 plots, and 20
+players with 30 plots each would use only 600. Start with 12 deposits of each kind and 12 forests,
+so good ones are worth competing for.
+
+### Forests
+
+- A forest is 2 x 2 plots with an uneven edge, and lined up with them, so each of its plots has a
+  real part of it: about 32 trees, where other land has about 4. Players can walk between the trees.
+- **Trees in a forest grow back** 20 minutes after the last of their wood was dug: whole, and at
+  the same place. Leaves that are left over become part of the tree again. Single trees elsewhere do
+  not grow back, and nobody plants trees.
+- A tree needs room. Where it was and one block around it, there may be only what was there when the
+  world was made, or nothing, and the ground below the trunk must still be there. So a tree never
+  grows into, through or next to a building, and anything built there keeps it away. It does not grow
+  into a player either. If something is in the way, it tries again after a minute.
+- This is the same on claimed land and at its border.
+- The time counts only while the server runs, as for machines, but also with nobody near.
+- The numbers are in `data/worldgen.toml`.
 
 ## Digging, placing and carrying
 
@@ -277,7 +302,8 @@ costs anyone land.
 
 ## Automation
 
-- **Extractor:** placed on a deposit, produces that resource and burns coal.
+- **Extractor:** placed on a deposit, in a forest for wood, or on rock for stone. Produces that
+  resource and burns coal.
 - **Workshop:** turns raw resources into one chosen item.
 - **Storage:** holds a limited amount. When full, machines feeding it stop.
 - **Trade depot:** posts market orders from storage at prices you set.
@@ -299,4 +325,4 @@ costs anyone land.
 
 - Is upkeep motivating, or a chore?
 - Does the market work with only 3-5 players online?
-- Can new players get a useful deposit once early players hold the best ones?
+- Can new players get a useful deposit or forest once early players hold the best ones?

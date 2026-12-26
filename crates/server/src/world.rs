@@ -110,6 +110,7 @@ impl Column {
 }
 
 pub struct World {
+    pub generator: Arc<WorldGenerator>,
     columns: HashMap<ColumnPos, Column>,
     /// Chunks that differ from the file. Their columns stay loaded, so whoever needs one again
     /// gets it with its changes, and what the generator threads read is never out of date.
@@ -147,6 +148,7 @@ impl World {
         };
         let threads = (0..GENERATOR_THREADS).map(start_thread).collect();
         Self {
+            generator,
             columns: HashMap::new(),
             unsaved: Unsaved::default(),
             unreadable: HashSet::new(),

@@ -5,6 +5,7 @@
 mod blocks;
 mod claims;
 mod crafting;
+mod forests;
 mod joining;
 mod player;
 mod saves;
@@ -52,6 +53,9 @@ const STEPS_PER_POSITIONS: u64 = TICKS_PER_SECOND as u64 / 10;
 const STEPS_PER_CLOCK: u64 = 2 * TICKS_PER_SECOND as u64;
 const STEPS_PER_UNLOAD: u64 = TICKS_PER_SECOND as u64;
 const STEPS_PER_SAVE: u64 = TICKS_PER_SECOND as u64;
+/// While nothing else changes. A crash loses at most this much of the time that trees waited.
+const STEPS_PER_TIME_SAVE: u64 = STEPS_PER_MINUTE;
+const STEPS_PER_MINUTE: u64 = 60 * TICKS_PER_SECOND as u64;
 
 /// How many columns away players get chunks and see each other. The client draws one less.
 const VIEW_REACH: i32 = 9;
@@ -153,13 +157,21 @@ struct Simulation {
     plot_settings: plots::Settings,
     /// Where new players start.
     spawn_plot: PlotPos,
+    /// The trees of forests that were cut, by the lowest block of their trunk, and the step when
+    /// each grows back.
+    cut_trees: HashMap<BlockPos, u64>,
+    /// The cut trees that differ from the file.
+    unsaved_trees: Unsaved<BlockPos>,
     /// `None` if the world has no file.
     saver: Option<Saver>,
     /// The first step that may write again.
     next_save: u64,
+    /// The first step that writes the time even if nothing else changed.
+    next_time_save: u64,
     /// The encoded list of all players.
     player_list: Frame,
     last_id: u32,
+    /// Since the world was made, without the time when no server ran it.
     steps: u64,
 }
 
@@ -168,9 +180,11 @@ impl Simulation {
     ///
     /// If the catalog or another file in `data/`, which is built in, is invalid.
     fn new(config: Config, joins: Receiver<Join>) -> Self {
+        let (mut steps, mut cut_trees) = (0, HashMap::new());
         let (items, seed, numbers, known, storages, plots, readers, saver) = match config.world {
             Some(file) => {
                 let saver = Saver::start(file.writer);
+                (steps, cut_trees) = (file.steps, file.cut_trees);
                 (
                     file.items,
                     file.seed,
@@ -256,11 +270,14 @@ impl Simulation {
             unsaved_estates: Unsaved::default(),
             plot_settings: plots::Settings::parse(PLOTS).expect("the plot settings are valid"),
             spawn_plot: block.plot(),
+            cut_trees,
+            unsaved_trees: Unsaved::default(),
             saver,
             next_save: 0,
+            next_time_save: 0,
             player_list: Frame::Binary(Bytes::new()),
             last_id: 0,
-            steps: 0,
+            steps,
         }
     }
 
@@ -268,6 +285,8 @@ impl Simulation {
     fn step(&mut self) {
         self.steps += 1;
         self.world.receive();
+        // Before new land goes out to players.
+        self.grow_trees();
 
         let left: Vec<_> = (self.players)
             .extract_if(.., |player| {

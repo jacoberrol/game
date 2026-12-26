@@ -3,6 +3,7 @@
 //! The result must be the same on every platform, so this uses only integers and basic
 //! float arithmetic. Functions such as `sin` can differ between platforms.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::Deserialize;
@@ -14,9 +15,13 @@ use crate::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT, WORLD_SIZE};
 
 /// Trunk heights, shortest and tallest.
 const TRUNK_HEIGHT: (u32, u32) = (4, 6);
+/// The shortest in a forest, where players walk below leaves all the time.
+const FOREST_TRUNK: u32 = 5;
 /// How far leaves reach sideways from the trunk, and up from its top.
 const LEAF_REACH: u32 = 3;
 const LEAF_TOP: u32 = 2;
+/// How far from its trunk, sideways, a tree needs room to grow back.
+pub const TREE_ROOM: u32 = LEAF_REACH + 1;
 
 /// The shape of a tree top, in layers of leaves: how far above the top of the trunk, where the
 /// middle is from the trunk along x and z, and the square of the radius.
@@ -45,7 +50,12 @@ const SPAWN_CLEARING: u32 = 8;
 /// How far from the center of the world spawn can be, along each axis.
 const SPAWN_SEARCH: u32 = 64;
 
-/// The world is split into this many quadrants, and each lacks a kind of deposit.
+/// How far the edge of a forest wanders from the border of its plots, and how wide its bays are.
+const FOREST_EDGE: f64 = 6.0;
+const FOREST_BAYS: u32 = 8;
+
+/// The world is split into this many quadrants, and each lacks a kind of resource: a deposit, or
+/// wood from forests.
 const QUADRANTS: usize = 4;
 /// Width of a quadrant in plots.
 const QUADRANT_PLOTS: u32 = WORLD_SIZE / PLOT_SIZE / 2;
@@ -66,6 +76,7 @@ pub struct Settings<B = String> {
     #[serde(rename = "seam")]
     seams: Vec<Seam<B>>,
     trees: Trees<B>,
+    forests: Forests,
     plants: Plants<B>,
     deposits: Deposits<B>,
 }
@@ -93,6 +104,17 @@ struct Trees<B> {
     leaves: B,
     spacing: u8,
     percent: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forests {
+    count: u8,
+    /// How many plots wide a forest is, along both axes.
+    plots: u8,
+    spacing: u8,
+    percent: u8,
+    regrow_minutes: u16,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -162,9 +184,13 @@ impl Settings {
                 Err(SettingsError::OutOfRange(rule))
             }
         };
-        let percents = (self.seams.iter().map(|seam| seam.percent))
-            .chain([self.trees.percent, self.plants.percent]);
+        let percents = (self.seams.iter().map(|seam| seam.percent)).chain([
+            self.trees.percent,
+            self.forests.percent,
+            self.plants.percent,
+        ]);
         let deposits = &self.deposits;
+        let forests = &self.forests;
         let highest_ground = u32::from(self.base_height)
             + (self.hills.iter())
                 .map(|hills| u32::from(hills.height))
@@ -191,22 +217,31 @@ impl Settings {
             (self.seams.iter()).all(|s| s.spacing >= 8 && (1..=8).contains(&s.radius)),
             "seam spacing must be at least 8 and radius from 1 to 8",
         )?;
-        check(self.trees.spacing >= 4, "tree spacing must be at least 4")?;
+        check(
+            self.trees.spacing >= 4 && forests.spacing >= 4,
+            "tree spacing must be at least 4",
+        )?;
+        check(
+            (1..=4).contains(&forests.plots),
+            "forests must be from 1 to 4 plots wide",
+        )?;
         check(
             (1..=PLOT_SIZE).contains(&deposits.width.into()) && deposits.depth > 0,
             "deposit width must be from 1 to the plot size and depth at least 1",
         )?;
         check(
-            deposits.kinds.len() >= QUADRANTS,
-            "there must be at least 4 kinds of deposit, so each quadrant can lack one",
+            deposits.kinds.len() + 1 >= QUADRANTS,
+            "there must be at least 3 kinds of deposit besides forests, so each quadrant can lack \
+             a resource",
         )?;
         // Leaves plenty of free plots in every quadrant, even with spawn next to it.
         check(
             (deposits.kinds.iter())
                 .map(|kind| u32::from(kind.count))
                 .sum::<u32>()
+                + u32::from(forests.count) * u32::from(forests.plots).pow(2)
                 <= 256,
-            "there must be at most 256 deposits",
+            "deposits and forests must take up at most 256 plots",
         )
     }
 }
@@ -238,6 +273,7 @@ impl<B> Settings<B> {
                 spacing: self.trees.spacing,
                 percent: self.trees.percent,
             },
+            forests: self.forests.clone(),
             plants: Plants {
                 block: f(&self.plants.block)?,
                 percent: self.plants.percent,
@@ -340,7 +376,48 @@ impl Deposit {
     }
 }
 
-struct Tree {
+/// A square of plots with many trees. Its edge is uneven and stays inside the plots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forest {
+    /// The plot with the lowest coordinates.
+    plot: PlotPos,
+    /// Along both axes, in plots.
+    plots: u32,
+}
+
+impl Forest {
+    pub fn plots(&self) -> impl Iterator<Item = PlotPos> + use<> {
+        plots_from(self.plot, self.plots)
+    }
+
+    /// How far a column is from the border of the plots, or `None` outside of them.
+    fn depth(&self, x: u32, z: u32) -> Option<u32> {
+        let width = self.plots * PLOT_SIZE;
+        let depth = |at: u32, plot: u32| {
+            let from_start = at.checked_sub(plot * PLOT_SIZE)?;
+            Some(from_start.min((width - 1).checked_sub(from_start)?))
+        };
+        Some(depth(x, self.plot.x())?.min(depth(z, self.plot.z())?))
+    }
+
+    /// Whether the column is in the plots or up to `margin` blocks from them.
+    fn is_near(&self, x: u32, z: u32, margin: u32) -> bool {
+        let near = |at: u32, plot: u32| {
+            let start = plot * PLOT_SIZE;
+            at + margin >= start && at < start + self.plots * PLOT_SIZE + margin
+        };
+        near(x, self.plot.x()) && near(z, self.plot.z())
+    }
+}
+
+/// The plots of a square that are inside the world. `corner` has the lowest coordinates.
+fn plots_from(corner: PlotPos, width: u32) -> impl Iterator<Item = PlotPos> + use<> {
+    let (x, z) = (corner.x() as i32, corner.z() as i32);
+    let width = width as i32;
+    (z..z + width).flat_map(move |z| (x..x + width).filter_map(move |x| PlotPos::new(x, z)))
+}
+
+pub struct Tree {
     x: u32,
     z: u32,
     /// Height of the ground below the trunk.
@@ -358,15 +435,47 @@ impl Tree {
         let [x, z] = if swap { [z, x] } else { [x, z] };
         [if mirror_x { -x } else { x }, if mirror_z { -z } else { z }]
     }
+
+    /// The places of all its wood. The first is the lowest block of the trunk, on the ground.
+    pub fn logs(&self) -> impl Iterator<Item = BlockPos> + use<> {
+        let (x, z) = (self.x as i32, self.z as i32);
+        let heights = self.ground as i32 + 1..=(self.ground + self.trunk) as i32;
+        heights.filter_map(move |y| BlockPos::new(x, y, z))
+    }
+
+    /// The places that leaves can take in a square around the trunk, which other trees or the
+    /// ground can take instead.
+    fn leaves(&self) -> impl Iterator<Item = [u32; 3]> {
+        let reach = LEAF_REACH as i32;
+        let top = self.ground + self.trunk;
+        self.crown
+            .iter()
+            .flat_map(move |&(up, middle, radius_squared)| {
+                let [middle_x, middle_z] = self.turned(middle);
+                (-reach..=reach)
+                    .flat_map(move |z| (-reach..=reach).map(move |x| [x, z]))
+                    .filter(move |[x, z]| {
+                        (x - middle_x).pow(2) + (z - middle_z).pow(2) <= radius_squared
+                    })
+                    .map(move |[x, z]| {
+                        [
+                            self.x.saturating_add_signed(x),
+                            top.saturating_add_signed(up),
+                            self.z.saturating_add_signed(z),
+                        ]
+                    })
+            })
+    }
 }
 
 /// Generates the chunks of one world.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WorldGenerator {
     seed: u64,
     settings: Settings<u16>,
     spawn: BlockPos,
     deposits: Vec<Deposit>,
+    forests: Vec<Forest>,
 }
 
 impl WorldGenerator {
@@ -378,12 +487,13 @@ impl WorldGenerator {
         let settings = settings
             .map_blocks(|id| numbers.number(id).ok_or_else(|| MissingNumber(id.clone())))?;
         let spawn = find_spawn(seed, &settings);
-        let deposits = place_deposits(seed, &settings.deposits, spawn);
+        let (deposits, forests) = place_resources(seed, &settings, spawn);
         Ok(Self {
             seed,
             settings,
             spawn,
             deposits,
+            forests,
         })
     }
 
@@ -396,9 +506,29 @@ impl WorldGenerator {
         &self.deposits
     }
 
+    pub fn forests(&self) -> &[Forest] {
+        &self.forests
+    }
+
+    /// How long a tree in a forest is gone before it grows back, in minutes.
+    pub fn regrow_minutes(&self) -> u16 {
+        self.settings.forests.regrow_minutes
+    }
+
+    /// The number of the block that trunks are made of.
+    pub fn trunk(&self) -> u16 {
+        self.settings.trees.trunk
+    }
+
     /// Generates one chunk. The result depends only on the position and this generator.
     pub fn chunk(&self, pos: ChunkPos) -> Chunk {
-        let mut area = Area::new(pos);
+        let corner = [pos.x(), pos.y(), pos.z()].map(|at| at * CHUNK_SIZE);
+        Chunk::from_numbers(self.area(corner).blocks)
+    }
+
+    /// Generates as much as a chunk, from any place on.
+    fn area(&self, corner: [u32; 3]) -> Area {
+        let mut area = Area::new(corner);
         // Later steps replace blocks of earlier ones, so the order matters. Each step
         // covers everything that reaches into the chunk, wherever it starts.
         self.add_ground(&mut area);
@@ -406,7 +536,68 @@ impl WorldGenerator {
         self.add_bottom(&mut area);
         self.add_deposits_and_plants(&mut area);
         self.add_trees(&mut area);
-        Chunk::from_numbers(area.blocks)
+        area
+    }
+
+    /// The tree of a forest that has wood at this place, if there is one.
+    pub fn forest_tree(&self, pos: BlockPos) -> Option<Tree> {
+        let near = |forest: &Forest| forest.is_near(pos.x(), pos.z(), LEAF_REACH);
+        if !self.forests.iter().any(near) {
+            return None;
+        }
+        let spacing = u32::from(self.settings.forests.spacing);
+        let cells = |at: u32| at.saturating_sub(LEAF_REACH) / spacing..=(at + LEAF_REACH) / spacing;
+        cells(pos.z())
+            .flat_map(|cell_z| cells(pos.x()).map(move |cell_x| (cell_x, cell_z)))
+            .filter_map(|(cell_x, cell_z)| self.tree_of_forest(cell_x, cell_z))
+            .find(|tree| tree.logs().any(|log| log == pos))
+    }
+
+    /// The blocks that a tree needs to be whole after all its wood was cut. `None` if it has no room:
+    /// where it was and one block around it, there may only be nothing or what was generated there.
+    /// So whatever a player built keeps it away. The same goes for land that is not loaded.
+    pub fn regrow(
+        &self,
+        tree: &Tree,
+        block_at: impl Fn(BlockPos) -> Option<u16>,
+    ) -> Option<Vec<(BlockPos, u16)>> {
+        // All of the wood was gone, so a player placed what is there now.
+        if tree.logs().any(|pos| block_at(pos) != Some(AIR)) {
+            return None;
+        }
+        let logs = (tree.logs()).map(|pos| (pos, self.settings.trees.trunk));
+        let leaves = (tree.leaves())
+            .filter_map(|[x, y, z]| BlockPos::new(x as i32, y as i32, z as i32))
+            .map(|pos| (pos, self.settings.trees.leaves));
+        let mut blocks: Vec<_> = logs.chain(leaves).collect();
+        // What was generated there, from one block below the tree on.
+        let corner = |axis: fn(BlockPos) -> u32, size: u32| {
+            let lowest = blocks.iter().map(|&(pos, _)| axis(pos)).min();
+            let start = lowest.unwrap_or(0).saturating_sub(1);
+            start.min(size - CHUNK_SIZE)
+        };
+        let area = self.area([
+            corner(BlockPos::x, WORLD_SIZE),
+            corner(BlockPos::y, WORLD_HEIGHT),
+            corner(BlockPos::z, WORLD_SIZE),
+        ]);
+        // Without the leaves where the ground or the wood of other trees comes first.
+        blocks.retain(|&(pos, block)| area.get(pos) == Some(block));
+
+        let around = |at: u32| at as i32 - 1..=at as i32 + 1;
+        let has_room = |pos: BlockPos| {
+            let mut places = around(pos.y()).flat_map(|y| {
+                around(pos.z())
+                    .flat_map(move |z| around(pos.x()).filter_map(move |x| BlockPos::new(x, y, z)))
+            });
+            places.all(|pos| {
+                let block = block_at(pos);
+                block.is_some() && (block == Some(AIR) || block == area.get(pos))
+            })
+        };
+        let ground = BlockPos::new(tree.x as i32, tree.ground as i32, tree.z as i32)?;
+        let stands = block_at(ground).is_some_and(|block| block != AIR);
+        (stands && blocks.iter().all(|&(pos, _)| has_room(pos))).then_some(blocks)
     }
 
     fn add_ground(&self, area: &mut Area) {
@@ -489,49 +680,72 @@ impl WorldGenerator {
     }
 
     fn add_trees(&self, area: &mut Area) {
-        let spacing = u32::from(self.settings.trees.spacing);
-        let trees: Vec<_> = cells(area.z, LEAF_REACH, spacing)
-            .flat_map(|cell_z| {
-                cells(area.x, LEAF_REACH, spacing).map(move |cell_x| (cell_x, cell_z))
-            })
-            .filter_map(|(cell_x, cell_z)| self.tree(cell_x, cell_z))
-            .collect();
-
-        // All leaves come before all trunks, so trees that touch keep their trunks.
-        for tree in &trees {
-            let top = tree.ground + tree.trunk;
-            for &(up, middle, radius_squared) in tree.crown {
-                let y = top.saturating_add_signed(up);
-                let [middle_x, middle_z] = tree.turned(middle);
-                for z in overlap(area.z, tree.z, LEAF_REACH) {
-                    for x in overlap(area.x, tree.x, LEAF_REACH) {
-                        let from_x = x as i32 - tree.x as i32 - middle_x;
-                        let from_z = z as i32 - tree.z as i32 - middle_z;
-                        let inside = from_x.pow(2) + from_z.pow(2) <= radius_squared;
-                        if inside && y > area.ground(x, z) {
-                            area.set(x, y, z, self.settings.trees.leaves);
-                        }
-                    }
-                }
+        let mut trees = Vec::new();
+        for (cell_x, cell_z) in tree_cells(area, self.settings.trees.spacing) {
+            trees.extend(self.single_tree(cell_x, cell_z));
+        }
+        // Most land has no forest near.
+        let middle = [area.x, area.z].map(|at| at + CHUNK_SIZE / 2);
+        let reach = CHUNK_SIZE / 2 + LEAF_REACH;
+        if (self.forests.iter()).any(|forest| forest.is_near(middle[0], middle[1], reach)) {
+            for (cell_x, cell_z) in tree_cells(area, self.settings.forests.spacing) {
+                trees.extend(self.tree_of_forest(cell_x, cell_z));
             }
         }
-        for tree in &trees {
-            for y in tree.ground + 1..=tree.ground + tree.trunk {
-                area.set(tree.x, y, tree.z, self.settings.trees.trunk);
+
+        // All leaves come before all trunks, so trees that touch keep their trunks.
+        for [x, y, z] in trees.iter().flat_map(Tree::leaves) {
+            if area.has_column(x, z) && y > area.ground(x, z) {
+                area.set(x, y, z, self.settings.trees.leaves);
             }
+        }
+        for pos in trees.iter().flat_map(Tree::logs) {
+            area.set(pos.x(), pos.y(), pos.z(), self.settings.trees.trunk);
         }
     }
 
-    /// The tree in one square of the tree grid, if it has one.
-    fn tree(&self, cell_x: u32, cell_z: u32) -> Option<Tree> {
-        let spacing = u32::from(self.settings.trees.spacing);
+    /// The tree in one square of the grid of single trees, if it has one.
+    fn single_tree(&self, cell_x: u32, cell_z: u32) -> Option<Tree> {
+        let Trees {
+            spacing, percent, ..
+        } = self.settings.trees;
         let mut random = Random::new(self.seed, Purpose::Tree, [cell_x, cell_z, 0, 0]);
-        if !random.percent(self.settings.trees.percent) {
+        if !random.percent(percent) {
             return None;
         }
+        let spacing = u32::from(spacing);
         let x = cell_x * spacing + random.below(spacing);
         let z = cell_z * spacing + random.below(spacing);
-        let trunk = TRUNK_HEIGHT.0 + random.below(TRUNK_HEIGHT.1 - TRUNK_HEIGHT.0 + 1);
+        let tree = self.tree(random, x, z, TRUNK_HEIGHT.0)?;
+        // Forests have their own.
+        let in_forest = |forest: &Forest| forest.is_near(x, z, LEAF_REACH);
+        (!self.forests.iter().any(in_forest)).then_some(tree)
+    }
+
+    /// The tree in one square of the grid of trees in forests, if it has one.
+    fn tree_of_forest(&self, cell_x: u32, cell_z: u32) -> Option<Tree> {
+        let Forests {
+            spacing, percent, ..
+        } = self.settings.forests;
+        let mut random = Random::new(self.seed, Purpose::ForestTree, [cell_x, cell_z, 0, 0]);
+        if !random.percent(percent) {
+            return None;
+        }
+        let spacing = u32::from(spacing);
+        // One less than the square is wide, so that there is a way between all trunks.
+        let x = cell_x * spacing + random.below(spacing - 1);
+        let z = cell_z * spacing + random.below(spacing - 1);
+        let depth = self.forests.iter().find_map(|forest| forest.depth(x, z))?;
+        let edge = noise(self.seed, Purpose::ForestEdge, 0, FOREST_BAYS, x, z) * FOREST_EDGE;
+        if f64::from(depth) < edge {
+            return None;
+        }
+        self.tree(random, x, z, FOREST_TRUNK)
+    }
+
+    /// A tree with its trunk in this column, unless it cannot be there.
+    fn tree(&self, mut random: Random, x: u32, z: u32, shortest: u32) -> Option<Tree> {
+        let trunk = shortest + random.below(TRUNK_HEIGHT.1 - shortest + 1);
         let crown = CROWNS[random.below(CROWNS.len() as u32) as usize];
         let turn = [0; 3].map(|_| random.below(2) == 1);
 
@@ -556,9 +770,16 @@ impl WorldGenerator {
     }
 }
 
-/// The chunk being generated. Its methods take world coordinates.
+/// The squares of a grid of trees that can reach into an area.
+fn tree_cells(area: &Area, spacing: u8) -> impl Iterator<Item = (u32, u32)> + use<> {
+    let cells_x = cells(area.x, LEAF_REACH, spacing.into());
+    let cells_z = cells(area.z, LEAF_REACH, spacing.into());
+    cells_z.flat_map(move |z| cells_x.clone().map(move |x| (x, z)))
+}
+
+/// The chunk being generated, or as much land from another place on. Its methods take world coordinates.
 struct Area {
-    /// The lowest block of the chunk.
+    /// The lowest block.
     x: u32,
     y: u32,
     z: u32,
@@ -569,11 +790,11 @@ struct Area {
 }
 
 impl Area {
-    fn new(pos: ChunkPos) -> Self {
+    fn new([x, y, z]: [u32; 3]) -> Self {
         Self {
-            x: pos.x() * CHUNK_SIZE,
-            y: pos.y() * CHUNK_SIZE,
-            z: pos.z() * CHUNK_SIZE,
+            x,
+            y,
+            z,
             blocks: vec![AIR; chunk::VOLUME],
             ground: Vec::with_capacity((CHUNK_SIZE * CHUNK_SIZE) as usize),
         }
@@ -585,17 +806,31 @@ impl Area {
             .flat_map(move |z| (start_x..start_x + CHUNK_SIZE).map(move |x| (x, z)))
     }
 
-    /// Only for columns inside the chunk.
+    /// Only for columns inside the area.
     fn ground(&self, x: u32, z: u32) -> u32 {
         self.ground[((z - self.z) * CHUNK_SIZE + (x - self.x)) as usize]
     }
 
-    /// Does nothing outside the chunk.
-    fn set(&mut self, x: u32, y: u32, z: u32, block: u16) {
+    fn has_column(&self, x: u32, z: u32) -> bool {
+        let is_in = |at: u32, start: u32| (start..start + CHUNK_SIZE).contains(&at);
+        is_in(x, self.x) && is_in(z, self.z)
+    }
+
+    /// Where a block is in the area, if it is there.
+    fn local(&self, x: u32, y: u32, z: u32) -> Option<LocalPos> {
         let local = |at: u32, start: u32| at as i32 - start as i32;
-        if let Some(pos) = LocalPos::new(local(x, self.x), local(y, self.y), local(z, self.z)) {
+        LocalPos::new(local(x, self.x), local(y, self.y), local(z, self.z))
+    }
+
+    /// Does nothing outside the area.
+    fn set(&mut self, x: u32, y: u32, z: u32, block: u16) {
+        if let Some(pos) = self.local(x, y, z) {
             self.blocks[pos.index()] = block;
         }
+    }
+
+    fn get(&self, pos: BlockPos) -> Option<u16> {
+        Some(self.blocks[self.local(pos.x(), pos.y(), pos.z())?.index()])
     }
 }
 
@@ -614,15 +849,16 @@ fn ground_height<B>(seed: u64, settings: &Settings<B>, x: u32, z: u32) -> u32 {
     let hills: f64 = (0..)
         .zip(&settings.hills)
         .map(|(layer, hills)| {
-            f64::from(hills.height) * noise(seed, layer, u32::from(hills.size), x, z)
+            f64::from(hills.height)
+                * noise(seed, Purpose::Hills, layer, u32::from(hills.size), x, z)
         })
         .sum();
     u32::from(settings.base_height) + hills as u32
 }
 
 /// Smooth noise from 0 to 1: random values at grid points `size` apart, blended between.
-fn noise(seed: u64, layer: u32, size: u32, x: u32, z: u32) -> f64 {
-    let value = |x, z| Random::new(seed, Purpose::Hills, [layer, x, z, 0]).fraction();
+fn noise(seed: u64, purpose: Purpose, layer: u32, size: u32, x: u32, z: u32) -> f64 {
+    let value = |x, z| Random::new(seed, purpose, [layer, x, z, 0]).fraction();
     let blend = |a: f64, b: f64, at: u32| {
         let t = f64::from(at) / f64::from(size);
         a + (b - a) * (t * t * (3.0 - 2.0 * t))
@@ -655,60 +891,89 @@ fn find_spawn<B>(seed: u64, settings: &Settings<B>) -> BlockPos {
         .expect("settings keep the ground below the top of the world")
 }
 
-/// Places every deposit so that no quadrant has all kinds.
+/// Places all deposits and forests so that no quadrant has every resource.
 ///
 /// Each kind skips one quadrant and forms one cluster in each of the others. There are at
 /// least as many kinds as quadrants, so every quadrant is skipped by some kind.
-fn place_deposits(seed: u64, settings: &Deposits<u16>, spawn: BlockPos) -> Vec<Deposit> {
+fn place_resources(
+    seed: u64,
+    settings: &Settings<u16>,
+    spawn: BlockPos,
+) -> (Vec<Deposit>, Vec<Forest>) {
     let mut random = Random::new(seed, Purpose::Deposits, [0; 4]);
-    let mut kinds: Vec<_> = settings.kinds.iter().collect();
+    let deposit_width = u32::from(settings.deposits.width);
+    let deposit_kinds = settings.deposits.kinds.iter();
+    // Without a block, it is the forests.
+    let mut kinds: Vec<_> = deposit_kinds
+        .map(|kind| (Some(kind.block), kind.count))
+        .chain([(None, settings.forests.count)])
+        .collect();
     random.shuffle(&mut kinds);
     let mut quadrants = [0, 1, 2, 3];
     random.shuffle(&mut quadrants);
 
-    let mut deposits = Vec::new();
-    for (position, kind) in kinds.into_iter().enumerate() {
+    let (mut deposits, mut forests) = (Vec::new(), Vec::new());
+    let mut free = Free {
+        spawn,
+        spawn_distance: settings.deposits.spawn_distance.into(),
+        taken: HashSet::new(),
+    };
+    for (position, (block, count)) in kinds.into_iter().enumerate() {
         let skipped = quadrants[position % QUADRANTS];
-        let mut remaining = usize::from(kind.count);
+        let mut remaining = usize::from(count);
         let used = (0..QUADRANTS as u32).filter(|&quadrant| quadrant != skipped);
         for (clusters_left, quadrant) in (1..QUADRANTS).rev().zip(used) {
             let size = remaining.div_ceil(clusters_left);
             remaining -= size;
-            for plot in cluster(&mut random, quadrant, size, settings, spawn, &deposits) {
-                let width = u32::from(settings.width);
+            let Some(block) = block else {
+                let plots = settings.forests.plots.into();
+                let cluster = cluster(&mut random, quadrant, size, plots, &mut free);
+                forests.extend(cluster.into_iter().map(|plot| Forest { plot, plots }));
+                continue;
+            };
+            for plot in cluster(&mut random, quadrant, size, 1, &mut free) {
                 deposits.push(Deposit {
-                    block: kind.block,
+                    block,
                     plot,
-                    x: plot.x() * PLOT_SIZE + random.below(PLOT_SIZE - width + 1),
-                    z: plot.z() * PLOT_SIZE + random.below(PLOT_SIZE - width + 1),
-                    width,
+                    x: plot.x() * PLOT_SIZE + random.below(PLOT_SIZE - deposit_width + 1),
+                    z: plot.z() * PLOT_SIZE + random.below(PLOT_SIZE - deposit_width + 1),
+                    width: deposit_width,
                 });
             }
         }
     }
-    deposits
+    (deposits, forests)
 }
 
-/// Picks `size` free plots close to a random place in the quadrant.
+/// Which plots can still get a resource.
+struct Free {
+    spawn: BlockPos,
+    spawn_distance: u32,
+    taken: HashSet<PlotPos>,
+}
+
+/// Picks `count` free squares of plots close to a random place in the quadrant, and takes them.
+/// Returns the plot of each with the lowest coordinates.
 fn cluster(
     random: &mut Random,
     quadrant: u32,
-    size: usize,
-    settings: &Deposits<u16>,
-    spawn: BlockPos,
-    deposits: &[Deposit],
+    count: usize,
+    width: u32,
+    free: &mut Free,
 ) -> Vec<PlotPos> {
     let start_x = quadrant % 2 * QUADRANT_PLOTS;
     let start_z = quadrant / 2 * QUADRANT_PLOTS;
     let center_x = start_x + random.below(QUADRANT_PLOTS);
     let center_z = start_z + random.below(QUADRANT_PLOTS);
 
-    let mut plots: Vec<_> = (start_z..start_z + QUADRANT_PLOTS)
-        .flat_map(|z| (start_x..start_x + QUADRANT_PLOTS).map(move |x| (x, z)))
+    // Whole squares only.
+    let starts = QUADRANT_PLOTS + 1 - width;
+    let mut plots: Vec<_> = (start_z..start_z + starts)
+        .flat_map(|z| (start_x..start_x + starts).map(move |x| (x, z)))
         .filter_map(|(x, z)| PlotPos::new(x as i32, z as i32))
-        .filter(|&plot| {
-            plot_distance_squared(plot, spawn) > u32::from(settings.spawn_distance).pow(2)
-                && deposits.iter().all(|deposit| deposit.plot != plot)
+        .filter(|&corner| {
+            plots_from(corner, width)
+                .all(|plot| plot_distance_squared(plot, free.spawn) > free.spawn_distance.pow(2))
         })
         .map(|plot| {
             let distance_squared =
@@ -718,7 +983,17 @@ fn cluster(
         })
         .collect();
     plots.sort_unstable();
-    plots.into_iter().take(size).map(|(_, plot)| plot).collect()
+    let mut picked = Vec::new();
+    for (_, corner) in plots {
+        if picked.len() == count {
+            break;
+        }
+        if plots_from(corner, width).all(|plot| !free.taken.contains(&plot)) {
+            free.taken.extend(plots_from(corner, width));
+            picked.push(corner);
+        }
+    }
+    picked
 }
 
 /// Horizontal distance from a position to the closest block of a plot, squared.
@@ -738,6 +1013,8 @@ enum Purpose {
     Plant,
     Tree,
     Deposits,
+    ForestTree,
+    ForestEdge,
 }
 
 /// Random numbers that depend only on the seed, purpose and place.

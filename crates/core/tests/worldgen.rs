@@ -3,18 +3,12 @@ use std::time::{Duration, Instant};
 
 use game_core::catalog::{AIR, Catalog, ITEMS, ItemNumbers};
 use game_core::chunk::Chunk;
-use game_core::position::{BlockPos, ChunkPos, LocalPos};
-use game_core::worldgen::{MissingNumber, Settings, SettingsError, WorldGenerator};
+use game_core::position::{BlockPos, ChunkPos, LocalPos, PlotPos};
+use game_core::worldgen::{Forest, MissingNumber, Settings, SettingsError, WorldGenerator};
 
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 
-const DEPOSITS: [&str; 5] = [
-    "wood_deposit",
-    "stone_deposit",
-    "ore_deposit",
-    "fiber_deposit",
-    "coal_deposit",
-];
+const DEPOSITS: [&str; 3] = ["ore_deposit", "fiber_deposit", "coal_deposit"];
 
 fn catalog() -> Catalog {
     Catalog::parse(&ITEMS).unwrap()
@@ -99,20 +93,19 @@ fn chunks_do_not_depend_on_generation_order() {
 #[test]
 fn fixed_seed_gives_the_expected_world() {
     let generator = generator(42);
-    let deposit_chunks = generator
-        .deposits()
-        .iter()
-        .map(|deposit| ChunkPos::new(deposit.plot().x() as i32, 1, deposit.plot().z() as i32))
-        .map(Option::unwrap);
+    let deposits = generator.deposits().iter().map(|deposit| deposit.plot());
+    let forests = generator.forests().iter().flat_map(Forest::plots);
+    let resource_chunks = (deposits.chain(forests))
+        .map(|plot| ChunkPos::new(plot.x() as i32, 1, plot.z() as i32).unwrap());
     // FNV-1a over the compact form of all chunks.
     let checksum = sample_chunks()
         .into_iter()
-        .chain(deposit_chunks)
+        .chain(resource_chunks)
         .flat_map(|pos| generator.chunk(pos).encode())
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 1_889_264_257_867_376_692);
+    assert_eq!(checksum, 461_273_016_261_322_121);
 }
 
 #[test]
@@ -354,14 +347,28 @@ fn no_quarter_of_the_world_is_rich_in_every_resource() {
                 }
             }
         }
+        for forest in generator.forests() {
+            assert_eq!(forest.plots().count(), 4);
+            let first = forest.plots().next().unwrap();
+            let quadrant = first.x() / 32 + first.z() / 32 * 2;
+            *counts.entry(("forest", quadrant)).or_default() += 1;
+            for plot in forest.plots() {
+                assert!(plots.insert(plot), "seed {seed}: two resources in {plot:?}");
+                assert_eq!(plot.x() / 32 + plot.z() / 32 * 2, quadrant);
+                let away =
+                    |plot: u32, at: u32| at.abs_diff(at.clamp(plot * 32, plot * 32 + 31)).pow(2);
+                assert!(away(plot.x(), spawn.x()) + away(plot.z(), spawn.z()) >= 64 * 64);
+            }
+        }
         let count = |id, quadrant| counts.get(&(id, quadrant)).copied().unwrap_or(0);
-        for id in DEPOSITS {
+        let resources = || DEPOSITS.into_iter().chain(["forest"]);
+        for id in resources() {
             let total: u32 = (0..4).map(|quadrant| count(id, quadrant)).sum();
             assert_eq!(total, 12, "seed {seed}: {id}");
         }
         for quadrant in 0..4 {
             assert!(
-                DEPOSITS.iter().any(|id| count(id, quadrant) <= 1),
+                resources().any(|id| count(id, quadrant) == 0),
                 "seed {seed}: quadrant {quadrant} has everything"
             );
         }
@@ -396,6 +403,245 @@ fn deposits_are_visible_patches_inside_one_plot() {
         assert_eq!(width(columns.iter().map(|c| c.0).collect()), 7);
         assert_eq!(width(columns.iter().map(|c| c.1).collect()), 7);
     }
+}
+
+fn at(x: u32, y: u32, z: u32) -> BlockPos {
+    BlockPos::new(x as i32, y as i32, z as i32).unwrap()
+}
+
+/// Every trunk in some plots, by the place of its lowest block.
+fn trunks(world: &mut World, plots: impl Iterator<Item = PlotPos>) -> Vec<[u32; 3]> {
+    let mut trunks = Vec::new();
+    for plot in plots {
+        for (x, z) in (0..32).flat_map(|z| (0..32).map(move |x| (x, z))) {
+            let (x, z) = (plot.x() * 32 + x, plot.z() * 32 + z);
+            let above = world.ground(x, z) + 1;
+            if world.block(x, above, z) == "log" {
+                trunks.push([x, above, z]);
+            }
+        }
+    }
+    trunks
+}
+
+#[test]
+fn every_plot_of_a_forest_has_many_trees_and_other_land_has_few() {
+    let mut world = World::new(9);
+    let forests = world.generator.forests().to_vec();
+    let of_forests: HashSet<_> = forests.iter().flat_map(Forest::plots).collect();
+    for forest in &forests {
+        for plot in forest.plots() {
+            let trees = trunks(&mut world, [plot].into_iter());
+            assert!(
+                (20..=50).contains(&trees.len()),
+                "{plot:?}: {}",
+                trees.len()
+            );
+            for [x, y, z] in trees {
+                let tree = world.generator.forest_tree(at(x, y, z)).unwrap();
+                let first = tree.logs().next().unwrap();
+                assert_eq!([first.x(), first.y(), first.z()], [x, y, z]);
+                assert!(tree.logs().all(|pos| world.block(x, pos.y(), z) == "log"));
+            }
+        }
+    }
+    let others = (0..64).map(|i| PlotPos::new(20 + i % 8, 20 + i / 8).unwrap());
+    let others: Vec<_> = others.filter(|plot| !of_forests.contains(plot)).collect();
+    let trees = trunks(&mut world, others.iter().copied());
+    let average = trees.len() as f64 / others.len() as f64;
+    assert!((2.0..6.0).contains(&average), "{average}");
+    let of_forest = |&[x, y, z]: &[u32; 3]| world.generator.forest_tree(at(x, y, z)).is_some();
+    assert!(!trees.iter().any(of_forest));
+}
+
+#[test]
+fn players_can_walk_through_a_forest() {
+    let mut world = World::new(9);
+    for forest in world.generator.forests().to_vec() {
+        // Where someone can stand, and how high.
+        let mut open = HashMap::new();
+        for plot in forest.plots() {
+            for (x, z) in (0..32).flat_map(|z| (0..32).map(move |x| (x, z))) {
+                let (x, z) = (plot.x() * 32 + x, plot.z() * 32 + z);
+                let ground = world.ground(x, z);
+                let room = |world: &mut World, up| {
+                    ["", "fiber_plant"].contains(&world.block(x, ground + up, z))
+                };
+                if room(&mut world, 1) && room(&mut world, 2) {
+                    open.insert((x, z), (ground, room(&mut world, 3)));
+                }
+            }
+        }
+        let columns = open.len();
+        let mut reached = 0;
+        let start = forest.plots().next().unwrap();
+        let mut next = vec![(start.x() * 32, start.z() * 32)];
+        let mut left = open.clone();
+        left.remove(&next[0]);
+        while let Some((x, z)) = next.pop() {
+            reached += 1;
+            let (ground, can_jump) = open[&(x, z)];
+            for at in [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] {
+                let can_go = |&(there, _): &(u32, bool)| there <= ground + u32::from(can_jump);
+                if left.get(&at).is_some_and(can_go) {
+                    left.remove(&at);
+                    next.push(at);
+                }
+            }
+        }
+        assert!(reached * 100 > 64 * 64 * 90, "{reached} of {columns}");
+    }
+}
+
+/// A forest of which a part was cut, and the blocks there.
+struct Cut {
+    world: World,
+    /// What differs from the generated world.
+    changed: HashMap<BlockPos, u16>,
+}
+
+impl Cut {
+    fn block(&mut self, pos: BlockPos) -> u16 {
+        if let Some(&block) = self.changed.get(&pos) {
+            return block;
+        }
+        let id = self.world.block(pos.x(), pos.y(), pos.z()).to_owned();
+        self.world.numbers.number(&id).unwrap_or(AIR)
+    }
+
+    /// Lets the tree grow whose trunk starts at `first`, and returns whether it did.
+    fn grow(&mut self, first: BlockPos) -> bool {
+        let tree = self.world.generator.forest_tree(first).unwrap();
+        let (x, z) = (first.x(), first.z());
+        let around = |at: u32| at as i32 - 8..=at as i32 + 8;
+        let mut blocks = HashMap::new();
+        for y in first.y() as i32 - 3..first.y() as i32 + 12 {
+            for (x, z) in around(z).flat_map(|z| around(x).map(move |x| (x, z))) {
+                if let Some(pos) = BlockPos::new(x, y, z) {
+                    blocks.insert(pos, self.block(pos));
+                }
+            }
+        }
+        let grown = (self.world.generator).regrow(&tree, |pos| blocks.get(&pos).copied());
+        let grows = grown.is_some();
+        self.changed.extend(grown.into_iter().flatten());
+        grows
+    }
+
+    fn remove(&mut self, blocks: &[BlockPos]) {
+        self.changed.extend(blocks.iter().map(|&pos| (pos, AIR)));
+    }
+
+    /// Whether everything is again as it was generated, apart from `but`.
+    fn is_whole_but(&mut self, but: &[BlockPos]) -> bool {
+        let changed = self.changed.clone();
+        self.changed.clear();
+        let same =
+            (changed.iter()).all(|(pos, &block)| but.contains(pos) || self.block(*pos) == block);
+        self.changed = changed;
+        same
+    }
+}
+
+fn beside(pos: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
+    let [at_x, at_y, at_z] = [pos.x(), pos.y(), pos.z()].map(|at| at as i32);
+    BlockPos::new(at_x + x, at_y + y, at_z + z).unwrap()
+}
+
+/// All places with logs or leaves around a tree.
+fn wood_around(cut: &mut Cut, first: BlockPos, reach: i32) -> Vec<BlockPos> {
+    let sides = (-reach..=reach).flat_map(|z| (-reach..=reach).map(move |x| (x, z)));
+    let places = sides.flat_map(|(x, z)| (-2..10).map(move |y| beside(first, x, y, z)));
+    places
+        .filter(|pos| ["log", "leaves"].contains(&cut.world.block(pos.x(), pos.y(), pos.z())))
+        .collect()
+}
+
+#[test]
+fn a_cut_forest_grows_back_as_it_was_in_any_order() {
+    let mut cut = Cut {
+        world: World::new(9),
+        changed: HashMap::new(),
+    };
+    let forest = cut.world.generator.forests()[0].clone();
+    let trees = trunks(&mut cut.world, forest.plots());
+    for backwards in [false, true] {
+        let mut all = Vec::new();
+        for &[x, y, z] in &trees {
+            let first = at(x, y, z);
+            all.extend(wood_around(&mut cut, first, 3));
+        }
+        // Some leaves are left over, which stay where they are.
+        all.retain(|pos| pos.x() % 5 > 0 || cut.world.block(pos.x(), pos.y(), pos.z()) == "log");
+        cut.remove(&all);
+        assert!(!cut.is_whole_but(&[]));
+        let mut order = trees.clone();
+        if backwards {
+            order.reverse();
+        }
+        for [x, y, z] in order {
+            assert!(cut.grow(at(x, y, z)), "{x}, {z}");
+        }
+        assert!(cut.is_whole_but(&[]));
+    }
+}
+
+#[test]
+fn a_tree_grows_only_where_nothing_was_built() {
+    let mut cut = Cut {
+        world: World::new(9),
+        changed: HashMap::new(),
+    };
+    let forest = cut.world.generator.forests()[0].clone();
+    let trees = trunks(&mut cut.world, forest.plots());
+    let [stone, log, dirt] =
+        ["stone_brick", "log", "dirt"].map(|id| cut.world.numbers.number(id).unwrap());
+    let [x, y, z] = trees[trees.len() / 2];
+    let first = at(x, y, z);
+    let tree = cut.world.generator.forest_tree(first).unwrap();
+    let trunk: Vec<_> = tree.logs().collect();
+    let top = trunk[trunk.len() - 1];
+    // Every crown has leaves on all four sides of the top.
+    let (leaf, beyond) = (beside(top, 1, 0, 0), beside(top, 0, 4, 0));
+
+    for (place, block, grows) in [
+        // Nothing but the trunk is gone.
+        (first, AIR, true),
+        // In the trunk, in the leaves, beside the trunk, and in the ground beside it.
+        (first, stone, false),
+        (top, log, false),
+        (leaf, stone, false),
+        (beside(first, 1, 0, 1), stone, false),
+        (beside(first, 1, -1, 0), stone, false),
+        // The ground below the trunk is gone, or was filled up.
+        (beside(first, 0, -1, 0), AIR, false),
+        (beside(first, 0, -1, 0), dirt, false),
+        // The ground beside it is gone, which is no building.
+        (beside(first, 1, -1, 0), AIR, true),
+        // Far enough above.
+        (beyond, stone, true),
+    ] {
+        cut.changed.clear();
+        cut.remove(&trunk);
+        cut.changed.insert(place, block);
+        let before = cut.changed.clone();
+        assert_eq!(cut.grow(first), grows, "{block} at {place:?}");
+        if grows {
+            let but = if trunk.contains(&place) {
+                vec![]
+            } else {
+                vec![place]
+            };
+            assert!(cut.is_whole_but(&but));
+            assert!(but.iter().all(|pos| cut.changed[pos] == block));
+        } else {
+            assert_eq!(cut.changed, before);
+        }
+    }
+    // The trunk is still there, or the land is not loaded.
+    cut.changed.clear();
+    assert!(!cut.grow(first));
+    assert!(cut.world.generator.regrow(&tree, |_| None).is_none());
 }
 
 #[test]
@@ -436,8 +682,8 @@ fn rejects_settings_with_wrong_blocks() {
     assert!(matches!(error, SettingsError::GroundNotSolid(id) if id == "fiber_plant"));
     let error = parse_with("\"bedrock\"", "\"fiber_plant\"");
     assert!(matches!(error, SettingsError::GroundNotSolid(id) if id == "fiber_plant"));
-    let error = parse_with("\"ore_deposit\"", "\"wood_deposit\"");
-    assert!(matches!(error, SettingsError::DuplicateDeposit(id) if id == "wood_deposit"));
+    let error = parse_with("\"ore_deposit\"", "\"coal_deposit\"");
+    assert!(matches!(error, SettingsError::DuplicateDeposit(id) if id == "coal_deposit"));
 }
 
 #[test]
@@ -449,10 +695,16 @@ fn rejects_settings_out_of_range() {
         ("percent = 2\n", "percent = 101\n"),
         ("spacing = 12", "spacing = 0"),
         ("spacing = 8", "spacing = 0"),
+        ("spacing = 4", "spacing = 3"),
+        ("percent = 62", "percent = 101"),
+        ("plots = 2", "plots = 0"),
+        ("plots = 2", "plots = 5"),
+        ("count = 12", "count = 60"),
+        ("    { block = \"ore_deposit\", count = 12 },\n", ""),
         ("radius = 2", "radius = 0"),
         ("width = 8", "width = 33"),
         ("width = 8", "width = 0"),
-        ("count = 12", "count = 255"),
+        ("\", count = 12", "\", count = 255"),
     ];
     for (from, to) in cases {
         let error = parse_with(from, to);

@@ -9,10 +9,12 @@ layers.pebbles = { kind = "pebbles", color = 3, strength = 0.6 }
 
 [item.wood_deposit]
 name = "Wood deposit"
+retired = true
 block.look.lumps.color = "honey"
 
 [item.stone_deposit]
 name = "Stone deposit"
+retired = true
 block.look.lumps.color = "mushroom_light"
 
 [item.ore_deposit]

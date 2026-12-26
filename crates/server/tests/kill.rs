@@ -66,6 +66,8 @@ fn save_until_killed() {
                     allowed: (0..=count % 3).map(|n| n.to_string()).collect(),
                 },
             )],
+            cut_trees: vec![(BlockPos::new(96, 0, 96).unwrap(), Some(count.into()))],
+            steps: Some(count.into()),
         });
         saver.wait().unwrap();
         println!("\n{count}");
@@ -100,6 +102,9 @@ fn saved_count(path: &Path) -> u16 {
     let estate = "SELECT x, (SELECT count(*) FROM allowed) FROM plots";
     let estate = file.query_row(estate, [], |row| Ok((row.get(0)?, row.get(1)?)));
     assert_eq!(estate.unwrap(), (counts[0] % 64, 1 + counts[0] % 3));
+    let trees = "SELECT due, (SELECT steps FROM world) FROM cut_trees";
+    let trees = file.query_row(trees, [], |row| Ok((row.get(0)?, row.get(1)?)));
+    assert_eq!(trees.unwrap(), (counts[0], counts[0]));
     counts[0]
 }
 

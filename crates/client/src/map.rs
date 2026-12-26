@@ -190,7 +190,8 @@ impl Map {
             let look = colored_look(block.and_then(|(_, block)| block.look.as_ref()), id);
             let is_shown = block.is_some() && look.pattern != Some(Pattern::Plant);
             self.colors.push(is_shown.then(|| look.colors[0]));
-            // Nobody can dig deposits. Only the bottom of the world is like that too, and retired.
+            // Nobody can dig deposits. The bottom of the world is like that too, but retired, as are
+            // kinds of deposits that are only in old worlds.
             let deposit = block.filter(|(item, block)| block.dig.is_none() && !item.retired);
             self.marks.push(deposit.map(|(item, _)| {
                 let lumps = look.lumps.as_ref().map(|lumps| lumps.color);
@@ -718,12 +719,14 @@ pub mod tests {
 
     /// The plot of the player, who is in its middle.
     pub const HERE: IVec2 = IVec2::new(20, 30);
-    const DEPOSITS: [(&str, IVec2); 4] = [
+    const DEPOSITS: [(&str, IVec2); 5] = [
         ("coal_deposit", IVec2::new(-1, 1)),
         ("ore_deposit", IVec2::new(1, 1)),
-        ("stone_deposit", IVec2::new(1, -1)),
+        ("fiber_deposit", IVec2::new(1, -1)),
+        // Retired, so it is not marked.
+        ("stone_deposit", IVec2::new(-1, -1)),
         // On the map, 115 blocks away, and not explored.
-        ("wood_deposit", IVec2::new(2, -3)),
+        ("ore_deposit", IVec2::new(2, -3)),
     ];
 
     pub struct Sample {
@@ -973,25 +976,17 @@ pub mod tests {
         assert_ne!(sample.color(HERE * SIZE + 5), plain);
         assert_ne!(sample.color((HERE + IVec2::X * 3) * SIZE + 9), plain);
 
-        assert_eq!(letters(&small(&mut sample.map)), ["C", "O", "S"]);
+        assert_eq!(letters(&small(&mut sample.map)), ["C", "F", "O"]);
         let names: Vec<_> = sample.map.kinds().iter().map(|mark| &mark.name).collect();
-        assert_eq!(names, ["Coal deposit", "Ore deposit", "Stone deposit"]);
+        assert_eq!(names, ["Coal deposit", "Fiber deposit", "Ore deposit"]);
+        assert_eq!(sample.map.deposits().count(), 3);
 
         // A deposit is found from the distance, and stays on the map.
         let north = middle - glam::vec2(0.0, 40.0);
         sample.map.explore(north, Instant::now());
         sample.map.explore(middle, Instant::now());
         sample.show(0.0, usize::MAX);
-        let names: Vec<_> = sample.map.kinds().iter().map(|mark| &mark.name).collect();
-        assert_eq!(
-            names,
-            [
-                "Coal deposit",
-                "Ore deposit",
-                "Stone deposit",
-                "Wood deposit"
-            ]
-        );
+        assert_eq!(sample.map.deposits().count(), 4);
     }
 
     #[test]
@@ -1006,7 +1001,7 @@ pub mod tests {
         let count = letters.len();
         letters.sort();
         letters.dedup();
-        assert_eq!((letters.len(), count), (5, 5));
+        assert_eq!((letters.len(), count), (3, 3));
     }
 
     #[test]

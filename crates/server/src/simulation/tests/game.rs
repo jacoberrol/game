@@ -118,6 +118,7 @@ impl Game {
                 && simulation.unsaved_players.iter().next().is_none()
                 && simulation.unsaved_storages.iter().next().is_none()
                 && simulation.unsaved_estates.iter().next().is_none()
+                && simulation.unsaved_trees.iter().next().is_none()
         });
     }
 

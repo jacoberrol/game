@@ -105,6 +105,18 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (owner, player)
     ) STRICT, WITHOUT ROWID;
 ",
+    // `steps` counts the steps of the simulation since the world was made. A tree is one that was
+    // cut, by the lowest block of its trunk, and grows back at step `due`.
+    "
+    ALTER TABLE world ADD COLUMN steps INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE cut_trees (
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        due INTEGER NOT NULL,
+        PRIMARY KEY (x, y, z)
+    ) STRICT, WITHOUT ROWID;
+",
 ];
 
 /// Marks the file as a world of this game. Spells "game".
@@ -137,6 +149,10 @@ pub struct Changes {
     pub storages: Vec<(BlockPos, Inventory)>,
     /// Everything that belongs to these players, which can be nothing.
     pub estates: Vec<(String, Estate)>,
+    /// When these cut trees grow back, or `None` if they do not wait any more.
+    pub cut_trees: Vec<(BlockPos, Option<u64>)>,
+    /// How many steps the world has run. Always there if anything else is.
+    pub steps: Option<u64>,
 }
 
 impl Changes {
@@ -197,6 +213,10 @@ pub struct WorldFile {
     /// What is in storage blocks, without the empty ones. The limit is not known here.
     pub(crate) storages: HashMap<BlockPos, Inventory>,
     pub(crate) plots: Plots,
+    /// When each cut tree grows back.
+    pub(crate) cut_trees: HashMap<BlockPos, u64>,
+    /// How many steps the world has run.
+    pub(crate) steps: u64,
     /// One for each generator thread.
     pub(crate) readers: Vec<Connection>,
     pub writer: Writer,
@@ -275,6 +295,23 @@ impl Writer {
                     .prepare_cached("INSERT INTO allowed (owner, player) VALUES (?, ?)")?
                     .execute([owner, player])?;
             }
+        }
+        for (tree, due) in &changes.cut_trees {
+            let (x, y, z) = (tree.x(), tree.y(), tree.z());
+            if let Some(due) = due {
+                transaction
+                    .prepare_cached("REPLACE INTO cut_trees (x, y, z, due) VALUES (?, ?, ?, ?)")?
+                    .execute(params![x, y, z, due.cast_signed()])?;
+            } else {
+                transaction
+                    .prepare_cached("DELETE FROM cut_trees WHERE x = ? AND y = ? AND z = ?")?
+                    .execute([x, y, z])?;
+            }
+        }
+        if let Some(steps) = changes.steps {
+            transaction
+                .prepare_cached("UPDATE world SET steps = ?")?
+                .execute([steps.cast_signed()])?;
         }
         transaction.commit()
     }
@@ -370,6 +407,8 @@ impl WorldFile {
         let players = load_players(&transaction, &numbers)?;
         let storages = load_storages(&transaction, &numbers)?;
         let plots = load_plots(&transaction)?;
+        let cut_trees = load_cut_trees(&transaction)?;
+        let steps = transaction.query_row("SELECT steps FROM world", [], |row| row.get(0))?;
         transaction.commit()?;
 
         let readers = (0..GENERATOR_THREADS)
@@ -382,6 +421,8 @@ impl WorldFile {
             players,
             storages,
             plots,
+            cut_trees,
+            steps: i64::cast_unsigned(steps),
             readers,
             writer: Writer {
                 path,
@@ -606,6 +647,18 @@ fn load_plots(transaction: &Transaction) -> Result<Plots, Error> {
     Ok(plots)
 }
 
+fn load_cut_trees(transaction: &Transaction) -> Result<HashMap<BlockPos, u64>, Error> {
+    let mut trees = HashMap::new();
+    let mut statement = transaction.prepare("SELECT x, y, z, due FROM cut_trees")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let tree = BlockPos::new(row.get(0)?, row.get(1)?, row.get(2)?);
+        let tree = tree.ok_or("it is damaged: a tree is outside the world")?;
+        trees.insert(tree, i64::cast_unsigned(row.get(3)?));
+    }
+    Ok(trees)
+}
+
 fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let reader = Connection::open_with_flags(path, flags)?;
@@ -756,6 +809,7 @@ mod tests {
     const VERSION_4: &str = include_str!("../tests/worlds/version-4.sql");
     const VERSION_5: &str = include_str!("../tests/worlds/version-5.sql");
     const VERSION_6: &str = include_str!("../tests/worlds/version-6.sql");
+    const VERSION_7: &str = include_str!("../tests/worlds/version-7.sql");
 
     fn items(ids: &[&str]) -> ItemFiles {
         let text = "name = \"\"\ncategory = \"\"";
@@ -997,7 +1051,7 @@ mod tests {
         let logins = "SELECT number || name FROM accounts UNION ALL SELECT state FROM invites";
         assert_eq!(read(&path, logins), ["7Ben", "used", "open", "takenback"]);
         // It has the same tables as a newer world after its migration.
-        let (_folder, newer) = world_from(VERSION_6);
+        let (_folder, newer) = world_from(VERSION_7);
         let tables = "SELECT sql FROM sqlite_schema WHERE sql NOT NULL ORDER BY name";
         assert_eq!(read(&path, tables), read(&newer, tables));
     }
@@ -1021,8 +1075,16 @@ mod tests {
 
         assert_eq!(
             files(&folder),
-            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+            [
+                "world.db",
+                "world.db-shm",
+                "world.db-wal",
+                "world.db.lock",
+                "world.db.v6-backup"
+            ]
         );
+        // Its time starts now, and no tree waits.
+        assert_eq!((world.steps, world.cut_trees.len()), (0, 0));
         assert_eq!((world.players.len(), world.storages.len()), (2, 2));
         let ann = world.plots.estate("Ann").unwrap();
         assert_eq!(ann.plots[0], plot(0, 63));
@@ -1036,6 +1098,31 @@ mod tests {
         let (_folder, path) = world_from(&sql);
         let error = error(WorldFile::open(&path, None));
         assert!(error.contains("a plot is outside the world"), "{error}");
+    }
+
+    #[test]
+    fn a_world_of_version_7_opens_with_its_time_and_cut_trees() {
+        let (folder, path) = world_from(VERSION_7);
+
+        let world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(
+            files(&folder),
+            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+        );
+        assert_eq!((world.players.len(), world.plots.owners().count()), (2, 2));
+        assert_eq!(world.steps, 5_000_000_000);
+        let tree = |x, y, z| BlockPos::new(x, y, z).unwrap();
+        let cut_trees = [
+            (tree(1300, 41, 200), 5_000_000_001),
+            (tree(7, 60, 2044), 5_000_024_000),
+        ];
+        assert_eq!(world.cut_trees, HashMap::from(cut_trees));
+
+        let sql = format!("{VERSION_7}; INSERT INTO cut_trees VALUES (1, 128, 1, 1)");
+        let (_folder, path) = world_from(&sql);
+        let error = error(WorldFile::open(&path, None));
+        assert!(error.contains("a tree is outside the world"), "{error}");
     }
 
     #[test]
@@ -1135,6 +1222,7 @@ mod tests {
             MIGRATIONS[3],
             MIGRATIONS[4],
             MIGRATIONS[5],
+            MIGRATIONS[6],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
         let open = |seed| WorldFile::open_with(&path, seed, items(&["stone"]), &newer);
@@ -1166,6 +1254,7 @@ mod tests {
             MIGRATIONS[3],
             MIGRATIONS[4],
             MIGRATIONS[5],
+            MIGRATIONS[6],
             "DROP TABLE players; DROP TABLE missing",
         ];
 

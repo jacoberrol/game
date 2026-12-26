@@ -131,7 +131,8 @@ inputs = { ore = 1, coal = 1 }
   `CatalogError` in `crates/core/src/catalog.rs` does this also for what the TOML reader finds.
 - **Items are retired, not deleted.** A retired item can't be crafted, but existing ones
   still work. The bottom of the world (`bottom` in `data/worldgen.toml`) is retired from the
-  start, which keeps it out of the endless inventory of solo players too.
+  start, which keeps it out of the endless inventory of solo players too. The deposits of wood and
+  stone are retired, because only worlds from before forests have them.
 - **Recipes can take any item as input,** and an item can have several recipes. The current
   "raw resources only" rule is a design check that can be relaxed without code changes to
   crafting.
@@ -243,7 +244,7 @@ Catalog changes take effect when the server restarts. To see an item while chang
   or generate chunks and encode them, and all players share one copy.
 - **The loop is in `crates/server/src/simulation.rs`,** which holds the state of the game, the order of
   everything in a step, and what goes out to players. What players do is in modules beside it by
-  topic: `blocks`, `claims`, `crafting` and `storages`. `joining` lets players in, `player` is what the server
+  topic: `blocks`, `claims`, `crafting` and `storages`. `forests` lets cut trees grow back. `joining` lets players in, `player` is what the server
   knows about one of them, and `saves` collects what is written together. Each has its tests, and
   they share the helpers in `simulation/tests/game.rs`.
 - A new action of a player gets a line in `Simulation::act` and a method in the module of its topic,
@@ -288,6 +289,14 @@ Catalog changes take effect when the server restarts. To see an item while chang
   only the client sets it, for the server it runs itself. On a shared server, such an input walks.
 - The server checks every action: reach, speed, inventory, and whose land it is.
 - Machines and upkeep run on a slow timer, not every tick.
+- **A cut tree of a forest is remembered when a player digs the last of its wood,** with the
+  step when it is due. So a tree that never stood in land saved by an older version does not appear
+  there. The simulation counts its steps from when the world was made, which is the time that
+  the server ran.
+- A due tree waits until all of its land is loaded, and grows before new land goes out to players. What
+  it needs, and whether something was built there, follows from comparing the land with what
+  the generator makes there (`WorldGenerator::regrow`). At most 5 trees try in one step, because each
+  takes about 0.1 ms.
 
 ## Saving
 
@@ -298,6 +307,8 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 - The world comes from a seed. Only chunks that players changed are stored. A new world gets the
   seed 1 or the one given with `--seed`. An existing world keeps its own, and another `--seed` is
   an error.
+- How long the world has run is written with every change, and once a minute while only cut trees
+  wait. So a crash can make them wait up to a minute longer.
 - Once a second, everything that changed is written in **one transaction**, as it was at the end
   of one simulation step: blocks, players and what they carry, land, and later coin and orders. A crash
   loses about a second at most, and can never duplicate items or coin. Control-C, SIGTERM
@@ -324,7 +335,7 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 
 | Table | Holds |
 |---|---|
-| `world` | One row with the seed, as a signed number with the same 64 bits |
+| `world` | One row with the seed, as a signed number with the same 64 bits, and how many steps the world has run |
 | `items` | The number of each item ID. Numbers never change, and new items get the next ones |
 | `chunks` | Changed chunks by position, counted in chunks, in the compact form of `Chunk::encode` |
 | `players` | Name, position of the feet, and look direction in radians |
@@ -332,6 +343,7 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 | `storages` | How many of each item is in a storage block, by position and item number. An empty storage has no rows |
 | `plots` | The owner of each claimed plot, by player name, and whether it is their home plot. Positions count plots |
 | `allowed` | Who may change the land of an owner, both by player name |
+| `cut_trees` | The trees of forests that were cut, by the lowest block of the trunk, and at which step of the world each grows back |
 | `accounts` | The permanent number, the name, and the hash of the token of everyone who used an invite code |
 | `invites` | Every invite code: its number, its hash, the existing name it is for, if any, when it was made in seconds since 1970, and whether it is open, used or taken back |
 
