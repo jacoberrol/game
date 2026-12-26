@@ -85,7 +85,7 @@ so good ones are worth competing for.
 - **One forest is 100 to 200 blocks from the start in every world,** and the others are spread over
   three quarters of it. From most places there, the next one is at most about 250 blocks away.
 - Most forests are as large as 2 x 2 plots, and every sixth as 3 x 3. They are long rather than round,
-  with bays, and do not follow the plots. Where a forest covers a whole plot, that plot has about 38
+  with bays, and do not follow the plots. Where a forest covers a whole plot, that plot has about 40
   trees, where other land has about 4. Players can walk between the trees.
 - **Trees have three sizes.** Small ones have a trunk of 4 to 6 blocks and no branches. Middle ones
   have 7 to 11, and a few branches. Old ones have 12 to 18, in a trunk that is 2 x 2 blocks thick, and

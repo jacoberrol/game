@@ -465,6 +465,8 @@ pub struct Forest {
     /// Which way it is long, and how many times longer it is that way than the circle.
     way: [f64; 2],
     stretch: f64,
+    /// No part of it is farther than this from its middle.
+    reach: u32,
 }
 
 impl Forest {
@@ -472,16 +474,20 @@ impl Forest {
         let mut part = || random.fraction() * 2.0 - 1.0;
         let way = [part(), part()];
         let length = (way[0] * way[0] + way[1] * way[1]).sqrt();
+        let way = if length > 0.0 {
+            way.map(|part| part / length)
+        } else {
+            [1.0, 0.0]
+        };
+        let radius = f64::from(plots * PLOT_SIZE) / std::f64::consts::PI.sqrt();
+        let stretch = (1.0 + random.fraction() * (FOREST_STRETCH - 1.0)).sqrt();
         Self {
             seed,
             middle,
-            radius: f64::from(plots * PLOT_SIZE) / std::f64::consts::PI.sqrt(),
-            way: if length > 0.0 {
-                way.map(|part| part / length)
-            } else {
-                [1.0, 0.0]
-            },
-            stretch: (1.0 + random.fraction() * (FOREST_STRETCH - 1.0)).sqrt(),
+            radius,
+            way,
+            stretch,
+            reach: (radius * stretch * (1.0 + FOREST_EDGE)).ceil() as u32,
         }
     }
 
@@ -491,13 +497,13 @@ impl Forest {
 
     /// No part of it is farther than this from its middle.
     pub fn reach(&self) -> u32 {
-        (self.radius * self.stretch * (1.0 + FOREST_EDGE)).ceil() as u32
+        self.reach
     }
 
     /// Whether the column is inside its outline.
     pub fn covers(&self, x: u32, z: u32) -> bool {
         let distance = self.distance(x, z);
-        if !self.is_near(x, z, 0) || distance > 1.0 + FOREST_EDGE {
+        if distance > 1.0 + FOREST_EDGE {
             return false;
         }
         let bays = noise(self.seed, Purpose::ForestEdge, 0, FOREST_BAYS, x, z);
@@ -513,10 +519,10 @@ impl Forest {
         (along * along + across * across).sqrt() / self.radius
     }
 
-    /// Whether the column is at most `margin` blocks from the square around it.
+    /// Whether the outline can be at most `margin` blocks from the column.
     fn is_near(&self, x: u32, z: u32, margin: u32) -> bool {
-        let reach = self.reach() + margin;
-        x.abs_diff(self.middle[0]) <= reach && z.abs_diff(self.middle[1]) <= reach
+        let margin = f64::from(margin) * self.stretch / self.radius;
+        self.distance(x, z) <= 1.0 + FOREST_EDGE + margin
     }
 }
 
@@ -832,10 +838,7 @@ impl WorldGenerator {
         let mut trees = Vec::new();
         let middle = [area.x, area.z].map(|at| at + CHUNK_SIZE / 2);
         let reach = CHUNK_SIZE / 2 + LEAF_REACH;
-        // Most land has no forest near.
-        let is_near = |forest: &Forest| forest.is_near(middle[0], middle[1], reach);
-        let forest = (self.forests.iter().any(is_near)).then_some(Grid::Forest);
-        for grid in [Grid::Single].into_iter().chain(forest) {
+        for grid in [Grid::Single, Grid::Forest] {
             for stem in self.stems_near(grid, middle, reach) {
                 let is_above = stem.ground >= area.y + CHUNK_SIZE;
                 if !is_above && stem.ground + TREE_HEIGHT >= area.y {
@@ -882,12 +885,18 @@ impl WorldGenerator {
             Grid::Single => self.settings.trees.spacing,
             Grid::Forest => self.settings.forests.spacing,
         });
+        // Most land has no forest near.
+        let is_near = |forest: &&Forest| forest.is_near(x, z, 2 * (reach + spacing));
+        let forests: Vec<_> = self.forests.iter().filter(is_near).collect();
+        if matches!(grid, Grid::Forest) && forests.is_empty() {
+            return Vec::new();
+        }
         let cells = |at: u32| at.saturating_sub(reach) / spacing..=(at + reach) / spacing;
         cells(z)
             .flat_map(|cell_z| cells(x).map(move |cell_x| (cell_x, cell_z)))
             .filter_map(|(cell_x, cell_z)| match grid {
                 Grid::Single => self.single_tree(cell_x, cell_z),
-                Grid::Forest => self.tree_of_forest(cell_x, cell_z),
+                Grid::Forest => self.tree_of_forest(&forests, cell_x, cell_z),
             })
             .collect()
     }
@@ -912,17 +921,14 @@ impl WorldGenerator {
         let mut place = |cell| cell * spacing + gap + random.below(spacing - 3 * gap);
         let (x, z) = (place(cell_x), place(cell_z));
         // Trees of forests come first, and their branches need room.
-        let is_near = |forest: &Forest| forest.is_near(x, z, RIVAL_REACH);
-        if self.forests.iter().any(is_near)
-            && !(self.stems_near(Grid::Forest, [x, z], RIVAL_REACH)).is_empty()
-        {
+        if !(self.stems_near(Grid::Forest, [x, z], RIVAL_REACH)).is_empty() {
             return None;
         }
         self.stem(random, [x, z], size, trunk)
     }
 
     /// The tree in one square of the grid of trees in forests, if it has one.
-    fn tree_of_forest(&self, cell_x: u32, cell_z: u32) -> Option<Stem> {
+    fn tree_of_forest(&self, forests: &[&Forest], cell_x: u32, cell_z: u32) -> Option<Stem> {
         let Forests {
             spacing, percent, ..
         } = self.settings.forests;
@@ -946,7 +952,7 @@ impl WorldGenerator {
         let gap = if size == Size::Old { 2 } else { 1 };
         let x = cell_x * spacing + random.below(spacing - gap);
         let z = cell_z * spacing + random.below(spacing - gap);
-        if !self.forests.iter().any(|forest| forest.covers(x, z)) {
+        if !forests.iter().any(|forest| forest.covers(x, z)) {
             return None;
         }
         self.stem(random, [x, z], size, trunk)
@@ -1313,8 +1319,7 @@ fn place_forests(
             };
             let hides = |deposit: &Deposit| {
                 let middle = [deposit.x, deposit.z].map(|at| at + deposit.width / 2);
-                let margin = f64::from(deposit.width) * forest.stretch / forest.radius;
-                forest.distance(middle[0], middle[1]) < 1.0 + FOREST_EDGE + margin
+                forest.is_near(middle[0], middle[1], deposit.width)
             };
             is_away(spawn, from_spawn)
                 && forests
