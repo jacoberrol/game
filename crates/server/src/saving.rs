@@ -111,7 +111,7 @@ pub struct PlayerState {
 /// Everything that changed since the last write, as it was at the end of one simulation step.
 /// It is written in one transaction, so anything that has to stay consistent with the blocks
 /// and players belongs in here too.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Changes {
     pub chunks: Vec<(ChunkPos, Chunk)>,
     pub players: Vec<(String, PlayerState)>,
@@ -121,7 +121,7 @@ pub struct Changes {
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.players.is_empty() && self.storages.is_empty()
+        *self == Self::default()
     }
 }
 
