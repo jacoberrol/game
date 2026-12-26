@@ -5,7 +5,7 @@ block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "door"
-colors = ["#a5653f", "#bd7d50", "#54484c"]
+colors = ["cinnamon", "cinnamon_light", "soot"]
 
 [[recipe]]
 # Each is one block, and a doorway needs two.

@@ -6,5 +6,5 @@ retired = true
 
 [block.look]
 pattern = "rock"
-colors = ["#4b4657", "#5d566a", "#37333f"]
+colors = ["blackberry", "blackberry_light", "blackberry_dark"]
 rounding = 0.1

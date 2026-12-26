@@ -4,7 +4,7 @@ block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "brick"
-colors = ["#c8bfae", "#d9d1c0", "#938b82"]
+colors = ["mushroom", "mushroom_light", "mushroom_dark"]
 rounding = 0.04
 
 [[recipe]]

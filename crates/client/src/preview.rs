@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Label, Rgba, RichText, Stroke};
-use game_core::catalog::{Catalog, CatalogError, ItemSource};
+use game_core::catalog::{Catalog, CatalogError, Colors, ItemSource};
 use game_draw::{Gpu, Model, Scene};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -56,7 +56,9 @@ pub fn create(file: &str, data: &Path) -> Result<String, String> {
     check_id(folder)?;
     check_id(id)?;
     let files = item_files::read(data)?;
-    let (items, broken) = read(&files);
+    let colors = read_colors(data)?;
+    let colors = Colors::parse(&colors).map_err(|error| error.to_string())?;
+    let (items, broken) = read(&files, &colors);
     let is_there = |file: &str| {
         format!("{id} is there already, in data/items/{file}.toml. See it with: cargo preview {id}")
     };
@@ -68,15 +70,15 @@ pub fn create(file: &str, data: &Path) -> Result<String, String> {
     let mut name = id.replace('_', " ");
     name[..1].make_ascii_uppercase();
     let text = format!(
-        r##"name = "{name}"
+        r#"name = "{name}"
 material = "stone"
 block.dig = {{ seconds = 1.0 }}
 
 [block.look]
 pattern = "rock"
-colors = ["#a5aeb0", "#bac1bf", "#7f898c"]
+colors = ["pebble", "pebble_light", "pebble_dark"]
 rounding = 0.15
-"##
+"#
     );
     let path = data.join(format!("items/{file}.toml"));
     let written = fs::create_dir_all(data.join("items").join(folder))
@@ -218,8 +220,8 @@ pub struct Preview {
     id: String,
     /// The data folder.
     data: PathBuf,
-    /// All files as they were at the last look, and the list of IDs.
-    files: Option<Result<(Files, String), String>>,
+    /// All files as they were at the last look, the names of colors, and the list of IDs.
+    files: Option<Result<(Files, String, String), String>>,
     /// The name of the file with the item.
     file: Option<String>,
     /// The name and the look of the item when it last had no mistake.
@@ -247,14 +249,17 @@ impl Preview {
     /// is wrong.
     fn look_again(&mut self) {
         let list = fs::read_to_string(self.data.join("published_ids.txt"));
-        let files = item_files::read(&self.data)
-            .and_then(|files| Ok((files, list.map_err(|error| error.to_string())?)));
+        let files = item_files::read(&self.data).and_then(|files| {
+            let colors = read_colors(&self.data)?;
+            Ok((files, colors, list.map_err(|error| error.to_string())?))
+        });
         if self.files.as_ref() == Some(&files) {
             return;
         }
         let id = &self.id;
-        let read = |(files, list): &(Files, String)| {
-            let (catalog, file) = catalog_with(id, files)?;
+        let read = |(files, colors, list): &(Files, String, String)| {
+            let colors = Colors::parse(colors).map_err(|error| error.to_string())?;
+            let (catalog, file) = catalog_with(id, files, &colors)?;
             Ok((catalog, file, list.lines().any(|line| line == id)))
         };
         self.message = match files.as_ref().map_err(String::clone).and_then(read) {
@@ -340,11 +345,16 @@ impl Preview {
     }
 }
 
+fn read_colors(data: &Path) -> Result<String, String> {
+    fs::read_to_string(data.join("colors.toml"))
+        .map_err(|error| format!("cannot read data/colors.toml: {error}"))
+}
+
 /// The items in all files, and what is wrong with the files that cannot be split into items.
-fn read(files: &Files) -> (Vec<ItemSource<'_>>, Vec<CatalogError>) {
+fn read<'a>(files: &'a Files, colors: &Colors) -> (Vec<ItemSource<'a>>, Vec<CatalogError>) {
     let (mut items, mut broken) = (Vec::new(), Vec::new());
     for (file, text) in files {
-        match ItemSource::read(file, text) {
+        match ItemSource::read(file, text, colors) {
             Ok(more) => items.extend(more),
             Err(error) => broken.push(error),
         }
@@ -369,8 +379,8 @@ fn cause<'a>(id: &str, errors: &'a [CatalogError], files: &Files) -> Option<&'a 
 
 /// Reads the items that have no mistakes, and finds the file of the one with this ID. If that one
 /// has a mistake, it is the error.
-fn catalog_with(id: &str, files: &Files) -> Result<(Catalog, String), String> {
-    let (mut items, mut others) = read(files);
+fn catalog_with(id: &str, files: &Files, colors: &Colors) -> Result<(Catalog, String), String> {
+    let (mut items, mut others) = read(files, colors);
     let Some(item) = items.iter().find(|item| item.id == id) else {
         if let Some(error) = cause(id, &others, files) {
             return Err(error.to_string());
@@ -416,6 +426,8 @@ mod tests {
         }
         let ids: Vec<_> = ITEMS.iter().map(|(id, _)| id.as_str()).collect();
         list(&folder, &ids.join("\n"));
+        let colors = Path::new(DATA).join("colors.toml");
+        fs::copy(colors, folder.path().join("colors.toml")).unwrap();
         folder
     }
 
@@ -469,8 +481,8 @@ mod tests {
         for (from, to) in [
             ("\"stone\"\n", "\"stone\"\nlight = 10\n"),
             (
-                r##"["#a5aeb0", "#bac1bf", "#7f898c"]"##,
-                r##"["#ffd37a", "#fff0b8", "#e0913f"]"##,
+                r#"["pebble", "pebble_light", "pebble_dark"]"#,
+                r#"["gold_light", "eggshell", "amber"]"#,
             ),
         ] {
             assert!(GUIDE.contains(to.lines().last().unwrap()));
@@ -493,7 +505,10 @@ mod tests {
         assert_eq!(preview.read(), "");
         let files = item_files::read(folder.path()).unwrap();
         let ids = fs::read_to_string(folder.path().join("published_ids.txt")).unwrap();
-        let catalog = Catalog::parse(&whole_items(&files, &ids).unwrap()).unwrap();
+        let catalog = Catalog::parse(
+            &whole_items(&files, &read_colors(folder.path()).unwrap(), &ids).unwrap(),
+        )
+        .unwrap();
         assert_eq!(catalog.items().last().unwrap().id, "glow_stone");
         assert_eq!(catalog.recipes().last().unwrap().output.item, "glow_stone");
     }
@@ -613,5 +628,23 @@ mod tests {
 
         save(&folder, "building/stones", &format!("light = 3\n{family}"));
         assert!(preview.read().starts_with("slate is new"));
+
+        // A color that only another item uses does not matter, until this one does.
+        let color = "block.look.colors = [\"glowing\"]\n";
+        save(&folder, "building/stones", &format!("{family}{color}"));
+        assert!(preview.read().starts_with("slate is new"));
+        let family = family.replace("name = \"Slate\"\n", &format!("name = \"Slate\"\n{color}"));
+        save(&folder, "building/stones", &family);
+        let mistake = "building/stones.toml, line 5 (slate): \"glowing\" is not a color";
+        assert!(preview.read().starts_with(mistake));
+        // The names are read again too.
+        fs::write(folder.path().join("colors.toml"), "glowing = \"#ffffff\"").unwrap();
+        assert!(preview.read().starts_with("slate is new"));
+        fs::write(folder.path().join("colors.toml"), "glowing = 3").unwrap();
+        assert!(
+            preview
+                .read()
+                .starts_with("colors.toml, line 1: write a color")
+        );
     }
 }

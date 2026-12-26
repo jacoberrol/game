@@ -1,6 +1,7 @@
 #[path = "../item_files.rs"]
 mod item_files;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use game_core::catalog::{
 };
 use game_core::inventory::Inventory;
 
+const COLORS: &str = include_str!("../../../data/colors.toml");
 const PUBLISHED_IDS: &str = include_str!("../../../data/published_ids.txt");
 
 /// An item for each `(id, everything but the name and the category)`.
@@ -591,7 +593,7 @@ fn read_family(family: &str, list: &str) -> Result<Catalog, CatalogError> {
         ("stones/family", family),
         ("earth/mud", "name = \"Mud\"\nraw = true"),
     ];
-    Catalog::parse(&whole_items(&files, list)?)
+    Catalog::parse(&whole_items(&files, COLORS, list)?)
 }
 
 #[test]
@@ -643,7 +645,7 @@ fn items_of_a_family_share_what_they_do_not_say_themselves() {
 fn a_file_can_leave_out_what_most_blocks_do() {
     let block = |lines: &str| {
         let text = format!("name = \"Box\"\n{lines}");
-        let catalog = Catalog::parse(&whole_items(&[("a/box", text)], "").unwrap()).unwrap();
+        let catalog = Catalog::parse(&whole_items(&[("a/box", text)], "", "").unwrap()).unwrap();
         catalog.items()[0].block.clone()
     };
     assert_eq!(block(""), None);
@@ -731,7 +733,7 @@ fn mistakes_in_families_name_the_file_the_line_and_the_item() {
     }
     let family = format!("{FAMILY}[item.glass]\nname = \"Glass\"");
     let files = [("a/glass", "name = \"Glass\""), ("stones/family", &family)];
-    let error = whole_items(&files, "").unwrap_err().to_string();
+    let error = whole_items(&files, "", "").unwrap_err().to_string();
     let twice = "stones/family.toml, line 24 (glass): there is already an item called \"glass\" in \
                  a/glass.toml\n    [item.glass]";
     assert_eq!(error, twice);
@@ -779,6 +781,99 @@ fn mistakes_in_families_name_the_file_the_line_and_the_item() {
     ] {
         let error = read_family(family, "").unwrap_err().to_string();
         assert!(error.contains(message), "{error}\n{message}");
+    }
+}
+
+const LOOK: &str = "\
+name = \"Box\"
+[block.look]
+colors = [\"moss\", \"#010203\"]
+lumps = { count = 1, color = \"moss_dark\" }
+[block.slopes]
+thickness = 0.5
+inside.colors = [
+    \"moss_dark\",
+]
+";
+const MOSS: &str = "moss = \"#6f9e63\"\nmoss_dark = \"#0A0b0c\"\npine = \"#4d7d64\"";
+
+#[test]
+fn colors_are_names_or_codes_in_files_and_only_codes_in_whole_items() {
+    let items = whole_items(&[("a/box", LOOK)], MOSS, "").unwrap();
+    let catalog = Catalog::parse(&items).unwrap();
+    let block = catalog.items()[0].block.clone().unwrap();
+    let (look, dark) = (block.look.unwrap(), Color([10, 11, 12]));
+    assert_eq!(look.colors, [Color([111, 158, 99]), Color([1, 2, 3])]);
+    assert_eq!(look.lumps.unwrap().color, dark);
+    assert_eq!(block.slopes.unwrap().inside.colors, [dark]);
+}
+
+#[test]
+fn an_unknown_color_tells_where_it_is_and_the_most_similar_names() {
+    let read = |files: &[(&str, &str)], colors| {
+        let error = whole_items(files, colors, "").unwrap_err();
+        error.to_string()
+    };
+    let more = format!("{MOSS}\nmoss_light = \"#9dba6a\"");
+    let wrong = LOOK.replace("    \"moss_dark\"", "    \"mos_drak\"");
+    assert_eq!(
+        read(&[("a/box", &wrong)], &more),
+        "a/box.toml, line 8: \"mos_drak\" is not a color in data/colors.toml. The most similar \
+         are: moss_dark, moss, moss_light. A color without a name is like \"#a5aeb0\"\n    \
+         \"mos_drak\","
+    );
+    // In a family, both in what is shared and in one item.
+    let family = FAMILY.replace("#ffffff", "mos");
+    let error = read(&[("a/family", &family)], MOSS);
+    assert!(
+        error.starts_with("a/family.toml, line 14 (slate): \"mos\" is not a color"),
+        "{error}"
+    );
+    let family = FAMILY.replace("#000000", "mos");
+    let error = read(&[("a/family", &family)], MOSS);
+    assert!(
+        error.starts_with("a/family.toml, line 6 (granite): \"mos\" is not a color"),
+        "{error}"
+    );
+    // A wrong code is explained as before.
+    let error = read(&[("a/box", &LOOK.replace("#010203", "#01020"))], MOSS);
+    assert!(error.contains("line 3: \"#01020\" is not a color. A color is like"));
+}
+
+#[test]
+fn mistakes_in_the_list_of_colors_are_explained() {
+    for (line, problem) in [
+        ("fern = \"6f9e63\"", "write a color in quotes, like fern ="),
+        ("fern = \"moss\"", "write a color in quotes, like fern ="),
+        ("fern = 3", "write a color in quotes, like fern ="),
+        ("moss = \"#000000\"", "\"moss\" is there twice"),
+        ("fern = #6f9e63", "a line must look like"),
+    ] {
+        let error = whole_items(&[("a/box", LOOK)], &format!("{MOSS}\n{line}\n"), "");
+        let error = error.unwrap_err().to_string();
+        let start = format!("colors.toml, line 4: {problem}");
+        assert!(error.starts_with(&start), "{error}");
+        assert!(error.ends_with(line), "{error}");
+    }
+}
+
+#[test]
+fn every_color_has_one_name_and_is_used() {
+    let files = item_files::read(Path::new("../../data")).unwrap();
+    let colors: HashMap<String, String> = toml::from_str(COLORS).unwrap();
+    let mut names = HashMap::new();
+    for (name, color) in &colors {
+        if let Some(other) = names.insert(color.to_lowercase(), name) {
+            panic!("{name} and {other} in data/colors.toml are the same color. Keep one");
+        }
+        // Without it, an item must miss it.
+        let mut others = colors.clone();
+        others.remove(name);
+        let others = toml::to_string(&others).unwrap();
+        assert!(
+            whole_items(&files, &others, "").is_err(),
+            "no item uses {name} in data/colors.toml. Take it away"
+        );
     }
 }
 

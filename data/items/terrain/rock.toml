@@ -4,5 +4,5 @@ block.dig = { seconds = 2.5, gives = { stone = 1 } }
 
 [block.look]
 pattern = "rock"
-colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
+colors = ["pebble", "pebble_light", "pebble_dark"]
 rounding = 0.1

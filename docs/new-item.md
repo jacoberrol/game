@@ -36,7 +36,7 @@ block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "rock"
-colors = ["#a5aeb0", "#bac1bf", "#7f898c"]
+colors = ["pebble", "pebble_light", "pebble_dark"]
 rounding = 0.15
 ```
 
@@ -46,7 +46,7 @@ rounding = 0.15
 - `[block.look]` starts the part about the look. All lines about the look go below it, and all other
   lines go above it.
 - `pattern` is how it is painted. There is a [list](#patterns).
-- `colors` are up to three colors. Search the web for "color picker" to find the text for a color.
+- `colors` are up to three colors, by their [names](#colors).
 - `rounding` is how round the edges are, from 0 to 0.4.
 
 ## 3. Make it glow
@@ -54,7 +54,7 @@ rounding = 0.15
 Change two things and save the file:
 
 1. Write a new line below `material`: `light = 10`
-2. Change the colors to `["#ffd37a", "#fff0b8", "#e0913f"]`.
+2. Change the colors to `["gold_light", "eggshell", "amber"]`.
 
 The stone in the window turns yellow. `light` is how many blocks far it shines, from 1 to 15. The
 preview does not show this light. You see it in the game.
@@ -120,7 +120,7 @@ block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "rock"
-colors = ["#ffd37a", "#fff0b8", "#e0913f"]
+colors = ["gold_light", "eggshell", "amber"]
 rounding = 0.15
 
 [[recipe]]
@@ -142,11 +142,11 @@ pattern = "rock"
 
 [item.granite_block]
 name = "Granite block"
-block.look.colors = ["#b08d86", "#c9a9a1", "#8d6e68"]
+block.look.colors = ["mushroom", "mushroom_light", "mushroom_dark"]
 
 [item.slate_block]
 name = "Slate block"
-block.look.colors = ["#5b6470", "#737d8a", "#454d57"]
+block.look.colors = ["slate", "steel", "charcoal"]
 block.dig.seconds = 2.0
 
 [[item.slate_block.recipe]]
@@ -161,6 +161,22 @@ inputs = { stone = 4 }
 
 Make a file of its own for an item that is one of a kind, and a family for items that differ only in
 a few lines.
+
+## Colors
+
+The names of all colors are in `data/colors.toml`. Look there first: an item with colors that others
+have too fits in with them.
+
+If none is right, try out your own. A color can also be a code, like `"#ffd37a"`. Search the web for
+"color picker" to find the code for a color. When you like it, give it a name:
+
+1. Add a line to `data/colors.toml`, such as `lemon = "#f5e663"`.
+2. Write `"lemon"` in your item instead of the code.
+
+- A name says how the color looks, not which item has it. Someone who has never seen it should have
+  an idea of it, and it should make sense on any other item.
+- A lighter or darker shade of a color has its name with `_light` or `_dark` behind it.
+- Each color has only one name, and each name is used by an item. `./check.sh` looks for both.
 
 ## Patterns
 

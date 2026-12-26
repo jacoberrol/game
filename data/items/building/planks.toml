@@ -4,7 +4,7 @@ block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "planks"
-colors = ["#dcae74", "#e8c491"]
+colors = ["honey", "honey_light"]
 rounding = 0.04
 
 [[recipe]]
