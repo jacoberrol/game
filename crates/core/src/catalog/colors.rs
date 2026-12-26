@@ -16,11 +16,25 @@ impl Colors {
     /// Reads the text of `data/colors.toml`.
     pub fn parse(text: &str) -> Result<Self, CatalogError> {
         const FILE: &str = "colors";
-        let table = DeTable::parse(text)
-            .map_err(|error| CatalogError::explained(FILE, FILE, text, &error))?;
+        let table = DeTable::parse(text).map_err(|error| {
+            let mut error = CatalogError::explained(FILE, FILE, text, &error);
+            if error.problem.starts_with("a line must look like") {
+                error.problem = "a line must look like moss_light = \"#9dba6a\"".to_owned();
+            }
+            error
+        })?;
         let mut colors = BTreeMap::new();
         for (name, value) in table.into_inner() {
+            let start = Some(name.span().start);
             let name = name.into_inner().into_owned();
+            let is_allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+            if name.is_empty() || !name.chars().all(is_allowed) {
+                let problem = format!(
+                    "\"{name}\" cannot be the name of a color. A name has only small letters, \
+                     digits and _, such as moss_light"
+                );
+                return Err(CatalogError::new(FILE, FILE, text, start, problem));
+            }
             let color = value.get_ref().as_str().unwrap_or_default();
             if Color::try_from(color.to_owned()).is_err() {
                 let problem = format!("write a color in quotes, like {name} = \"#a5aeb0\"");

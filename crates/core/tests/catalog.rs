@@ -847,7 +847,23 @@ fn mistakes_in_the_list_of_colors_are_explained() {
         ("fern = \"moss\"", "write a color in quotes, like fern ="),
         ("fern = 3", "write a color in quotes, like fern ="),
         ("moss = \"#000000\"", "\"moss\" is there twice"),
-        ("fern = #6f9e63", "a line must look like"),
+        ("fern = #6f9e63", "a line must look like moss_light ="),
+        (
+            "light fern = \"#6f9e63\"",
+            "a line must look like moss_light =",
+        ),
+        (
+            "Moss = \"#6f9e63\"",
+            "\"Moss\" cannot be the name of a color",
+        ),
+        ("light-fern = \"#6f9e63\"", "\"light-fern\" cannot be"),
+        ("\"light fern\" = \"#6f9e63\"", "\"light fern\" cannot be"),
+        ("\"#fern\" = \"#6f9e63\"", "\"#fern\" cannot be"),
+        ("\"\" = \"#6f9e63\"", "\"\" cannot be"),
+        (
+            "fern.light = \"#6f9e63\"",
+            "write a color in quotes, like fern =",
+        ),
     ] {
         let error = whole_items(&[("a/box", LOOK)], &format!("{MOSS}\n{line}\n"), "");
         let error = error.unwrap_err().to_string();

@@ -175,6 +175,7 @@ If none is right, try out your own. A color can also be a code, like `"#ffd37a"`
 
 - A name says how the color looks, not which item has it. Someone who has never seen it should have
   an idea of it, and it should make sense on any other item.
+- A name has only small letters, digits and `_`.
 - A lighter or darker shade of a color has its name with `_light` or `_dark` behind it.
 - Each color has only one name, and each name is used by an item. `./check.sh` looks for both.
 
