@@ -39,6 +39,7 @@ start commands tools/test-commands.sh
 start times tools/test-agent-times.sh
 start tidy tools/test-tidy.sh
 start server tools/test-server.sh
+start publish tools/test-publish.sh
 # CI has no graphics card. Naming no package shares the build with the tests above.
 graphics() {
   local test=the_graphics_device_has_the_light_of_all_land_that_is_drawn output

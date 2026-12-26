@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<!-- tools/publish.sh fills in the words in double braces. The steps are those of docs/play.md. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Game</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --ink: #423038; --pale: #766162; --paper: #faf1de; --open: #fffaee; --ground: #e6dcbf;
+    --button: #fcd077; --on-button: #423038;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #f3e6cf; --pale: #c9b5a4; --paper: #3a2d33; --open: #46373d; --ground: #281f24;
+      --button: #e2aa50; --on-button: #2c2025;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--ground); color: var(--ink);
+    font: 1.0625rem/1.5 Ubuntu, ui-rounded, "Trebuchet MS", sans-serif;
+  }
+  .picture { display: block; width: 100%; height: min(62vh, 56vw); min-height: 15rem; object-fit: cover; object-position: 30% 70%; }
+  main { max-width: 64rem; margin: -4.5rem auto 0; padding: 0 1rem 3rem; position: relative; }
+  /* Uneven corners, so that the lines look drawn by hand. */
+  .paper, .button {
+    border: 2.5px solid var(--ink);
+    border-radius: 14px 20px 13px 22px / 20px 13px 22px 14px;
+  }
+  .paper { background: var(--paper); padding: 1.5rem; box-shadow: 0 4px 0 #0003; }
+  .top { max-width: 36rem; margin: 0 auto 1.5rem; text-align: center; }
+  h1 { font-size: 2.5rem; line-height: 1.1; margin: 0 0 .5rem; }
+  h2 { font-size: 1.375rem; line-height: 1.2; margin: 0 0 .75rem; }
+  p { margin: 0 0 .75rem; }
+  .buttons { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin: 1.25rem 0 1rem; }
+  .button {
+    display: block; padding: .75rem .5rem; background: var(--button); color: var(--on-button);
+    font-size: 1.1875rem; font-weight: bold; text-decoration: none; box-shadow: 0 3px 0 #0003;
+  }
+  .button:hover { filter: brightness(1.07); }
+  .button:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+  .pale { color: var(--pale); font-size: .9375rem; }
+  .top p:last-child { margin: 0; }
+  .systems { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; align-items: start; }
+  ol { margin: 0 0 .75rem; padding-left: 1.5rem; }
+  li { margin-bottom: .375rem; }
+  code {
+    display: block; margin-top: .25rem; padding: .5rem .75rem; background: var(--open); color: var(--ink);
+    border-radius: 8px; font: .8125rem/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere;
+  }
+  .systems p:last-child { margin: 0; }
+  @media (max-width: 44rem) {
+    main { margin-top: -2.5rem; }
+    .systems { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 24rem) { .buttons { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<img class="picture" src="{{PICTURE}}" width="1600" height="900" alt="People in a green landscape with trees and hills, as drawn by the game">
+<main>
+  <section class="paper top">
+    <h1>Game</h1>
+    <p>Build a place of your own, alone or with others.</p>
+    <div class="buttons">
+      <a class="button" href="{{MAC}}">For Mac</a>
+      <a class="button" href="{{WINDOWS}}">For Windows</a>
+    </div>
+    <p class="pale">Version {{VERSION}} of {{DATE}}. Both files are called Game.zip. The game does not run on phones.</p>
+  </section>
+  <div class="systems">
+    <section class="paper">
+      <h2>Open it on a Mac</h2>
+      <p>You need macOS 12 or later. Apple has not checked this app, because that needs a paid account. So
+        your Mac stops it at first. Only go on if you trust the person who sent you here.</p>
+      <ol>
+        <li>Double-click the file Game.zip. A folder with the app appears beside it. Safari may have done this already.</li>
+        <li>Drag the app Game from that folder into your Applications folder.</li>
+        <li>Double-click the app. Your Mac says that it was not opened. Click Done, not Move to Trash.</li>
+        <li>Open the Apple menu in the top left corner of the screen and choose System Settings.</li>
+        <li>Click Privacy &amp; Security on the left, and scroll down to Security.</li>
+        <li>Beside the text about Game, click Open Anyway. The button is there for about an hour after step 3.</li>
+        <li>If your Mac asks again, click Open Anyway or Open, and type the password of your Mac.</li>
+      </ol>
+      <p>You need to do this again for each new version. On macOS 14 or older there is a shorter way: hold
+        Control, click the app, choose Open, and then click Open again.</p>
+      <p class="pale">SHA-256 of the file for Mac <code>{{MAC_SHA}}</code></p>
+    </section>
+    <section class="paper">
+      <h2>Open it on Windows</h2>
+      <p>You need 64-bit Windows 10 or 11 and a graphics card that supports DirectX 12. Computers with an ARM
+        processor were not tried. Microsoft does not know who made this game, because that needs a paid
+        certificate. So Windows warns you at first. Only go on if you trust the person who sent you here.</p>
+      <ol>
+        <li>Right-click the file Game.zip, choose Extract All, and click Extract. Do not start the game from
+          inside the zip file.</li>
+        <li>Open the new folder and double-click Game. Windows may call it Game.exe.</li>
+        <li>A blue window says "Windows protected your PC". Click More info. It shows an unknown publisher.</li>
+        <li>Click Run anyway.</li>
+        <li>If you see a window called "Open File - Security Warning" instead, click Run.</li>
+      </ol>
+      <p>At each start, the window stays empty for a few seconds. If it takes a minute or longer, wait.</p>
+      <p>If a message says that Smart App Control blocked the game, there is no button to run it anyway. The
+        file "Read me first" in the folder says more.</p>
+      <p class="pale">SHA-256 of the file for Windows <code>{{WINDOWS_SHA}}</code></p>
+    </section>
+  </div>
+</main>
+</body>
+</html>
