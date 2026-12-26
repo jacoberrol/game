@@ -1,4 +1,4 @@
-// `a`, `b`: two colors of boards. `c` is not used.
+// `a`, `b`: two colors of boards. `c`: only a tint of the outline.
 
 fn planks(place: Place) -> Paint {
     let a = place.a;

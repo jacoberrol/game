@@ -1,5 +1,8 @@
 // What patterns share. Each pattern has a file with a function of its name, which gets a `Place`
 // and returns its `Paint`. Leaves and plants are no cubes, so theirs are a little different.
+//
+// The outline of each block has a tint of its third color, `c`, whatever the pattern does with it.
+// `outline_fragment` in `scene.wgsl` draws it. Glass has no outline.
 
 // The numbers of `Wood` in `joinery.rs`.
 const SECOND_WOOD = 1u;

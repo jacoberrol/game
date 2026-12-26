@@ -94,6 +94,9 @@ impl Source {
     }
 
     /// Fails with the file and line of the first mistake.
+    ///
+    /// For a value of the wrong type that is assigned to a whole variable, it is the line where the
+    /// value comes from, because `naga` does not say where the assignment is.
     pub fn check(&self) -> Result<naga::Module, String> {
         let text = &self.text;
         let module = naga::front::wgsl::parse_str(text)
@@ -103,10 +106,10 @@ impl Source {
             naga::valid::Capabilities::empty(),
         );
         validator.validate(&module).map_err(|error| {
-            // The smallest part with the mistake, and not the function around it.
+            // The function and the values that are used come before the mistake itself.
             let places = error.spans().map(|(span, _)| span.location(text));
             self.explain(
-                places.min_by_key(|at| at.length),
+                places.max_by_key(|at| at.offset),
                 error.emit_to_string(text),
             )
         })?;
@@ -167,7 +170,10 @@ mod tests {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/patterns");
         for file in folder.read_dir().unwrap() {
             let file = file.unwrap().file_name().into_string().unwrap();
-            let name = file.trim_end_matches(".wgsl");
+            // Finder and editors leave files of their own.
+            let Some(name) = file.strip_suffix(".wgsl") else {
+                continue;
+            };
             assert!(
                 name == "shared" || names.contains(name),
                 "patterns/{file} has no pattern: add it to `Pattern` in catalog.rs and to the \
@@ -180,10 +186,12 @@ mod tests {
     fn a_mistake_is_found_in_its_file() {
         const BROKEN: &str = "// A comment.\nfn broken() -> f32 {\n    return 1.0 +;\n}\n";
         const WRONG: &str = "fn wrong() -> f32 {\n    return vec2f();\n}\n";
-        let parts = [("good.wgsl", "const GOOD = 1;\n"), ("bad.wgsl", BROKEN)];
-        for (text, line) in [(BROKEN, 3), (WRONG, 2)] {
+        const WRONG_VALUE: &str = "struct Ink { ink: f32 }\nfn wrong() -> Ink {\n    \
+                                   let b = vec3f();\n    var paint = Ink(0.0);\n    \
+                                   paint.ink = b;\n    return paint;\n}\n";
+        for (text, line) in [(BROKEN, 3), (WRONG, 2), (WRONG_VALUE, 5)] {
             let parts = [
-                parts[0],
+                ("good.wgsl", "const GOOD = 1;\n"),
                 ("bad.wgsl", text),
                 ("last.wgsl", "const LAST = 1;\n"),
             ];

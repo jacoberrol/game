@@ -139,9 +139,9 @@ inputs = { stone = 4, coal = 1 }
 | Pattern | The three colors |
 |---|---|
 | `plain` | the block, light patches, dark dots |
-| `grass` | light and dark green on top, the soil |
+| `grass` | dark and light green on top, the soil |
 | `dirt` | the block, light patches, dark stones |
-| `rock` | the block, light patches, dark patches and cracks |
+| `rock` | the block, light patches, dark patches |
 | `log` | two colors of bark, the wood at the ends |
 | `planks` | two colors of boards |
 | `brick` | two colors of bricks, a third for a few of them |
