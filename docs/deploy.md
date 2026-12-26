@@ -3,8 +3,8 @@
 Only Jake runs these commands for the real server; agents never do. `game` stands for the name of
 the server in `~/.ssh/config`. Its address, user and key are only there, never in this repository.
 
-**Keep the server private until issue #104 is on it.** Until then, a player is only known by name,
-so anyone who reaches the server can play as anyone else.
+Players need an [invite code](#let-players-in) to join. Never start this server with `--no-login`: the
+proxy of exe.dev makes even an address like 127.0.0.1 public.
 
 ## The first time
 
@@ -25,8 +25,36 @@ so anyone who reaches the server can play as anyone else.
 5. Prepare the server with that address: `tools/server/setup.sh game 0.0.0.0:8000`. It installs
    `sqlite3`, `curl` and D-Bus, and makes a user and folders. To change the address later, run it
    again and then `ssh game sudo systemctl restart game`.
-6. Deploy as below, and join with `cargo play --server wss://<name of the server>/play`.
+6. Deploy as below. Then make the first code, for yourself, and join with it as the next part says.
 7. Try a restore once, before anyone builds something that matters.
+
+## Let players in
+
+Make a code for each player and send it to them. This works while the game runs:
+
+```
+ssh game sudo -u game /opt/game/current/game-server invite --world /var/lib/game/world.db new
+```
+
+It is shown only once, works once, and only for 7 days. The player joins with it, and types it when
+the game asks:
+
+```
+cargo play --server wss://<name of the server>/play --name Ann --invite
+```
+
+From then on, `cargo play --server wss://<name of the server>/play` is enough on that computer.
+
+End the first command with one of these instead of `new`:
+
+- `new --name Ann` for a player who is in the world already: one from before there were logins, one with
+  a new computer, or one whose login was lost or stolen. What they joined with before stops working
+  when they use the code, not earlier.
+- `list` shows all codes with their numbers, but not the letters.
+- `revoke 3` takes back code 3 if nobody has used it.
+
+After a restore, the logins are those of the backup too. Whoever got one since then needs a new code,
+and a code that was open at that time is open again, so look at the list.
 
 ## Deploy
 

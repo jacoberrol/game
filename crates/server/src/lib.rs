@@ -1,6 +1,7 @@
 //! The game server. This file is the network side; one thread in [`simulation`] owns the game.
 
 mod clock;
+mod logins;
 mod pace;
 #[doc(hidden)]
 pub mod saving;
@@ -10,15 +11,18 @@ mod simulation;
 mod stock;
 mod world;
 
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::io::Write;
 use std::pin::pin;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use game_core::catalog::{Catalog, CatalogError};
+use game_core::name;
 use game_proto::{
     ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Pong,
     ServerMessage, client_message, server_message,
@@ -27,8 +31,9 @@ use prost::Message as _;
 use prost::bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -37,6 +42,7 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
 pub use crate::clock::ClockOptions;
+pub use crate::logins::{Invite, Logins};
 pub use crate::saving::{Error as SavingError, WorldFile};
 use crate::simulation::{Accepted, Join, PlayerRequest};
 
@@ -44,14 +50,22 @@ use crate::simulation::{Accepted, Join, PlayerRequest};
 /// positions are recent when they are sent.
 const OUTBOUND_QUEUE: usize = 16;
 
-/// Longest player name in characters.
-const MAX_NAME_LENGTH: usize = 24;
-
 /// How long a refused player has to receive the reason.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Keeps a repeating accept error from using all the CPU.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Most connections of players who have not joined, so that strangers cannot use up the memory.
+/// Another one closes the oldest of them.
+const MAX_JOINING: usize = 128;
+
+/// How long a connection is safe from that. The game says hello within one round trip. Without this,
+/// strangers who open closed connections again at once would push everyone else out.
+const TIME_FOR_HELLO: Duration = Duration::from_millis(250);
+
+/// How long the answer to a failed login takes, whatever is wrong with it.
+const FAILED_LOGIN_DELAY: Duration = Duration::from_secs(1);
 
 type Socket = WebSocketStream<TcpStream>;
 
@@ -81,6 +95,8 @@ impl CatalogText {
 pub struct Config {
     /// Where the world is saved. Without a file, it ends with the server.
     pub world: Option<WorldFile>,
+    /// Who may join. Without this, everyone can, under any name.
+    pub logins: Option<Logins>,
     /// What a world without a file is generated from.
     pub seed: u64,
     /// The items and recipes of a world without a file.
@@ -105,6 +121,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             world: None,
+            logins: None,
             seed: saving::DEFAULT_SEED,
             catalog: CatalogText::default(),
             clock: ClockOptions::default(),
@@ -135,20 +152,28 @@ pub async fn serve(listener: TcpListener, config: Config) -> Result<(), SavingEr
 /// If the simulation thread fails, because nobody can play without it.
 pub async fn serve_until(
     listener: TcpListener,
-    config: Config,
+    mut config: Config,
     stop: impl Future<Output = ()>,
 ) -> Result<(), SavingError> {
     let (joins, new_players) = std::sync::mpsc::channel();
     let (running, stopping) = std::sync::mpsc::channel();
     let (ended, mut end) = oneshot::channel();
-    let (join_limit, send_limit) = (config.join_limit, config.send_limit);
+    let door = Door {
+        joins,
+        logins: config
+            .logins
+            .take()
+            .map(|logins| Arc::new(Mutex::new(logins))),
+        join_limit: config.join_limit,
+        send_limit: config.send_limit,
+    };
     std::thread::spawn(move || {
         // Nobody waits for the result if the server was dropped.
         let _ = ended.send(simulation::run(config, new_players, &stopping));
     });
     tokio::select! {
         _ = &mut end => panic!("the simulation stopped"),
-        never = accept(listener, joins, join_limit, send_limit) => never,
+        never = accept(listener, door) => never,
         () = stop => {}
     }
     // Tells the simulation to stop.
@@ -162,17 +187,33 @@ fn log(message: impl Display) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
-async fn accept(
-    listener: TcpListener,
+/// What every connection needs to let a player in.
+#[derive(Clone)]
+struct Door {
     joins: Sender<Join>,
+    logins: Option<Arc<Mutex<Logins>>>,
     join_limit: Duration,
     send_limit: Duration,
-) -> ! {
+}
+
+async fn accept(listener: TcpListener, door: Door) -> ! {
+    // Oldest first. Whoever joins or ends drops their place.
+    let mut places: VecDeque<(Instant, Weak<Notify>)> = VecDeque::new();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let joins = joins.clone();
-                tokio::spawn(handle_connection(stream, joins, join_limit, send_limit));
+                places.retain(|(_, place)| place.strong_count() > 0);
+                if places.len() >= MAX_JOINING
+                    && let Some((since, oldest)) = places.pop_front()
+                {
+                    sleep_until(since + TIME_FOR_HELLO).await;
+                    if let Some(oldest) = oldest.upgrade() {
+                        oldest.notify_one();
+                    }
+                }
+                let place = Arc::new(Notify::new());
+                places.push_back((Instant::now(), Arc::downgrade(&place)));
+                tokio::spawn(handle_connection(stream, door.clone(), place));
             }
             // For example, too many open files. Players who already joined can keep playing.
             Err(error) => {
@@ -183,13 +224,18 @@ async fn accept(
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
-    joins: Sender<Join>,
-    join_limit: Duration,
-    send_limit: Duration,
-) {
-    let join_deadline = Instant::now() + join_limit;
+/// Ends when someone else needs the place of a connection that has not joined. Without a place, it
+/// never does.
+async fn place_taken(place: &Option<Arc<Notify>>) {
+    match place {
+        Some(place) => place.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_connection(stream: TcpStream, door: Door, place: Arc<Notify>) {
+    let mut place = Some(place);
+    let join_deadline = Instant::now() + door.join_limit;
     // Only costs delay if it fails.
     let _ = stream.set_nodelay(true);
     let config = WebSocketConfig::default()
@@ -199,27 +245,35 @@ async fn handle_connection(
         .max_write_buffer_size(2 * MAX_SERVER_MESSAGE_SIZE);
     // No keepalive: we are still measuring whether hosts cut idle connections.
     let handshake = accept_hdr_async_with_config(stream, check_path, Some(config));
-    let Ok(Ok(socket)) = timeout_at(join_deadline, handshake).await else {
-        return;
+    let socket = tokio::select! {
+        () = place_taken(&place) => return,
+        result = timeout_at(join_deadline, handshake) => match result {
+            Ok(Ok(socket)) => socket,
+            _ => return,
+        },
     };
 
     let (sink, mut inbound) = socket.split();
     let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
-    let mut writing = pin!(write_messages(sink, queue, send_limit));
+    let mut writing = pin!(write_messages(sink, queue, door.send_limit));
     let result = tokio::select! {
         biased;
-        result = run_player(&mut inbound, outbound, joins, join_deadline) => result,
+        result = run_player(&mut inbound, outbound, door, &mut place, join_deadline) => result,
         // The connection failed or is too slow.
         _ = &mut writing => return,
     };
     if let Err(refusal) = result {
-        // Nothing to do if this fails or takes too long: the connection is dropped anyway.
-        let _ = timeout(CLOSE_TIMEOUT, async {
+        let refusing = timeout(CLOSE_TIMEOUT, async {
             // Finish sending the replies from before the refusal.
             let sink = writing.await;
             refuse(sink, inbound, refusal).await
-        })
-        .await;
+        });
+        // Nothing to do if this fails or takes too long: the connection is dropped anyway.
+        tokio::select! {
+            biased;
+            () = place_taken(&place) => {}
+            _ = refusing => {}
+        }
     }
 }
 
@@ -269,12 +323,17 @@ async fn refuse(
 async fn run_player(
     inbound: &mut SplitStream<Socket>,
     outbound: mpsc::Sender<Message>,
-    joins: Sender<Join>,
+    door: Door,
+    place: &mut Option<Arc<Notify>>,
     join_deadline: Instant,
 ) -> Result<(), CloseFrame> {
     use client_message::Message;
 
-    let Ok(first) = timeout_at(join_deadline, next_message(inbound)).await else {
+    let first = tokio::select! {
+        () = place_taken(place) => return Ok(()),
+        first = timeout_at(join_deadline, next_message(inbound)) => first,
+    };
+    let Ok(first) = first else {
         return Err(broken_rule("no hello in time"));
     };
     let Some(first) = first? else {
@@ -291,17 +350,34 @@ async fn run_player(
     let (accepted, accept) = oneshot::channel();
     let join = Join {
         name,
+        account: None,
+        token: String::new(),
         outbound: outbound.clone(),
         accepted,
     };
-    if joins.send(join).is_err() {
-        return Ok(());
+    // If the simulation has ended, `accept` fails too.
+    if let Some(logins) = door.logins {
+        let answer_at = Instant::now() + FAILED_LOGIN_DELAY;
+        // Never cut off, because a code may be used up by now. The player has to get the token.
+        if let Err(refusal) = log_in(logins, door.joins, join, hello).await {
+            tokio::select! {
+                () = place_taken(place) => return Ok(()),
+                () = sleep_until(answer_at) => return Err(refusal),
+            }
+        }
+    } else if hello.invite_code.is_empty() {
+        let _ = door.joins.send(join);
+    } else {
+        return Err(broken_rule(
+            "this server needs no invite code. Join without --invite",
+        ));
     }
     // The simulation queues the welcome before it accepts, so no pong can come first.
     // Dropping `requests` tells it that the player left.
     let Ok(Accepted { requests, replaced }) = accept.await else {
         return Ok(());
     };
+    *place = None;
     tokio::select! {
         biased;
         // Also closes when the simulation stops.
@@ -311,6 +387,34 @@ async fn run_player(
         },
         result = pass_on_messages(inbound, outbound, requests) => result,
     }
+}
+
+/// Passes on `join` if the player has a login, or returns why to refuse them. Nobody who is playing
+/// notices anything before that.
+async fn log_in(
+    logins: Arc<Mutex<Logins>>,
+    joins: Sender<Join>,
+    join: Join,
+    hello: Hello,
+) -> Result<(), CloseFrame> {
+    // Waits for the disk.
+    let checked = spawn_blocking(move || {
+        let mut logins = logins.lock().unwrap_or_else(PoisonError::into_inner);
+        let login = logins.check(join.name, &hello.invite_code, &hello.token)?;
+        // Still with the lock. Otherwise, someone whose token has just been replaced could join after
+        // the player who replaced it.
+        let _ = joins.send(Join {
+            name: login.name,
+            account: Some(login.account),
+            token: login.token,
+            ..join
+        });
+        Ok(())
+    });
+    checked.await.unwrap_or_else(|error| {
+        log(format!("a login failed: {error}"));
+        Err(refusal(CloseCode::Error, "the server cannot check logins"))
+    })
 }
 
 /// Handles a joined player's messages until the player leaves, or returns why to refuse them.
@@ -357,14 +461,7 @@ fn check_hello(hello: &Hello) -> Result<String, CloseFrame> {
         )));
     }
     let name = hello.name.trim();
-    if !(1..=MAX_NAME_LENGTH).contains(&name.chars().count()) {
-        return Err(broken_rule(format!(
-            "the name must have 1 to {MAX_NAME_LENGTH} characters"
-        )));
-    }
-    if name.contains(char::is_control) {
-        return Err(broken_rule("the name must not have control characters"));
-    }
+    name::check(name).map_err(broken_rule)?;
     Ok(name.to_owned())
 }
 

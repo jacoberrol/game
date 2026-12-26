@@ -40,14 +40,20 @@ die() {
   exit 1
 }
 on() { docker exec "$box" "$@"; }
-# Everything the world holds, as text.
-world() { on sqlite3 -readonly /var/lib/game/world.db .dump; }
+# Everything the world holds, as text. Not who may join, because the bot needs a code each time.
+world() { on sqlite3 -readonly /var/lib/game/world.db .dump | grep -v -e 'INTO invites' -e 'INTO accounts'; }
 pid() { on systemctl show --property MainPID --value game; }
 version() { on readlink /opt/game/current; }
+invite() {
+  on runuser -u game -- /opt/game/current/game-server invite "$@" --world /var/lib/game/world.db
+}
 build_something() {
   local port
   port=$(docker port "$box" 8000 | head -n 1)
-  target/debug/game-bot --url "ws://$port/play" --build --duration 6 || die "the bot could not play"
+  # The bot keeps no token, so later it needs a code for the name that it had before.
+  { invite new --name bot-1 2>/dev/null || invite new; } | sed -n 1p >"$work/code"
+  target/debug/game-bot --url "ws://$port/play" --invite --build --duration 6 <"$work/code" ||
+    die "the bot could not play"
   # The game saves every second.
   sleep 3
 }
@@ -79,6 +85,9 @@ step "Set up and deploy"
 wait_until is_booted
 tools/server/setup.sh box 0.0.0.0:8000
 tools/server/deploy.sh box
+if target/debug/game-bot --url "ws://$(docker port "$box" 8000 | head -n 1)/play" --duration 1; then
+  die "a bot without a login could play"
+fi
 build_something
 first=$(version)
 

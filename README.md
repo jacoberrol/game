@@ -34,8 +34,12 @@ A solo game is not saved. To keep the world, name a file for it:
 
 Or play with others on a server:
 
-    cargo serve    # start a server
-    cargo play     # start the game, in another terminal
+    cargo serve --no-login    # start a server that only this computer can reach
+    cargo play                # start the game, in another terminal
+
+To let friends join, leave out `--no-login` and [make an invite code](docs/architecture.md#login) for
+each of them. Two computers at home can also
+[play without codes](docs/architecture.md#playing-at-home).
 
 The server keeps the world in `world.db`. Stop it with Control-C. The architecture document says
 how to [copy or delete a world](docs/architecture.md#copy-or-delete-a-world).

@@ -257,10 +257,11 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 - Land that cannot be read from the file is not generated again, because that would replace what
   was built there. The log says why, and until the next start the whole column is one solid block
   that nobody can change. Whoever joins inside it starts on top of it, and all other land works.
-- Until there is a login, a player is known by name, exactly as written. Players continue where
+- A player is known by name, exactly as written. With [logins](#login), a name belongs to one account.
+  Players continue where
   they were, or above it if that place is solid by then. That is decided once the land there is
-  loaded. If someone joins with the name of a player who is playing, the new connection takes
-  over and the old one is closed.
+  loaded. If someone joins as a player who is playing, the new connection takes over and the old one
+  is closed.
 - Later: coin and item counts are integers, and every coin movement is also written to a ledger.
   Litestream copies the database continuously to a private, versioned S3 bucket.
 
@@ -274,11 +275,14 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 | `players` | Name, position of the feet, and look direction in radians |
 | `inventories` | How many of each item a player carries, by player name and item number. Items that have left the catalog are kept |
 | `storages` | How many of each item is in a storage block, by position and item number. An empty storage has no rows |
+| `accounts` | The permanent number, the name, and the hash of the token of everyone who used an invite code |
+| `invites` | Every invite code: its number, its hash, the existing name it is for, if any, when it was made in seconds since 1970, and whether it is open, used or taken back |
 
 `PRAGMA application_id` marks the file as a world of this game, and `PRAGMA user_version` is the
-version of the format, now 4. To change the format, add a step to `MIGRATIONS` and never edit an
+version of the format, now 5. To change the format, add a step to `MIGRATIONS` and never edit an
 old one. A step can be empty if only older games must not open the file, as when blocks began to
-face a way. Also add a small world of the new version to `crates/server/tests/worlds`.
+face a way. The simulation never reads `accounts` and `invites`. The code is in
+`crates/server/src/logins.rs`, on a connection of its own. Also add a small world of the new version to `crates/server/tests/worlds`.
 
 An older file is copied to `world.db.v1-backup` before it is migrated, with its old version in the
 name. A backup is never overwritten; the next one ends in `-2`. A file from a newer version is
@@ -303,8 +307,8 @@ delete or move only one of them.
 One WebSocket per player, at `/play`, carries all gameplay. Each binary frame holds exactly
 one protobuf message: `ClientMessage` to the server, `ServerMessage` to the client.
 
-- The first client message must be `Hello` with the server's protocol version and a name of
-  1 to 24 characters. The server answers with `Welcome`: the player's ID, the spawn point,
+- The first client message must be `Hello` with the server's protocol version, a name of
+  1 to 24 characters and, for a server with [logins](#login), an invite code or a token. The server answers with `Welcome`: the player's ID, the spawn point,
   the text of the catalog, movement and building files, the world's block numbers, the
   [clock](#clock), what the player carries and where the player looked when leaving.
 - Position updates name the last input they include and hold the player's own exact state,
@@ -332,8 +336,10 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 |---|---|
 | 1003 | Text instead of binary |
 | 1007 | Message cannot be decoded |
-| 1008 | Broken protocol rule, such as a missing hello, a bad name or a version mismatch. Also when someone else joins with the same name |
+| 1008 | Broken protocol rule, such as a missing hello, a bad name, a login that does not work or a version mismatch. Also when someone else joins as the same player |
 | 1009 | Message too large |
+| 1011 | The server cannot check logins, for example because its disk is full |
+| 1013 | Too many wrong invite codes. Trying again later can work |
 
 - A player whose connection takes more than 10 seconds to accept one message, or to deliver land, is
   disconnected.
@@ -372,6 +378,46 @@ client must reconnect and resume cleanly on either host.
 The game port has to be public for friends to connect, so the game does its own login. A
 player redeems a single-use invite code and gets a random token, which the server stores
 only as a hash.
+
+```
+cargo serve                                        # a server that needs logins
+cargo serve invite new                             # make a code for a new player
+cargo serve invite new --name Ann                  # or for one who is in the world already
+cargo serve invite list                            # all codes, without their letters
+cargo serve invite revoke 3                        # take back code 3
+cargo play --server <url> --name Ann --invite      # join with a code, which the game asks for
+cargo play --server <url>                          # join from then on
+```
+
+- The commands for codes use `world.db`, or another file with `--world`. They work while the server
+  runs, and never migrate a world. The server looks up a code or token in the file each time.
+- **A code** has 100 random bits, works once and for 7 days. Using it up, making the account and storing
+  the hash of the token are one transaction, which is on the disk before the player is welcomed. If
+  the connection breaks right then, the player has no token and needs a code for their name.
+- **A name belongs to one account.** A code for a new player gives no name that has an account or
+  anything in the world, whether in upper or lower case. A code for an existing name replaces its
+  token, and whoever plays with the old one is disconnected.
+- A new name has only letters, digits, spaces, `-`, `_`, `'` and `.`, so that nothing in it is invisible.
+  Names from before stay as they are.
+- **Failures** are all answered after a second, with one text for all bad codes and one for all bad
+  tokens. After 20 wrong codes in a minute, from everyone together, no code is tried until the minute
+  is over. Tokens still work then.
+- **At most 128 connections can be joining.** One more closes the oldest of them, but only
+  after 0.25 s, which is enough for the client to say hello. So neither idle connections nor ones that
+  are opened again and again keep players out. A login that is being
+  checked is never cut off. Wrong codes count as soon as they are tried, also if the connection is
+  closed before the answer.
+- Everything about a login is decided before the simulation hears of the player, so a failed one never
+  disturbs anyone who is playing.
+- **The client keeps the token** in `game-client/logins` in the folder where the system keeps the data of
+  programs, in a file for each server that only the user can read. With another `--name`, it does not
+  use it.
+- **Codes and tokens are secret.** They are not in logs, on the screen or in the world file, and the
+  protocol messages that hold them leave them out of their `Debug` text. The client sends them only over
+  `wss://`, or to its own computer.
+- `cargo serve --no-login` lets everyone join under any name. It starts only on an address of this
+  computer, or with `--home-network` on one of a private network. **Never use it behind a proxy**, which
+  can make even 127.0.0.1 public. Solo games need no logins, because only the client itself joins.
 
 ## Client
 
@@ -542,7 +588,7 @@ the world away counts as reached. The status in the corner says which one it is 
 Run each of these in its own terminal, and stop the server with Control-C:
 
 ```
-cargo serve
+cargo serve --no-login
 cargo play --name Ann
 cargo play --name Ben
 ```
@@ -556,9 +602,22 @@ The server uses port 7000. AirPlay on a Mac uses the same port, so without a ser
 client may say that something answered with status 403. To use another port:
 
 ```
-cargo serve --listen 127.0.0.1:7100
+cargo serve --no-login --listen 127.0.0.1:7100
 cargo play --server ws://127.0.0.1:7100/play
 ```
+
+### Playing at home
+
+Two computers in a home network can play together without codes and certificates. Start the server
+with the address of its computer in that network, such as:
+
+```
+cargo serve --no-login --home-network --listen 192.168.1.5:7000
+cargo play --server ws://192.168.1.5:7000/play --name Ann
+```
+
+Everyone in that network can then join under any name. The client connects without encryption only to
+such private addresses and to its own computer, and never sends a code or token there.
 
 ## Assets
 

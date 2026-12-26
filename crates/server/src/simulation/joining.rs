@@ -6,12 +6,16 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 
 use super::player::{Player, PlayerRequest, REQUEST_QUEUE};
 use super::{Simulation, vector};
-use crate::encode;
 use crate::saving::PlayerState;
+use crate::{encode, log};
 
 /// A player who said hello.
 pub struct Join {
     pub name: String,
+    /// The permanent number of the player's account, on a server with logins.
+    pub account: Option<i64>,
+    /// What the player joins with from now on, or empty if nothing changes.
+    pub token: String,
     /// Encoded messages to the player. The player is gone when it closes.
     pub outbound: mpsc::Sender<Frame>,
     /// Gets its value once the welcome is sent.
@@ -33,11 +37,16 @@ impl Simulation {
         let mut any = false;
         while let Ok(join) = self.joins.try_recv() {
             let id = self.last_id + 1;
-            let playing = (self.players.iter()).position(|player| player.name == join.name);
-            let state = match playing {
-                Some(index) => Some(self.players[index].state()),
-                None => self.known.get(&join.name).cloned(),
-            };
+            // Also if the new connection has already ended. It may have come to throw out someone
+            // with a stolen token.
+            if let Some(index) = (self.players.iter()).position(|player| player.name == join.name) {
+                let old = self.players.remove(index);
+                self.remember(old.name.clone(), old.state());
+                // Fails if that connection has just ended.
+                let _ = old.replace.send(());
+                any = true;
+            }
+            let state = self.known.get(&join.name).cloned();
             let state = state.unwrap_or(PlayerState {
                 position: self.spawn.position,
                 yaw: 0.0,
@@ -51,6 +60,7 @@ impl Simulation {
                 inventory: Some(self.inventory_message(&state.inventory)),
                 yaw: state.yaw,
                 pitch: state.pitch,
+                token: join.token,
                 ..self.welcome.clone()
             });
             let (sender, requests) = mpsc::channel(REQUEST_QUEUE);
@@ -66,9 +76,8 @@ impl Simulation {
                 continue;
             }
             self.last_id = id;
-            if let Some(index) = playing {
-                // Fails if that connection has just ended.
-                let _ = self.players.remove(index).replace.send(());
+            if let Some(account) = join.account {
+                log(format!("{} joined with account {account}", join.name));
             }
             self.players.push(Player::new(
                 id,
@@ -184,6 +193,21 @@ mod tests {
         assert_eq!(other.names, ["Ben", "Ann"]);
         // What the old connection still sends has no effect.
         assert!((old.requests.try_send(PlayerRequest::Input(NORTH_EAST))).is_err());
+
+        // It also ends if the new connection is gone already, and nothing is lost.
+        let (accepted, _) = oneshot::channel();
+        let gone = Join {
+            name: "Ann".to_owned(),
+            account: None,
+            token: String::new(),
+            outbound: mpsc::channel(1).0,
+            accepted,
+        };
+        game.joins.send(gone).unwrap();
+        game.simulation.step();
+        assert_eq!(new.replaced.try_recv(), Ok(()));
+        assert_eq!(game.simulation.players.len(), 1);
+        assert_eq!(game.join("Ann").spawn, place);
     }
 
     #[test]

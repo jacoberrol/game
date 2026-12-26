@@ -12,6 +12,7 @@ use glam::DVec2;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
+use crate::login::Login;
 use crate::network::{self, Problem};
 
 /// Most people who can join.
@@ -115,7 +116,7 @@ async fn stroll(
 ) -> Result<(), Problem> {
     use server_message::Message;
 
-    let (mut connection, _) = network::connect(url, name).await?;
+    let (mut connection, _) = network::connect(url, name, &Login::None).await?;
     stroller.arrive();
     let mut last_number = 0;
     let mut steps = interval(STEP);

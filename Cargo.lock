@@ -1167,6 +1167,7 @@ dependencies = [
  "game-core",
  "game-proto",
  "prost",
+ "ring",
  "rusqlite",
  "tempfile",
  "tokio",

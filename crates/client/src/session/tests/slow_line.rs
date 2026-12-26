@@ -35,7 +35,7 @@ fn start_crowd(server: SocketAddr) -> JoinSet<()> {
 async fn walk_in_circles(server: SocketAddr, number: u32) {
     let url = format!("ws://{server}/play");
     let name = format!("walker {number}");
-    let (mut connection, _) = network::connect(&url, &name).await.unwrap();
+    let (mut connection, _) = network::connect(&url, &name, &Login::None).await.unwrap();
     let mut steps = tokio::time::interval(Duration::from_millis(50));
     let mut last_number = 0_u32;
     loop {
