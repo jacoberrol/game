@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use game_core::block::{BlockState, Facing};
 use game_core::catalog::{AIR, Catalog, ITEMS, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::position::{BlockPos, ChunkPos, LocalPos, PlotPos};
@@ -41,15 +43,32 @@ impl World {
         }
     }
 
-    /// The block's ID, or "" for air.
-    fn block(&mut self, x: u32, y: u32, z: u32) -> &str {
-        let pos = BlockPos::new(x as i32, y as i32, z as i32).unwrap();
+    fn value(&mut self, pos: BlockPos) -> u16 {
         let chunk =
             (self.chunks.entry(pos.chunk())).or_insert_with(|| self.generator.chunk(pos.chunk()));
-        match chunk.get(pos.local()) {
+        chunk.get(pos.local())
+    }
+
+    /// The block's ID, or "" for air.
+    fn block(&mut self, x: u32, y: u32, z: u32) -> &str {
+        match self.value(at(x, y, z)) {
             AIR => "",
-            number => self.numbers.id(number).unwrap(),
+            value => self.numbers.id(BlockState::of(value).number).unwrap(),
         }
+    }
+
+    /// The way that a branch at this place grows, if there is one.
+    fn branch(&mut self, pos: BlockPos) -> Option<Facing> {
+        let is_wood = self.block(pos.x(), pos.y(), pos.z()) == "log";
+        let state = BlockState::of(self.value(pos));
+        (is_wood && state.open).then_some(state.facing)
+    }
+
+    /// How many blocks of a trunk are above each other from here.
+    fn trunk_height(&mut self, [x, y, z]: [u32; 3]) -> u32 {
+        let is_trunk =
+            |y: &u32| self.block(x, *y, z) == "log" && self.branch(at(x, *y, z)).is_none();
+        (y..).take_while(is_trunk).count() as u32
     }
 
     /// Height of the highest block that is part of the ground.
@@ -105,7 +124,7 @@ fn fixed_seed_gives_the_expected_world() {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 461_273_016_261_322_121);
+    assert_eq!(checksum, 9_689_522_844_650_973_137);
 }
 
 #[test]
@@ -118,7 +137,11 @@ fn block_numbers_come_from_the_world() {
     let other = WorldGenerator::new(3, &settings, &reversed).unwrap();
 
     let (original, numbers) = (generator(3), numbers());
-    let id = |numbers: &ItemNumbers, block| numbers.id(block).map(str::to_owned);
+    let id = |numbers: &ItemNumbers, block| {
+        let state = BlockState::of(block);
+        let id = numbers.id(state.number).map(str::to_owned);
+        (id, state.facing, state.open)
+    };
     for pos in sample_chunks() {
         let (chunk, other_chunk) = (original.chunk(pos), other.chunk(pos));
         for local in (0..32 * 32 * 32).step_by(7) {
@@ -216,109 +239,120 @@ fn the_lowest_layer_is_a_block_of_its_own() {
     }
 }
 
-/// Layers of leaves: the height above the top of the trunk, the middle from there, and the
-/// square of the radius.
-type Crown = &'static [(i32, [i32; 2], i32)];
-
-const CROWNS: [Crown; 5] = [
-    &[(-1, [0, 0], 5), (0, [0, 0], 5), (1, [1, 0], 2)],
-    &[
-        (-1, [0, 0], 2),
-        (0, [0, 0], 5),
-        (1, [0, 0], 4),
-        (2, [1, 0], 1),
-    ],
-    &[(-1, [0, 0], 2), (0, [0, 0], 10), (1, [1, 0], 4)],
-    &[
-        (-1, [1, 0], 4),
-        (0, [1, 0], 5),
-        (1, [1, 0], 2),
-        (1, [0, 1], 1),
-    ],
-    &[(-1, [0, 0], 2), (0, [0, 0], 4), (1, [0, 0], 1)],
-];
-
-/// A place after one of the 8 ways to turn and mirror a crown.
-fn turned([x, z]: [i32; 2], turn: u32) -> [i32; 2] {
-    let [x, z] = if turn & 1 == 0 { [x, z] } else { [z, x] };
-    let sign = |bit| if turn & bit == 0 { 1 } else { -1 };
-    [x * sign(2), z * sign(4)]
-}
-
-/// The places in a layer of leaves, from the trunk.
-fn layer([middle_x, middle_z]: [i32; 2], radius_squared: i32) -> impl Iterator<Item = [i32; 2]> {
-    (-4..=4)
-        .flat_map(|z| (-4..=4).map(move |x| [x, z]))
-        .filter(move |[x, z]| (x - middle_x).pow(2) + (z - middle_z).pow(2) <= radius_squared)
-}
-
-#[test]
-fn trees_are_complete_across_chunk_edges() {
-    let mut world = World::new(5);
-    let (mut trees, mut crossing) = (0, 0);
-    let mut crowns = HashSet::new();
-    for tree_z in 300..428 {
-        for tree_x in 300..428 {
-            let ground = world.ground(tree_x, tree_z);
-            if world.block(tree_x, ground + 1, tree_z) != "log" {
-                continue;
-            }
-            let trunk = (1..).take_while(|i| world.block(tree_x, ground + i, tree_z) == "log");
-            let trunk = trunk.count() as u32;
-            assert!(
-                (4..=6).contains(&trunk),
-                "trunk of {trunk} at {tree_x}, {tree_z}"
-            );
-
-            // Every tree has all leaves of one crown, turned in some way.
-            let top = ground + trunk;
-            let mut leaves = |[x, y, z]: [i32; 3]| {
-                let [x, z] = [(tree_x, x), (tree_z, z)].map(|(at, by)| at.wrapping_add_signed(by));
-                ["log", "leaves"].contains(&world.block(x, top.wrapping_add_signed(y), z))
-            };
-            let whole = CROWNS.iter().position(|crown| {
-                (0..8).any(|turn| {
-                    crown.iter().all(|&(y, middle, radius_squared)| {
-                        layer(turned(middle, turn), radius_squared).all(|[x, z]| leaves([x, y, z]))
-                    })
-                })
-            });
-            let Some(crown) = whole else {
-                panic!("the tree at {tree_x}, {tree_z} has no whole crown");
-            };
-            crowns.insert(crown);
-            trees += 1;
-            let crosses = |at: u32| at % 32 < 3 || at % 32 >= 29;
-            crossing += u32::from(crosses(tree_x) || crosses(tree_z));
-        }
+/// Every plot of the first forest, or some land with only single trees.
+fn plots_with_trees(world: &World, in_forest: bool) -> Vec<PlotPos> {
+    let forests = world.generator.forests();
+    if in_forest {
+        return forests[0].plots().collect();
     }
-    assert!(
-        trees > 20 && crossing > 5,
-        "{trees} trees, {crossing} crossing"
-    );
-    assert_eq!(crowns.len(), CROWNS.len(), "only {crowns:?}");
+    let of_forests: HashSet<_> = forests.iter().flat_map(Forest::plots).collect();
+    let plots = (0..64).map(|i| PlotPos::new(8 + i % 8, 8 + i / 8).unwrap());
+    plots.filter(|plot| !of_forests.contains(plot)).collect()
 }
 
 #[test]
-fn leaves_stay_close_to_a_trunk() {
+fn trees_have_many_sizes_and_are_smaller_outside_of_forests() {
+    let mut world = World::new(5);
+    let shares = [false, true].map(|in_forest| {
+        let plots = plots_with_trees(&world, in_forest);
+        let trees = trunks(&mut world, plots.into_iter());
+        let heights = trees.iter().map(|&tree| world.trunk_height(tree));
+        let heights: Vec<_> = heights.collect();
+        assert!(heights.iter().all(|height| (4..=20).contains(height)));
+        let share = |low, high| {
+            let sizes = heights.iter().filter(|h| (low..=high).contains(*h));
+            sizes.count() as f64 / heights.len() as f64
+        };
+        [share(0, 6), share(7, 11), share(12, 20)]
+    });
+    for sizes in shares {
+        assert!(sizes.iter().all(|share| *share > 0.01), "{shares:?}");
+        assert!(sizes[2] < 0.15, "{shares:?}");
+    }
+    assert!(shares[0][0] > shares[1][0] + 0.1, "{shares:?}");
+}
+
+/// Follows a branch back to its trunk. Returns the place there and how many chunk borders are
+/// between.
+fn trunk_of_branch(world: &mut World, end: BlockPos) -> (BlockPos, u32) {
+    let mut pos = end;
+    let mut borders = 0;
+    for _ in 0..12 {
+        let Some(facing) = world.branch(pos) else {
+            return (pos, borders);
+        };
+        let [x, _, z] = facing.direction();
+        let before = [-1, 0].map(|up| beside(pos, -x, up, -z));
+        let mut before = before.into_iter();
+        let before = before.find(|at| world.block(at.x(), at.y(), at.z()) == "log");
+        let before = before.unwrap_or_else(|| panic!("nothing holds the branch at {end:?}"));
+        borders += u32::from(before.chunk() != pos.chunk());
+        pos = before;
+    }
+    panic!("the branch at {end:?} is too long");
+}
+
+#[test]
+fn branches_grow_out_of_trunks_and_carry_leaves() {
+    let mut world = World::new(5);
+    for in_forest in [false, true] {
+        let (mut ends, mut low, mut borders) = (0, 0, 0);
+        for plot in plots_with_trees(&world, in_forest) {
+            let places = (0..32).flat_map(|z| (0..32).map(move |x| (x, z)));
+            for (x, z) in places.map(|(x, z)| (plot.x() * 32 + x, plot.z() * 32 + z)) {
+                let ground = world.ground(x, z);
+                for end in (ground + 1..ground + 24).map(|y| at(x, y, z)) {
+                    if world.branch(end).is_none() {
+                        continue;
+                    }
+                    let (start, crossed) = trunk_of_branch(&mut world, end);
+                    borders += crossed;
+                    let up = start.y() - world.ground(start.x(), start.z());
+                    assert!(up >= 3, "{end:?} starts {up} above the ground");
+                    let above = world.trunk_height([start.x(), start.y(), start.z()]);
+                    low += u32::from(up < above);
+
+                    let goes_on = Facing::ALL.iter().any(|&next| {
+                        let [x, _, z] = next.direction();
+                        [0, 1]
+                            .iter()
+                            .any(|&up| world.branch(beside(end, x, up, z)) == Some(next))
+                    });
+                    if goes_on {
+                        continue;
+                    }
+                    ends += 1;
+                    for [x, y, z] in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]] {
+                        let there = beside(end, x, y, z);
+                        let block = world.block(there.x(), there.y(), there.z());
+                        let is_covered = ["log", "leaves"].contains(&block);
+                        assert!(is_covered || there.y() <= world.ground(there.x(), there.z()));
+                    }
+                }
+            }
+        }
+        assert!(ends > 40 && low > 20, "{ends} branches, {low} low");
+        assert!(borders > 5, "{borders}");
+    }
+}
+
+#[test]
+fn leaves_stay_close_to_wood() {
     let mut world = World::new(5);
     let mut leaves = 0;
-    for z in 300..364 {
-        for x in 300..364 {
-            for y in 32..100 {
-                if world.block(x, y, z) != "leaves" {
-                    continue;
-                }
-                leaves += 1;
-                // The top of a trunk at most 3 away sideways, 1 above and 2 below.
-                let is_top = |world: &mut World, x, y, z| {
-                    world.block(x, y, z) == "log" && world.block(x, y + 1, z) != "log"
-                };
-                let near = (z - 3..=z + 3)
-                    .flat_map(|z| (x - 3..=x + 3).map(move |x| (x, z)))
-                    .any(|(x, z)| (y - 2..=y + 1).any(|y| is_top(&mut world, x, y, z)));
-                assert!(near, "leaves at {x}, {y}, {z} have no trunk");
+    for (z, x) in (300..364).flat_map(|z| (300..364).map(move |x| (z, x))) {
+        for y in 32..110 {
+            if world.block(x, y, z) != "leaves" {
+                continue;
             }
+            leaves += 1;
+            let mut near =
+                (-3..=3).flat_map(|y| (-5..=5).flat_map(move |z| (-5..=5).map(move |x| [x, y, z])));
+            let near = near.any(|[by_x, by_y, by_z]| {
+                let there = beside(at(x, y, z), by_x, by_y, by_z);
+                world.block(there.x(), there.y(), there.z()) == "log"
+            });
+            assert!(near, "leaves at {x}, {y}, {z} have no wood");
         }
     }
     assert!(leaves > 200, "{leaves}");
@@ -416,7 +450,9 @@ fn trunks(world: &mut World, plots: impl Iterator<Item = PlotPos>) -> Vec<[u32; 
         for (x, z) in (0..32).flat_map(|z| (0..32).map(move |x| (x, z))) {
             let (x, z) = (plot.x() * 32 + x, plot.z() * 32 + z);
             let above = world.ground(x, z) + 1;
-            if world.block(x, above, z) == "log" {
+            // A thick trunk counts once.
+            let mut is_trunk = |x, z| world.trunk_height([x, above + 1, z]) > 0;
+            if is_trunk(x, z) && !is_trunk(x - 1, z) && !is_trunk(x, z - 1) {
                 trunks.push([x, above, z]);
             }
         }
@@ -439,9 +475,9 @@ fn every_plot_of_a_forest_has_many_trees_and_other_land_has_few() {
             );
             for [x, y, z] in trees {
                 let tree = world.generator.forest_tree(at(x, y, z)).unwrap();
-                let first = tree.logs().next().unwrap();
-                assert_eq!([first.x(), first.y(), first.z()], [x, y, z]);
-                assert!(tree.logs().all(|pos| world.block(x, pos.y(), z) == "log"));
+                assert_eq!(tree.trunk()[0], at(x, y, z));
+                let mut trunk = tree.trunk().iter();
+                assert!(trunk.all(|pos| world.block(pos.x(), pos.y(), pos.z()) == "log"));
             }
         }
     }
@@ -505,24 +541,15 @@ impl Cut {
         if let Some(&block) = self.changed.get(&pos) {
             return block;
         }
-        let id = self.world.block(pos.x(), pos.y(), pos.z()).to_owned();
-        self.world.numbers.number(&id).unwrap_or(AIR)
+        self.world.value(pos)
     }
 
     /// Lets the tree grow whose trunk starts at `first`, and returns whether it did.
     fn grow(&mut self, first: BlockPos) -> bool {
-        let tree = self.world.generator.forest_tree(first).unwrap();
-        let (x, z) = (first.x(), first.z());
-        let around = |at: u32| at as i32 - 8..=at as i32 + 8;
-        let mut blocks = HashMap::new();
-        for y in first.y() as i32 - 3..first.y() as i32 + 12 {
-            for (x, z) in around(z).flat_map(|z| around(x).map(move |x| (x, z))) {
-                if let Some(pos) = BlockPos::new(x, y, z) {
-                    blocks.insert(pos, self.block(pos));
-                }
-            }
-        }
-        let grown = (self.world.generator).regrow(&tree, |pos| blocks.get(&pos).copied());
+        let generator = generator(9);
+        let tree = generator.forest_tree(first).unwrap();
+        let land = RefCell::new(&mut *self);
+        let grown = generator.regrow(&tree, |pos| Some(land.borrow_mut().block(pos)));
         let grows = grown.is_some();
         self.changed.extend(grown.into_iter().flatten());
         grows
@@ -548,13 +575,18 @@ fn beside(pos: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
     BlockPos::new(at_x + x, at_y + y, at_z + z).unwrap()
 }
 
-/// All places with logs or leaves around a tree.
-fn wood_around(cut: &mut Cut, first: BlockPos, reach: i32) -> Vec<BlockPos> {
-    let sides = (-reach..=reach).flat_map(|z| (-reach..=reach).map(move |x| (x, z)));
-    let places = sides.flat_map(|(x, z)| (-2..10).map(move |y| beside(first, x, y, z)));
-    places
-        .filter(|pos| ["log", "leaves"].contains(&cut.world.block(pos.x(), pos.y(), pos.z())))
-        .collect()
+/// The lowest place of each tree in the first forest, and all its blocks.
+fn trees_of_forest(cut: &mut Cut) -> Vec<(BlockPos, HashMap<BlockPos, u16>)> {
+    let forest = cut.world.generator.forests()[0].clone();
+    let trees = trunks(&mut cut.world, forest.plots());
+    let blocks_of = |[x, y, z]: [u32; 3]| {
+        let first = at(x, y, z);
+        let tree = cut.world.generator.forest_tree(first).unwrap();
+        cut.remove(tree.trunk());
+        assert!(cut.grow(first));
+        (first, std::mem::take(&mut cut.changed))
+    };
+    trees.into_iter().map(blocks_of).collect()
 }
 
 #[test]
@@ -563,27 +595,54 @@ fn a_cut_forest_grows_back_as_it_was_in_any_order() {
         world: World::new(9),
         changed: HashMap::new(),
     };
-    let forest = cut.world.generator.forests()[0].clone();
-    let trees = trunks(&mut cut.world, forest.plots());
+    let trees = trees_of_forest(&mut cut);
     for backwards in [false, true] {
-        let mut all = Vec::new();
-        for &[x, y, z] in &trees {
-            let first = at(x, y, z);
-            all.extend(wood_around(&mut cut, first, 3));
-        }
-        // Some leaves are left over, which stay where they are.
-        all.retain(|pos| pos.x() % 5 > 0 || cut.world.block(pos.x(), pos.y(), pos.z()) == "log");
-        cut.remove(&all);
+        cut.changed.clear();
+        // Some leaves and parts of branches are left over, which stay where they are.
+        let all = trees.iter().flat_map(|(_, blocks)| blocks);
+        let is_left = |pos: BlockPos, block| pos.x() % 5 == 0 && BlockState::of(block).open;
+        let gone = all.filter(|&(&pos, &block)| !is_left(pos, block));
+        let gone: Vec<_> = gone.map(|(&pos, _)| pos).collect();
+        cut.remove(&gone);
         assert!(!cut.is_whole_but(&[]));
-        let mut order = trees.clone();
+        let mut order: Vec<_> = trees.iter().map(|(first, _)| *first).collect();
         if backwards {
             order.reverse();
         }
-        for [x, y, z] in order {
-            assert!(cut.grow(at(x, y, z)), "{x}, {z}");
+        for first in order {
+            assert!(cut.grow(first), "{first:?}");
         }
         assert!(cut.is_whole_but(&[]));
     }
+}
+
+#[test]
+fn trees_of_a_forest_share_no_wood_and_each_has_leaves_of_one_kind() {
+    let mut cut = Cut {
+        world: World::new(9),
+        changed: HashMap::new(),
+    };
+    let trees = trees_of_forest(&mut cut);
+    let log = cut.world.numbers.number("log").unwrap();
+    let (mut wood, mut kinds, mut most) = (HashSet::new(), HashSet::new(), 0);
+    for (first, blocks) in trees {
+        let mut own_wood = 0;
+        let mut own_kinds = HashSet::new();
+        for (pos, state) in (blocks.iter()).map(|(pos, &block)| (*pos, BlockState::of(block))) {
+            if state.number == log {
+                own_wood += 1;
+                assert!(wood.insert(pos), "{first:?} shares {pos:?}");
+            } else {
+                own_kinds.insert(state);
+            }
+        }
+        assert!(own_kinds.len() <= 1, "{first:?}: {own_kinds:?}");
+        kinds.extend(own_kinds);
+        most = most.max(own_wood);
+    }
+    assert!(kinds.len() > 1);
+    // The thick trunk of an old tree and its branches.
+    assert!(most > 65, "{most}");
 }
 
 #[test]
@@ -596,10 +655,14 @@ fn a_tree_grows_only_where_nothing_was_built() {
     let trees = trunks(&mut cut.world, forest.plots());
     let [stone, log, dirt] =
         ["stone_brick", "log", "dirt"].map(|id| cut.world.numbers.number(id).unwrap());
-    let [x, y, z] = trees[trees.len() / 2];
+    // One with a thin trunk.
+    let mut trees = trees.into_iter();
+    let [x, y, z] = trees
+        .find(|&tree| cut.world.trunk_height(tree) == 6)
+        .unwrap();
     let first = at(x, y, z);
     let tree = cut.world.generator.forest_tree(first).unwrap();
-    let trunk: Vec<_> = tree.logs().collect();
+    let trunk = tree.trunk().to_vec();
     let top = trunk[trunk.len() - 1];
     // Every crown has leaves on all four sides of the top.
     let (leaf, beyond) = (beside(top, 1, 0, 0), beside(top, 0, 4, 0));
@@ -697,6 +760,7 @@ fn rejects_settings_out_of_range() {
         ("spacing = 8", "spacing = 0"),
         ("spacing = 4", "spacing = 3"),
         ("percent = 62", "percent = 101"),
+        ("autumn_percent = 20", "autumn_percent = 101"),
         ("plots = 2", "plots = 0"),
         ("plots = 2", "plots = 5"),
         ("count = 12", "count = 60"),

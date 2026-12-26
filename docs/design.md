@@ -83,8 +83,17 @@ so good ones are worth competing for.
 
 - A forest is 2 x 2 plots with an uneven edge, and lined up with them, so each of its plots has a
   real part of it: about 32 trees, where other land has about 4. Players can walk between the trees.
-- **Trees in a forest grow back** 20 minutes after the last of their wood was dug: whole, and at
-  the same place. Leaves that are left over become part of the tree again. Single trees elsewhere do
+- **Trees have three sizes.** Small ones have a trunk of 4 to 6 blocks and no branches. Middle ones
+  have 7 to 11, and a few branches. Old ones have 12 to 18, in a trunk that is 2 x 2 blocks thick, and
+  long branches on all sides from low on. Every branch carries leaves of its own. About half of the
+  trees in a forest are middle ones, and 2 or 3 on each plot are old. Elsewhere, two of three are small
+  and few are old.
+- A larger tree has more blocks, so it gives more wood. Branches and leaves start so high that
+  players can walk below them.
+- **Trees in a forest grow back** some time after the last of their trunk was dug: small ones after
+  20 minutes, middle ones after 45, and old ones after 2 hours **(chosen by Jake)**. They come back
+  whole, and at the same place. Branches do not have to be dug for that. Leaves and branches that are
+  left over become part of the tree again. Single trees elsewhere do
   not grow back, and nobody plants trees.
 - A tree needs room. Where it was and one block around it, there may be only what was there when the
   world was made, or nothing, and the ground below the trunk must still be there. So a tree never

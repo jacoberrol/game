@@ -45,7 +45,7 @@ impl Passing {
             Shape::Door if is_open => Self::Free,
             Shape::Cube | Shape::Door => Self::Never,
             Shape::Clump => Self::Slowly,
-            Shape::Pane | Shape::Plant | Shape::Ladder => Self::Free,
+            Shape::Pane | Shape::Plant | Shape::Ladder | Shape::Branch => Self::Free,
         }
     }
 }

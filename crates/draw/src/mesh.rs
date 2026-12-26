@@ -39,12 +39,16 @@ pub enum Shape {
     /// One tall door with those of the same kind above and below.
     Door,
     Ladder,
+    /// Wood that grew on a trunk.
+    Branch,
 }
 
 /// What a kind of block needs for its mesh. The colors are only known to the shader.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockLook {
     pub shape: Shape,
+    /// Whether it can be a [`Shape::Branch`].
+    pub is_wood: bool,
     /// Radius of the outer edges.
     pub rounding: f32,
     /// On each side.
@@ -103,7 +107,9 @@ impl Looks {
 
     /// `None` for air.
     pub(crate) fn shape(&self, block: u16) -> Option<Shape> {
-        (self.number(block)).map(|look| self.0[usize::from(look)].shape)
+        let look = &self.0[usize::from(self.number(block)?)];
+        let is_branch = look.is_wood && BlockState::of(block).open;
+        Some(if is_branch { Shape::Branch } else { look.shape })
     }
 }
 
@@ -267,9 +273,10 @@ pub fn build(
         for z in range() {
             cells.extend(range().map(|x| match block(IVec3::new(x, y, z)) {
                 None => Cell::Outside,
-                Some(block) => looks.number(block).map_or(Cell::Air, |look| {
-                    Cell::Block(look, looks.0[usize::from(look)].shape, Turn::of(block))
-                }),
+                Some(block) => match (looks.number(block), looks.shape(block)) {
+                    (Some(look), Some(shape)) => Cell::Block(look, shape, Turn::of(block)),
+                    _ => Cell::Air,
+                },
             }));
         }
     }
@@ -385,10 +392,11 @@ impl Builder<'_> {
                     }
                     match shape {
                         Shape::Cube | Shape::Pane => self.add_cube(pos, look),
-                        Shape::Clump => self.add_foliage(pos, look),
+                        Shape::Clump => self.add_foliage(pos, look, state),
                         Shape::Plant => self.add_plant(pos, look),
                         Shape::Door => self.add_door(pos, look, state.facing, state.open),
                         Shape::Ladder => self.add_ladder(pos, look, state.facing),
+                        Shape::Branch => self.add_branch(pos, look, state.facing),
                     }
                 }
             }
@@ -826,6 +834,7 @@ mod tests {
     fn looks() -> Looks {
         let look = |shape, rounding| BlockLook {
             shape,
+            is_wood: false,
             rounding,
             lumps: 0,
             tufts: 0.0,
@@ -844,7 +853,10 @@ mod tests {
             look(Shape::Cube, 0.0),
             look(Shape::Cube, 0.04),
             look(Shape::Cube, 0.1),
-            look(Shape::Cube, 0.4),
+            BlockLook {
+                is_wood: true,
+                ..look(Shape::Cube, 0.4)
+            },
             look(Shape::Pane, 0.03),
             BlockLook {
                 autumn: half,
@@ -1740,6 +1752,76 @@ mod tests {
             colors.extend(tree_colors);
         }
         assert!(colors.len() > 2, "{colors:?}");
+    }
+
+    fn of_tree(number: u16, facing: Facing) -> u16 {
+        BlockState::of_tree(number, facing).value()
+    }
+
+    #[test]
+    fn leaves_of_a_generated_tree_have_the_color_that_it_says() {
+        for (facing, paint) in [
+            (Facing::South, Paint::Own),
+            (Facing::East, Paint::Autumn(0)),
+            (Facing::West, Paint::Autumn(2)),
+        ] {
+            // Also beside the trunk of another tree.
+            let mesh = build_blocks(&[
+                ([4, 5, 6], of_tree(LEAVES, facing)),
+                ([5, 5, 6], LOG),
+                ([5, 6, 6], LEAVES),
+            ]);
+            let leaves = mesh.vertices.iter();
+            let leaves: Vec<_> = leaves
+                .filter(|v| v.look == LEAVES && block(v) == IVec3::new(4, 5, 6))
+                .collect();
+            assert!(!leaves.is_empty());
+            assert!(leaves.iter().all(|v| v.packed >> 22 == paint.number()));
+        }
+    }
+
+    #[test]
+    fn a_branch_is_one_piece_from_its_trunk_to_its_end() {
+        let trunk = IVec3::new(SIZE - 2, 10, 10);
+        // Along x into the next chunk, up, and around a corner.
+        let branch = [
+            ([1, 0, 0], Facing::East),
+            ([2, 1, 0], Facing::East),
+            ([3, 1, 0], Facing::East),
+            ([3, 2, 1], Facing::South),
+        ];
+        let branch = branch.map(|(at, facing)| (trunk + IVec3::from(at), facing));
+        let world = |pos: IVec3| match branch.iter().find(|(at, _)| *at == pos) {
+            Some((_, facing)) => of_tree(LOG, *facing),
+            None if pos.with_y(0) == trunk.with_y(0) && (0..20).contains(&pos.y) => LOG,
+            None => AIR,
+        };
+        // Where the points of each block are in the world.
+        let mut points: HashMap<IVec3, Vec<Vec3>> = HashMap::new();
+        for origin in [IVec3::ZERO, IVec3::X * SIZE] {
+            for mesh in build(&looks(), origin, MAX_DETAIL, |pos| {
+                Some(world(origin + pos))
+            }) {
+                for vertex in mesh.vertices.iter().filter(|v| side(v) == 6) {
+                    let there = points.entry(origin + block(vertex)).or_default();
+                    there.push(origin.as_vec3() + position(vertex));
+                }
+            }
+        }
+        assert_eq!(points.len(), branch.len());
+        for pair in branch.windows(2) {
+            let [a, b] = [&points[&pair[0].0], &points[&pair[1].0]];
+            let shared = a.iter().filter(|a| b.iter().any(|b| a.distance(*b) < 0.01));
+            assert!(shared.count() >= 9, "a gap between {pair:?}");
+        }
+        // It starts inside of the trunk.
+        let mut first = points[&branch[0].0].iter();
+        assert!(first.any(|at| at.x < trunk.x as f32 + 0.9));
+
+        // Without the trunk, the open end is closed.
+        let mesh = build_blocks(&[([4, 5, 6], of_tree(LOG, Facing::East))]);
+        let is_end = |v: &&Vertex| v.packed >> 22 & 15 == Paint::Heads.number();
+        assert!(mesh.vertices.iter().filter(is_end).count() > 4);
     }
 
     #[test]

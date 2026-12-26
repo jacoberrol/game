@@ -859,6 +859,7 @@ pub mod tests {
     fn terrain() -> Terrain {
         let look = BlockLook {
             shape: Shape::Cube,
+            is_wood: false,
             rounding: 0.1,
             lumps: 0,
             tufts: 0.0,
@@ -1255,6 +1256,7 @@ pub mod tests {
     pub fn terrain_of_many_kinds() -> Terrain {
         let look = |shape, rounding| BlockLook {
             shape,
+            is_wood: false,
             rounding,
             lumps: 0,
             tufts: 0.0,

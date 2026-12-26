@@ -3,6 +3,7 @@
 //! offers.
 
 mod body;
+mod branches;
 mod camera;
 mod decorations;
 mod figure;

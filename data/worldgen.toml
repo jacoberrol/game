@@ -33,22 +33,24 @@ percent = 35
 radius = 2
 
 # The land is divided into squares `spacing` wide, and `percent` of them hold a tree.
+# `autumn_percent` of the trees, also in forests, have leaves that have turned.
 [trees]
 trunk = "log"
 leaves = "leaves"
 spacing = 8
 percent = 25
+autumn_percent = 20
 
 # Squares of plots, `plots` wide and with an uneven edge, where trees stand close and grow back.
 # They keep as far from spawn as deposits. `spacing` and `percent` are like those of the trees
-# above. A tree is whole again `regrow_minutes` after the last of its wood was dug. Only the
-# time that the server runs counts.
+# above. A tree is whole again `regrow_minutes` after the last of its trunk was dug, which depends
+# on its size. Only the time that the server runs counts.
 [forests]
 count = 12
 plots = 2
 spacing = 4
 percent = 62
-regrow_minutes = 20
+regrow_minutes = { small = 20, middle = 45, old = 120 }
 
 # `percent` of surface blocks hold a plant.
 [plants]

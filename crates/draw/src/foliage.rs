@@ -9,7 +9,9 @@ use game_core::CHUNK_SIZE;
 use glam::{IVec3, Vec3};
 
 use crate::decorations::OVERHANG;
-use crate::mesh::{Builder, CUBE, Cell, Kind, Paint, REACH, Shape, Side, Style, hash, places};
+use crate::mesh::{
+    Builder, CUBE, Cell, Kind, Paint, REACH, Shape, Side, Style, Turn, hash, places,
+};
 
 const SIZE: f32 = CHUNK_SIZE as f32;
 /// How far away the trunk can be, and the blocks that the surface follows. Those next to the
@@ -66,7 +68,7 @@ impl Spot {
 
 impl Builder<'_> {
     /// Adds the outer sides of a block of leaves.
-    pub fn add_foliage(&mut self, pos: IVec3, look: u16) {
+    pub fn add_foliage(&mut self, pos: IVec3, look: u16, turn: Turn) {
         let is_open = |side: IVec3| {
             let there = pos + side;
             !self.has_shape(there, Shape::Clump) && !self.is_opaque(there)
@@ -83,10 +85,16 @@ impl Builder<'_> {
 
         let around = self.blocks_around(pos);
         let autumn = self.looks.0[usize::from(look)].autumn;
-        let color = self.trunk_of(pos).and_then(|trunk| {
-            let trunk = (self.origin + trunk).with_y(0);
-            autumn.pick(hash(trunk, 5), hash(trunk, 6))
-        });
+        let color = if turn.open {
+            // The tree says which one.
+            let color = (turn.facing as u32).checked_sub(1);
+            color.and_then(|color| color.checked_rem(autumn.colors.into()))
+        } else {
+            self.trunk_of(pos).and_then(|trunk| {
+                let trunk = (self.origin + trunk).with_y(0);
+                autumn.pick(hash(trunk, 5), hash(trunk, 6))
+            })
+        };
         let paint = color.map_or(Paint::Own, Paint::Autumn);
         let kind = Kind::new(pos, look, Side::Ball, [false; 4], paint);
         let random = hash(self.origin + pos, 7);
@@ -139,7 +147,7 @@ impl Builder<'_> {
         for there in places(pos - AROUND, pos + AROUND) {
             let is_leaves = match self.cell(there) {
                 Cell::Block(_, Shape::Clump, _) => true,
-                Cell::Block(_, Shape::Cube, _) | Cell::Hanging(_) => false,
+                Cell::Block(_, Shape::Cube | Shape::Branch, _) | Cell::Hanging(_) => false,
                 _ => continue,
             };
             around.push((there.as_vec3() + 0.5, is_leaves));
