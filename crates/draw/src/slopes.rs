@@ -155,20 +155,25 @@ impl Builder<'_> {
         match self.cell(pos) {
             Cell::Outside => Role::Solid,
             Cell::Air => Role::Empty,
-            Cell::Block(look, ..) => self.looks.0[usize::from(look)].role,
+            Cell::Block(look, ..) | Cell::Hanging(look) => self.looks.0[usize::from(look)].role,
         }
     }
 
+    /// Whether only what hangs from the block above is left of the one here.
+    pub fn is_hanging(&self, pos: IVec3) -> bool {
+        Slope::is_hanging(|there| self.role(pos + IVec3::from(there)))
+    }
+
     pub fn slope(&self, pos: IVec3) -> Slope {
-        if !self.role(pos).is_slope() {
+        if self.is_empty(pos) || !self.role(pos).is_slope() {
             return Slope::WHOLE;
         }
         Slope::new(|there| self.role(pos + IVec3::from(there))).unwrap_or(Slope::WHOLE)
     }
 
-    /// Whether a slope hangs into this empty place.
+    /// Whether a slope hangs into this place, where nothing else is.
     pub fn is_below_slope(&self, pos: IVec3) -> bool {
-        self.cell(pos) == Cell::Air && self.slope(pos + IVec3::Y).thickness().is_some()
+        self.is_empty(pos) && self.slope(pos + IVec3::Y).thickness().is_some()
     }
 
     /// Whether the blocks in front of a side hide all of it.
@@ -187,7 +192,7 @@ impl Builder<'_> {
             let up = up as f32;
             if self.is_opaque(there) {
                 [[up, up + 1.0]; 3]
-            } else if self.role(there).is_slope() {
+            } else if self.has_shape(there, Shape::Cube) {
                 upright(self.slope(there), -normal).map(|ends| ends.map(|end| end + up))
             } else {
                 [[up; 2]; 3]
@@ -216,8 +221,11 @@ impl Builder<'_> {
             return normal.y < 0 && around.iter().any(|by| hangs(pos + by));
         }
         match self.cell(front) {
-            Cell::Air => {
+            Cell::Air | Cell::Hanging(_) => {
+                // A block on a wall that is below others of the roof belongs to the roof.
+                let is_in_roof = self.slope(pos + IVec3::Y) != Slope::WHOLE;
                 self.is_below_slope(front)
+                    || is_in_roof && self.is_below_slope(front + IVec3::Y)
                     || self.slope(pos) != Slope::WHOLE && self.is_opaque(front + IVec3::Y)
             }
             _ if self.is_opaque(front) => hangs(pos),

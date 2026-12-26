@@ -81,6 +81,18 @@ impl World {
         }
     }
 
+    /// Tiles below some of the tiles, because a new one can only be placed at the side of another
+    /// block.
+    fn add_tiles_below(&mut self, part: f64, random: &mut impl FnMut() -> f64) {
+        let mut tiles: Vec<_> = self.blocks.keys().copied().collect();
+        tiles.sort_unstable();
+        for [x, y, z] in tiles {
+            if random() < part {
+                self.blocks.entry([x, y - 1, z]).or_insert(TILE);
+            }
+        }
+    }
+
     /// The heights of a block at its corners: at the start of x and z, the end of x, the end of z
     /// and the end of both. Then that in the middle.
     fn heights(&self, block: [i32; 3]) -> [f64; 5] {
@@ -522,7 +534,8 @@ fn looks_hit_what_is_left_of_a_block_and_go_on_through_the_rest() {
     let mut random = random(5);
     let (mut hits, mut wrong) = (0, 0);
     for _ in 0..40 {
-        let world = random_roof(&mut random);
+        let mut world = random_roof(&mut random);
+        world.add_tiles_below(0.5, &mut random);
         for _ in 0..50 {
             let eye = [42.0, 21.0, 42.0].map(|from| from + 10.0 * random());
             let (yaw, pitch) = (random() * 7.0, (random() - 0.7) * 2.0);
@@ -695,8 +708,9 @@ fn flying_players_stop_at_the_underside_of_a_roof_and_slide_along_it() {
 #[test]
 fn walks_and_jumps_under_random_roofs_never_enter_them() {
     let mut random = random(7);
-    for _ in 0..40 {
+    for run in 0..40 {
         let mut world = random_roof(&mut random);
+        world.add_tiles_below(f64::from(run % 3) / 2.0, &mut random);
         for x in 38..62 {
             for z in 38..62 {
                 world.blocks.entry([x, 18, z]).or_insert(STONE);
@@ -881,4 +895,89 @@ fn nothing_is_placed_that_makes_a_roof_go_down_into_a_player() {
     assert!(!world.is_inside(player));
     assert_eq!(can_place(player), thickness() == 1.0);
     assert!(can_place([x, 21.0 - HEIGHT - 0.01, 45.5]));
+}
+
+/// A roof that players build has tiles below others, at least where a new row starts.
+#[test]
+fn tiles_below_a_roof_change_nothing() {
+    let mut random = random(8);
+    let mut hanging = 0;
+    for run in 0..200 {
+        let bare = random_roof(&mut random);
+        let mut world = World::new(bare.blocks.clone());
+        world.add_tiles_below([0.1, 0.5, 1.0][run % 3], &mut random);
+        for &[x, y, z] in bare.blocks.keys() {
+            let place = |y| BlockPos::new(x, y, z).unwrap();
+            assert_eq!(world.space(place(y)), bare.space(place(y)));
+            let below = world.space(place(y - 1));
+            if bare.slope([x, y, z]) != Slope::WHOLE {
+                assert_eq!(below, bare.space(place(y - 1)));
+                hanging += u32::from(world.block(place(y - 1)) == Some(TILE));
+            } else if world.block(place(y - 1)) == Some(TILE) {
+                assert_eq!(below, Space::Slope(Slope::WHOLE));
+            }
+        }
+    }
+    assert!(hanging > 5000, "{hanging}");
+}
+
+#[test]
+fn a_tile_below_a_roof_goes_down_to_what_is_below_it() {
+    for below in [TILE, STONE, DOOR, LADDER] {
+        let mut world = gabled();
+        world.blocks.insert([41, 20, 45], TILE);
+        assert_ne!(world.slope([41, 20, 45]), Slope::WHOLE);
+        assert_eq!(world.slope([41, 21, 45]).thickness(), Some(thickness()));
+        world.blocks.insert([41, 19, 45], below);
+        assert_eq!(world.slope([41, 20, 45]), Slope::WHOLE);
+        assert_eq!(world.slope([41, 21, 45]).thickness(), None);
+    }
+}
+
+#[test]
+fn nothing_is_placed_that_makes_a_tile_below_a_roof_whole_around_a_player() {
+    let mut world = gabled();
+    world.blocks.insert([41, 20, 45], TILE);
+    let below = BlockPos::new(41, 19, 45).unwrap();
+    // The head is in the free part of the tile's place.
+    let player = [41.99, 18.4, 45.5];
+    assert!(!world.is_inside(player));
+    let can_place = |world: &World, player| {
+        let builder = [44.0, 18.0, 45.5];
+        let block_at = |pos| world.block(pos);
+        (world.rules).can_place(&world.settings, LADDER, below, builder, &[player], block_at)
+    };
+    assert!(!can_place(&world, player));
+    assert!(can_place(&world, [41.99, 18.1, 45.5]));
+}
+
+/// The tile below becomes whole where its free part was, and the head can be there.
+#[test]
+fn players_get_out_when_the_tile_above_the_one_around_their_head_is_dug() {
+    let mut world = gabled();
+    for x in 38..49 {
+        for z in 38..54 {
+            world.blocks.insert([x, 17, z], STONE);
+        }
+    }
+    for z in 40..52 {
+        world.blocks.insert([42, 21, z], TILE);
+    }
+    let position = [42.95, 22.0 - 0.36 - HEIGHT, 45.5];
+    assert!(!world.is_inside(position));
+    let mut dug = World::new(world.blocks);
+    dug.blocks.remove(&[42, 22, 45]);
+    assert!(dug.is_inside(position));
+    for fly in [None, Some(Flight::default())] {
+        let mut player = Player {
+            position,
+            velocity: [0.0; 3],
+            on_ground: false,
+        };
+        for _ in 0..40 {
+            let input = Input { fly, ..walk(EAST) };
+            player = movement::step(&dug.settings, player, input, |pos| dug.space(pos));
+        }
+        assert!(!dug.is_inside(player.position), "{player:?}");
+    }
 }

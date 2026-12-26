@@ -5,7 +5,7 @@ use game_core::block::BlockState;
 use game_core::catalog::AIR;
 use game_core::position::BlockPos;
 use game_core::slope::Slope;
-use glam::Vec3;
+use glam::{IVec3, Vec3};
 
 use crate::joinery::ladder_bounds;
 use crate::mesh::Shape;
@@ -52,6 +52,13 @@ pub struct Highlight(pub(crate) Vec<Vertex>);
 impl Highlight {
     /// For the block at `pos`, which is dug by this part.
     pub fn new(terrain: &Terrain, pos: BlockPos, dug: f32) -> Self {
+        let place = IVec3::new(pos.x() as i32, pos.y() as i32, pos.z() as i32);
+        // Both look like one block.
+        if terrain.is_hanging(place)
+            && let Some(above) = BlockPos::new(place.x, place.y + 1, place.z)
+        {
+            return Self::new(terrain, above, dug);
+        }
         let block = terrain.block(pos).unwrap_or(AIR);
         let shape = terrain.shape(block);
         // The others are not flat enough for cracks.
@@ -131,7 +138,6 @@ mod tests {
     use std::collections::HashSet;
 
     use game_core::slope::Role;
-    use glam::IVec3;
 
     use super::*;
     use crate::mesh::hash;

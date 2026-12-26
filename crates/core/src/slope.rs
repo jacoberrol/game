@@ -1,5 +1,6 @@
 //! Blocks laid as stairs become one smooth slope, like a board of the same thickness everywhere:
-//! which parts of a block are cut off for that, and what hangs from it into the empty place below.
+//! which parts of a block are cut off for that, and what hangs from it into the place below. A block
+//! there that could form slopes itself changes nothing, because roofs cannot be built without them.
 //!
 //! The shape follows only from the blocks around it, so it is neither saved nor sent. Client and
 //! server work it out alike, to draw it and to walk on it.
@@ -52,31 +53,46 @@ impl Slope {
     };
 
     /// The shape at `[0, 0, 0]`: that of a block which can form slopes, or of what hangs from one
-    /// into an empty place. `None` for everything else. `role` gets places as seen from there.
+    /// into the place below. `None` for everything else. `role` gets places as seen from there.
     pub fn new(role: impl Fn([i32; 3]) -> Role) -> Option<Self> {
         match role([0; 3]) {
             Role::Slope(thickness) => {
+                if Self::is_hanging(&role) {
+                    return Self::hanging(role);
+                }
+                let below = role([0, -1, 0]);
                 let slope = Self::of_block(&role);
                 // On top of a wall, it closes against the wall.
-                let hangs = slope != Self::WHOLE && role([0, -1, 0]) == Role::Empty;
+                let hangs = slope != Self::WHOLE
+                    && (below == Role::Empty
+                        || below.is_slope() && role([0, -2, 0]) == Role::Empty);
                 let lowest = if hangs { -thickness } else { f64::NEG_INFINITY };
                 Some(Self {
                     solid: [lowest, 0.0],
                     ..slope
                 })
             }
-            Role::Empty => {
-                let Role::Slope(thickness) = role([0, 1, 0]) else {
-                    return None;
-                };
-                let slope = Self::of_block(|[x, y, z]| role([x, y + 1, z]));
-                (slope != Self::WHOLE).then_some(Self {
-                    solid: [1.0 - thickness, f64::INFINITY],
-                    ..slope
-                })
-            }
+            Role::Empty => Self::hanging(role),
             _ => None,
         }
+    }
+
+    /// What hangs from the block above, if that is cut.
+    fn hanging(role: impl Fn([i32; 3]) -> Role) -> Option<Self> {
+        let Role::Slope(thickness) = role([0, 1, 0]) else {
+            return None;
+        };
+        let slope = Self::of_block(|[x, y, z]| role([x, y + 1, z]));
+        (slope != Self::WHOLE).then_some(Self {
+            solid: [1.0 - thickness, f64::INFINITY],
+            ..slope
+        })
+    }
+
+    /// Whether the block at `[0, 0, 0]` could form slopes, but only what hangs from the one above it
+    /// is left. Then it is as if the place were empty.
+    pub fn is_hanging(role: impl Fn([i32; 3]) -> Role) -> bool {
+        role([0; 3]).is_slope() && role([0, -1, 0]) == Role::Empty && Self::hanging(role).is_some()
     }
 
     /// The surface of a block that can form slopes.
@@ -105,6 +121,7 @@ impl Slope {
     }
 
     /// How far below the surface the underside of a block is. `None` if it goes down to its bottom.
+    /// Not for what hangs from another block.
     pub fn thickness(&self) -> Option<f64> {
         self.solid[0].is_finite().then_some(-self.solid[0])
     }

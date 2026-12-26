@@ -266,14 +266,20 @@ impl Terrain {
     pub fn set_block(&mut self, pos: BlockPos, block: u16) {
         let chunk = pos.chunk();
         let column = IVec2::new(chunk.x() as i32, chunk.z() as i32);
-        let Some(chunks) = self.columns.get_mut(&column) else {
+        let Some(chunks) = self.columns.get(&column) else {
             return;
         };
         let place = IVec3::new(pos.x() as i32, pos.y() as i32, pos.z() as i32);
         let earlier = chunks[chunk.y() as usize].get(pos.local());
+        let hung = self.hanging_around(place);
         // Meshes being built keep the blocks they started with.
+        let chunks = self.columns.get_mut(&column).expect("it was here before");
         Arc::make_mut(chunks)[chunk.y() as usize].set(pos.local(), block);
         self.outdate_around(place);
+        // Light goes through the place of a block that hangs.
+        for place in hung.symmetric_difference(&self.hanging_around(place)) {
+            self.outdate_glow(*place, true);
+        }
 
         let looks = self.looks.clone();
         let changes_light = passing(&looks, earlier) != passing(&looks, block);
@@ -291,6 +297,24 @@ impl Terrain {
             self.sources.remove(&column);
         }
         self.outdate_glow(place, changes_light);
+    }
+
+    /// The blocks that [hang](Self::is_hanging) where a change at `place` can have a say in it.
+    fn hanging_around(&self, place: IVec3) -> HashSet<IVec3> {
+        let range = || -slope::REACH..=slope::REACH;
+        let around = (range())
+            .flat_map(|y| range().flat_map(move |z| range().map(move |x| IVec3::new(x, y, z))));
+        (around.map(|by| place + by))
+            .filter(|place| self.is_hanging(*place))
+            .collect()
+    }
+
+    /// Whether the place of a block looks empty, because only what hangs from the one above is
+    /// left of it.
+    pub(crate) fn is_hanging(&self, place: IVec3) -> bool {
+        is_hanging(&self.looks, place, |pos| {
+            BlockPos::new(pos.x, pos.y, pos.z).and_then(|pos| self.block(pos))
+        })
     }
 
     /// Has the light of all chunks worked out again that a change at `place` can reach.
@@ -404,7 +428,7 @@ impl Terrain {
             let block = BlockPos::new(pos.x, pos.y, pos.z).and_then(|pos| self.block(pos));
             let is_open = block.is_some_and(|block| BlockState::of(block).open);
             let shape = block.and_then(|block| self.looks.shape(block));
-            matches!(shape, Some(Shape::Cube | Shape::Clump))
+            matches!(shape, Some(Shape::Cube | Shape::Clump)) && !self.is_hanging(pos)
                 || shape == Some(Shape::Door) && !is_open
         })
     }
@@ -688,9 +712,23 @@ fn build_mesh(looks: &Looks, job: &Job) -> ColumnMesh {
 /// The light in a chunk. `sources` has at least all that can reach it.
 fn build_glow(looks: &Looks, origin: IVec3, around: &Around, sources: &[Source]) -> Vec<Brick> {
     let column = column_of(origin);
+    let block_at = |pos| block(column, around, pos);
     glow::light_chunk(origin, sources, |pos| {
-        let block = block(column, around, pos);
-        block.map_or(Passing::Never, |block| passing(looks, block))
+        let Some(block) = block_at(pos) else {
+            return Passing::Never;
+        };
+        // Asked very often, so the quick question comes first.
+        if looks.role(block).is_slope() && is_hanging(looks, pos, block_at) {
+            Passing::Free
+        } else {
+            passing(looks, block)
+        }
+    })
+}
+
+fn is_hanging(looks: &Looks, place: IVec3, block_at: impl Fn(IVec3) -> Option<u16>) -> bool {
+    Slope::is_hanging(|there| {
+        block_at(place + IVec3::from(there)).map_or(Role::Solid, |block| looks.role(block))
     })
 }
 
@@ -1139,7 +1177,7 @@ pub mod tests {
     }
 
     /// A post on the ground beside the lowest row of a roof, at all places around the corner where
-    /// 8 chunks meet. There is nothing else that has the same chunks built again.
+    /// 8 chunks meet, also with tiles below others. There is nothing else that has the same chunks built again.
     #[test]
     fn a_chunk_that_is_not_built_again_shows_no_change() {
         let corner = IVec3::new(31 * 32, 64, 31 * 32);
@@ -1151,9 +1189,12 @@ pub mod tests {
             terrain.set_block(BlockPos::new(at.x, at.y, at.z).unwrap(), block);
         };
         let places = (-3..2).flat_map(|y| (-2..1).map(move |side| IVec3::new(side, y, side)));
-        for (place, rows) in places.flat_map(|place| [(place, 0..=0), (place, -1..=1)]) {
+        let places = places.flat_map(|place| [(place, 0..=0), (place, -1..=1)]);
+        for ((place, rows), layers) in places.flat_map(|place| [(place.clone(), 1), (place, 2)]) {
             let post = corner + place;
-            let tiles = rows.flat_map(|z| (1..4).map(move |x| (post + IVec3::new(x, x, z), 8)));
+            let steps = rows.flat_map(|z| (1..4).map(move |x| post + IVec3::new(x, x, z)));
+            let tiles =
+                steps.flat_map(|step| (0..layers).map(move |down| (step - IVec3::Y * down, 8)));
             let blocks: Vec<_> = tiles.chain([(post, 2), (post - IVec3::Y, 1)]).collect();
             for &(at, block) in &blocks {
                 set(&mut terrain, at, block);
@@ -1165,8 +1206,8 @@ pub mod tests {
                 })
             };
             let before = build(&terrain);
-            for step in 1..3 {
-                let tile = post + IVec3::new(step, step, 0);
+            for (step, down) in (1..3).flat_map(|step| (0..layers).map(move |down| (step, down))) {
+                let tile = post + IVec3::new(step, step - down, 0);
                 set(&mut terrain, tile, 0);
                 for ((origin, before), after) in origins.iter().zip(&before).zip(build(&terrain)) {
                     assert!(
@@ -1351,6 +1392,54 @@ pub mod tests {
             }
             assert!(lit_chunks >= 8);
         }
+    }
+
+    /// A roof around the corner of 8 chunks with a light below it. Tiles below others change
+    /// nothing, and all other changes are the same as working everything out again.
+    #[test]
+    fn light_goes_through_tiles_below_a_roof() {
+        const TILE: u16 = 8;
+        let position = Vec3::splat(1000.0);
+        let corner = IVec3::new(31 * 32, 64, 31 * 32);
+        let mut terrain = terrain_of_many_kinds();
+        let set = |terrain: &mut Terrain, at: IVec3, block| {
+            let at = corner + at;
+            terrain.set_block(BlockPos::new(at.x, at.y, at.z).unwrap(), block);
+        };
+        let level = |x: i32| 2 - x.abs();
+        let steps = || (-3..4).flat_map(|x| (-3..4).map(move |z| IVec3::new(x, level(x), z)));
+        for step in steps() {
+            set(&mut terrain, step, TILE);
+        }
+        set(&mut terrain, IVec3::new(0, -4, 0), 5);
+        let mut drawn = HashMap::new();
+        draw(&mut terrain, position, &mut drawn);
+        let bare = light_from_nothing(&terrain);
+        for step in steps() {
+            set(&mut terrain, step - IVec3::Y, TILE);
+        }
+        draw(&mut terrain, position, &mut drawn);
+        assert!(bare == light_from_nothing(&terrain));
+
+        let mut opened = 0;
+        for step in 0..120 {
+            let random = |salt| mesh::hash(IVec3::new(step, 5, 7), salt);
+            let [x, z] = [1, 2].map(|salt| (random(salt) * 7.0) as i32 - 3);
+            let down = (random(3) * 4.0) as i32 - 1;
+            let place = IVec3::new(x, level(x) - down, z);
+            let before = terrain.hanging_around(corner + place);
+            let block = [TILE, 0, 1][(random(4) * 3.0) as usize];
+            set(&mut terrain, place, block);
+            opened += usize::from(before != terrain.hanging_around(corner + place));
+            draw(&mut terrain, position, &mut drawn);
+            let expected = light_from_nothing(&terrain);
+            let light: HashMap<_, _> = (drawn.iter())
+                .filter(|(_, (_, glow))| !glow.is_empty())
+                .map(|(origin, (_, glow))| (*origin, glow.clone()))
+                .collect();
+            assert!(light == expected, "after change {step} at {place}");
+        }
+        assert!(opened > 20, "{opened}");
     }
 
     /// Opening and closing a wall changes the light on the other side, in a chunk that shows
