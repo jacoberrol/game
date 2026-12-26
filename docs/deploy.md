@@ -1,6 +1,7 @@
 # Run the shared server
 
-Only Jake runs these commands for the real server; agents never do. `game` stands for the name of
+Only Jake runs these commands for the real server; agents never do. The last part is about
+[the download page](#publish-the-game-for-players). `game` stands for the name of
 the server in `~/.ssh/config`. Its address, user and key are only there, never in this repository.
 
 Players need an [invite code](#let-players-in) to join. Never start this server with `--no-login`: the
@@ -134,3 +135,36 @@ runs again.
 
 The game starts again by itself after a crash and with the machine. `systemctl stop game` saves
 everything first.
+
+## Publish the game for players
+
+```
+tools/publish.sh --dry-run    # makes the page and its files, and uploads nothing
+tools/publish.sh
+```
+
+This puts the game for Mac and Windows on a download page that everyone can open. The Windows version is
+the file of the last good run of the workflow `windows` on `main`. The Mac app is built and tested from
+the same commit, which takes a few minutes. To publish something newer, start that workflow first and
+wait for it: `gh workflow run windows.yml`.
+
+It needs `gh` and `aws` with a sign-in, and `~/.config/game/publish.env`. These are made-up values. The
+real ones are never in this repository:
+
+```
+GAME_BUCKET=example-bucket
+GAME_DISTRIBUTION=EXAMPLE123
+GAME_ADDRESS=https://downloads.example.com
+GAME_AWS_PROFILE=example
+```
+
+`GAME_DISTRIBUTION` is the id of the CloudFront distribution. The script writes only under `game/`,
+because the site also has files of others, and prints the address of the page at the end.
+
+- The page changes last. If the script says `NOT PUBLISHED`, the old page still works. Run it again.
+- The names of the files contain the version. They are never replaced or deleted, so old versions stay
+  and cost a few cents. There is no command to go back to one yet.
+- Everything is made in `target/publish`, with a folder for each version. A finished one is used again.
+  You can delete all of it at any time.
+- The page is `tools/download-page.html`. When the steps in [the guide for players](play.md) change,
+  change them there too.
