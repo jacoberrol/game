@@ -652,9 +652,42 @@ cargo play --server <url>                          # join from then on
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
 
+- `--start first`, `later` and `refused` show the page to choose a server.
+
+### Choosing a server
+
+`cargo play` starts the client with `--server`, by default the one on this computer. Without `--server`
+or `--solo`, as when a friend opens the app, the window first shows a page for the address, the name and
+the invite code.
+
+- `start_page.rs` has the page and joins. `start_window.rs` shows it over land that `backdrop.rs` makes
+  without a server. Once a server lets the player in, its window and session go on as the game.
+- An address needs no scheme: `play.example.com` becomes `wss://play.example.com/play`, and `192.168.1.5`
+  becomes `ws://192.168.1.5:7000/play`. The rules for encryption are the same as for `--server`.
+- Whatever goes wrong before the first welcome comes back to the page, and the client stops trying. The
+  code is shown as dots, and forgotten as soon as it is sent.
+- After joining, `game-client/last_server.txt` in the folder where the system keeps the data of programs
+  has the address and the name. The code is only asked for without a login for the address, or
+  after the server refused the login. Then the name can be changed too, and the old login stays in its
+  file until there is a new one.
+- A code goes only to the server that it was typed for.
+- If the versions do not fit, the server says which side needs an update, because it knows both.
+- Texts name options only if the player started the client with some.
+
+### The app for Macs
+
+`tools/mac-app.sh` makes `target/mac-app/Game.zip`, with the app for Apple and Intel processors and the
+first part of [the guide for players](play.md). It needs macOS 12 or later. The script checks the zip file
+and publishes nothing. It builds in a folder of its own, so the game can be played meanwhile.
+
+- The client draws the icon: `--preview lantern --icon --screenshot icon.png`.
+- The app has no signature from Apple, which needs a paid account. So macOS asks before it opens the app for the
+  first time.
+- The program contains no paths of the computer that built it. The script checks that too.
+
 ### Playing alone
 
-`cargo solo` is short for `cargo play --solo`. The client then runs the game server on a thread
+`cargo solo` starts the client with `--solo`. The client then runs the game server on a thread
 of its own and joins it like any other server, so the rules and the land are the same. The
 server listens on 127.0.0.1 only, on a free port that the system chooses, so it does not get in
 the way of another server or another solo game. `--seed` chooses the world. Closing the window

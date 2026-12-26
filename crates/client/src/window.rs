@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use game_core::movement::{Flight, Input};
 use game_core::position::BlockPos;
-use game_draw::{Camera, Daylight, Highlight, Scene};
+use game_draw::{Camera, Daylight, Highlight, Material, Scene};
 use game_proto::TurnDoor;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -20,7 +20,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::audio::Audio;
-use crate::bar::{Bar, BarFile};
+use crate::bar::{self, Bar, BarFile};
 use crate::canvas::{self, Canvas, Frame};
 use crate::hud::Hud;
 use crate::icons::Icons;
@@ -31,6 +31,8 @@ use crate::page::{self, Change, Page, PageKeys};
 use crate::session::{Game, Hands, Session, StorageUse};
 use crate::solo::Solo;
 use crate::sound::Sound;
+use crate::start_page::StartPage;
+use crate::start_window::StartWindow;
 use crate::time_skip::TimeSkip;
 
 /// How long to wait before trying again when the window cannot be drawn, such as when it is
@@ -38,22 +40,26 @@ use crate::time_skip::TimeSkip;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Bytes of new terrain to accept in one frame. More could make the frame late.
-const UPLOAD_LIMIT: u64 = 512 * 1024;
+pub const UPLOAD_LIMIT: u64 = 512 * 1024;
+
+/// What the window shows first.
+pub enum First {
+    /// A game, and the file that keeps the bar.
+    Game(Box<Session>, Option<PathBuf>),
+    /// The page to choose a server.
+    Page(Box<StartPage>),
+}
 
 /// Opens the window and runs the game until the window is closed. Players can fly only in a
-/// solo game, and its world is saved at the end. `bar` is the file that keeps the bar.
-pub fn run(
-    session: Session,
-    solo: Option<Solo>,
-    bar: Option<PathBuf>,
-) -> Result<(), Box<dyn Error>> {
+/// solo game, and its world is saved at the end.
+pub fn run(first: First, solo: Option<Solo>) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let instance = canvas::instance(&event_loop);
     let mut app = App {
         instance,
-        session: Some(session),
+        first: Some(first),
         solo,
-        bar,
+        start: None,
         game: None,
         result: Ok(()),
     };
@@ -63,12 +69,12 @@ pub fn run(
 
 struct App {
     instance: wgpu::Instance,
-    /// Moves to the game window once that opens.
-    session: Option<Session>,
+    /// Until the event loop has started.
+    first: Option<First>,
     solo: Option<Solo>,
-    /// The file that keeps the bar.
-    bar: Option<PathBuf>,
-    /// Set once the event loop has started.
+    /// Until the player has joined a server, if the page to choose one is shown.
+    start: Option<StartWindow>,
+    /// After that, or once the event loop has started.
     game: Option<GameWindow>,
     /// Why the event loop was stopped.
     result: Result<(), Box<dyn Error>>,
@@ -79,16 +85,43 @@ impl App {
         self.result = Err(error);
         event_loop.exit();
     }
+
+    fn open(&mut self, event_loop: &ActiveEventLoop, first: First) -> Result<(), Box<dyn Error>> {
+        let attributes = Window::default_attributes()
+            .with_title("Game")
+            .with_inner_size(LogicalSize::new(1280, 720));
+        let canvas = Canvas::open(&self.instance, event_loop, attributes)?;
+        // Empty until there is a world.
+        let scene = Scene::new(&canvas.gpu, canvas.format());
+        match first {
+            First::Game(session, bar) => {
+                let solo = self.solo.is_some();
+                self.game = Some(GameWindow::new(canvas, scene, *session, solo, bar));
+            }
+            First::Page(page) => self.start = Some(StartWindow::new(canvas, scene, *page)?),
+        }
+        Ok(())
+    }
+
+    /// Goes on from the page to the game once the player has joined a server.
+    fn follow_start(&mut self) {
+        if let Some(joined) = self.start.as_mut().and_then(StartWindow::advance)
+            && let Some(StartWindow { canvas, scene, .. }) = self.start.take()
+        {
+            let bar = bar::path(&joined.url, &joined.name);
+            let mut game = GameWindow::new(canvas, scene, joined.session, false, bar);
+            game.start_world(&joined.materials);
+            self.game = Some(game);
+        }
+    }
 }
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(session) = self.session.take() {
-            let (solo, bar) = (self.solo.is_some(), self.bar.take());
-            match GameWindow::open(&self.instance, event_loop, session, solo, bar) {
-                Ok(game) => self.game = Some(game),
-                Err(error) => self.fail(event_loop, error),
-            }
+        if let Some(first) = self.first.take()
+            && let Err(error) = self.open(event_loop, first)
+        {
+            self.fail(event_loop, error);
         }
     }
 
@@ -102,6 +135,10 @@ impl ApplicationHandler for App {
 
     /// Runs after all waiting events. Ticks are due even while the window is hidden.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.follow_start();
+        if let Some(start) = &self.start {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(start.next_look()));
+        }
         if let Some(game) = &mut self.game {
             let wake_up = game.advance(Instant::now());
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake_up));
@@ -109,6 +146,13 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let Some(start) = &mut self.start {
+            if event == WindowEvent::CloseRequested {
+                event_loop.exit();
+            } else if let Err(error) = start.window_event(&event) {
+                self.fail(event_loop, error);
+            }
+        }
         let Some(game) = &mut self.game else {
             return;
         };
@@ -210,21 +254,16 @@ struct GameWindow {
 }
 
 impl GameWindow {
-    fn open(
-        instance: &wgpu::Instance,
-        event_loop: &ActiveEventLoop,
+    fn new(
+        canvas: Canvas,
+        scene: Scene,
         session: Session,
         solo: bool,
         bar: Option<PathBuf>,
-    ) -> Result<Self, Box<dyn Error>> {
-        let attributes = Window::default_attributes()
-            .with_title("Game")
-            .with_inner_size(LogicalSize::new(1280, 720));
-        let canvas = Canvas::open(instance, event_loop, attributes)?;
+    ) -> Self {
         let (bar_file, bar) = BarFile::open(bar);
-        Ok(Self {
-            // Empty until the server sends the world.
-            scene: Scene::new(&canvas.gpu, canvas.format()),
+        Self {
+            scene,
             session,
             canvas,
             camera: Camera::new(Vec3::ZERO, 0.0, 0.0),
@@ -239,7 +278,26 @@ impl GameWindow {
             icons: None,
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
-        })
+        }
+    }
+
+    /// Shows the world of the game that the session just joined. `materials` are the colors of its
+    /// blocks.
+    fn start_world(&mut self, materials: &[Material]) {
+        self.scene.start_world(&self.canvas.gpu, materials);
+        self.sign = Sign::default();
+        if let Some(game) = self.session.game_mut() {
+            let renderer = &mut self.canvas.egui_renderer;
+            let icons = Icons::new(&self.canvas.gpu, &self.scene, renderer, &game.catalog);
+            if let Some(old) = self.icons.replace(icons) {
+                renderer.free_texture(&old.texture);
+            }
+            // The items, recipes and pictures can be others now.
+            self.controls.chosen = Hands::default();
+            if let (Some(page), Some(icons)) = (&mut self.page, &self.icons) {
+                page.restart(game, icons, &self.bar);
+            }
+        }
     }
 
     fn capture_mouse(&mut self) {
@@ -296,20 +354,7 @@ impl GameWindow {
     /// Takes in news from the server and moves the player. Returns when to do so again.
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
-            self.scene.start_world(&self.canvas.gpu, &materials);
-            self.sign = Sign::default();
-            if let Some(game) = self.session.game_mut() {
-                let renderer = &mut self.canvas.egui_renderer;
-                let icons = Icons::new(&self.canvas.gpu, &self.scene, renderer, &game.catalog);
-                if let Some(old) = self.icons.replace(icons) {
-                    renderer.free_texture(&old.texture);
-                }
-                // The items, recipes and pictures can be others now.
-                self.controls.chosen = Hands::default();
-                if let (Some(page), Some(icons)) = (&mut self.page, &self.icons) {
-                    page.restart(game, icons, &self.bar);
-                }
-            }
+            self.start_world(&materials);
         }
         let mut item = None;
         let mut change = Change::Nothing;

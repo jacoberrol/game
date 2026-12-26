@@ -4,7 +4,7 @@
 jobs = 4
 
 [alias]
-play = "run -p game-client --"
+play = "run -p game-client -- --server ws://127.0.0.1:7000/play"
 serve = "run -p game-server --"
 solo = "run -p game-client -- --solo"
 preview = "run -p game-client -- --preview"

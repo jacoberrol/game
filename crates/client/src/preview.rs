@@ -23,8 +23,12 @@ use winit::window::{Window, WindowId};
 use crate::canvas::{self, Canvas, Frame};
 use crate::overlay::{self, INK, PAPER};
 
-/// The data folder of the checkout that this program was built from.
-pub const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
+/// The data folder of the checkout that this program was built from. An app for others has none, and
+/// must not contain a path from the computer that built it. `tools/mac-app.sh` sets the variable.
+pub const DATA: &str = match option_env!("GAME_IS_APP") {
+    Some(_) => "data",
+    None => concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"),
+};
 /// How often to look whether a file was saved.
 const LOOK_TIME: Duration = Duration::from_millis(250);
 /// How long the item takes to turn around once.

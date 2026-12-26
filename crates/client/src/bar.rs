@@ -162,7 +162,7 @@ impl BarFile {
 }
 
 /// Replaces the file at once, so that it is never half written.
-fn write(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }

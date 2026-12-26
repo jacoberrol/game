@@ -11,7 +11,7 @@ workspace = true
 clap.workspace = true
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
-egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
 futures-util.workspace = true
 game-core.workspace = true
 game-draw.workspace = true

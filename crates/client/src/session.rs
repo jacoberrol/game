@@ -40,6 +40,8 @@ pub struct Session {
     game: Option<Game>,
     /// The server is that of a solo game where players have every item without limit.
     everything: bool,
+    /// Messages can name options of the program, because the player started it with some.
+    pub names_options: bool,
     /// Where to look at the start of the first game, until it is taken.
     first_look: Option<network::Look>,
     /// The player's newest position along x and z.
@@ -172,6 +174,7 @@ impl Session {
             clock: Clock::new(Instant::now()),
             game: None,
             everything,
+            names_options: true,
             first_look: None,
             position: watch::Sender::new(None),
         })
@@ -295,40 +298,67 @@ impl Session {
         Some((*block, part.min(1.0) as f32))
     }
 
+    /// Why there is no connection, and whether another name or invite code can help. `None` if there
+    /// is a connection, or while connecting for the first time.
+    pub fn problem(&self) -> Option<(Message, bool)> {
+        let Status::Disconnected { problem, .. } = &self.status else {
+            return None;
+        };
+        // The server says only in words what is wrong.
+        let names_help = |reason: &str| reason.contains("name") || reason.contains("invite code");
+        let needs_other = matches!(problem, Problem::Refused(reason) if names_help(reason));
+        let (title, text, hints) = match problem {
+            Problem::NoServer(details) => (
+                format!("No game server answers at {}", self.url),
+                format!("({details})"),
+                &[
+                    "Start one with: cargo serve --no-login",
+                    "Or join another one with: cargo play --server <url>",
+                ][..],
+            ),
+            Problem::Lost(details) => {
+                let title = "Connection lost".to_owned();
+                (title, format!("({details})"), &[][..])
+            }
+            Problem::Refused(reason) => (
+                "The server did not let you in".to_owned(),
+                reason.clone(),
+                if needs_other {
+                    &["--name chooses a name, and --invite asks for an invite code"][..]
+                } else {
+                    &[]
+                },
+            ),
+        };
+        let mut lines = vec![text];
+        if self.names_options {
+            lines.extend(hints.iter().map(|hint| hint.to_string()));
+        }
+        Some((Message { title, lines }, needs_other))
+    }
+
     /// What to show over the view, or `None` while playing.
     pub fn message(&self, now: Instant) -> Option<Message> {
-        let (title, mut lines, retry_at) = match &self.status {
+        let retry_at = match &self.status {
             Status::Playing => return None,
-            Status::Connecting => (format!("Connecting to {}", self.url), vec![], None),
-            Status::Disconnected { problem, retry_at } => {
-                let (title, lines) = match problem {
-                    Problem::NoServer(details) => (
-                        format!("No game server answers at {}", self.url),
-                        vec![
-                            "Start one with: cargo serve --no-login".to_owned(),
-                            "Or join another one with: cargo play --server <url>".to_owned(),
-                            format!("({details})"),
-                        ],
-                    ),
-                    Problem::Lost(details) => {
-                        ("Connection lost".to_owned(), vec![format!("({details})")])
-                    }
-                    Problem::Refused(reason) => (
-                        "The server did not let you in".to_owned(),
-                        vec![reason.clone()],
-                    ),
-                };
-                (title, lines, *retry_at)
+            Status::Connecting => {
+                let title = format!("Connecting to {}", self.url);
+                return Some(Message {
+                    title,
+                    lines: vec![],
+                });
             }
+            Status::Disconnected { retry_at, .. } => *retry_at,
         };
+        let (mut message, _) = self.problem()?;
         if let Some(retry_at) = retry_at {
             let left = retry_at.saturating_duration_since(now);
-            lines.push(match left.as_millis().div_ceil(1000) {
+            message.lines.push(match left.as_millis().div_ceil(1000) {
                 0 => "Trying again now".to_owned(),
                 seconds => format!("Trying again in {seconds} s"),
             });
         }
-        Some(Message { title, lines })
+        Some(message)
     }
 }
 
@@ -1373,9 +1403,23 @@ mod tests {
         play_until(&mut session, "the refusal", refused).await;
 
         let message = session.message(Instant::now()).unwrap();
-        assert_eq!(message.lines, ["the name must have 1 to 24 characters"]);
+        assert_eq!(message.lines[0], "the name must have 1 to 24 characters");
         let ended = timeout(Duration::from_secs(5), session.events.recv()).await;
         assert!(matches!(ended, Ok(None)));
+
+        // Advice only where it helps.
+        for (reason, lines) in [
+            ("this name is taken", 2),
+            ("This server is newer than your game.", 1),
+        ] {
+            let problem = Problem::Refused(reason.to_owned());
+            session.status = Status::Disconnected {
+                problem,
+                retry_at: None,
+            };
+            let message = session.message(Instant::now()).unwrap();
+            assert_eq!(message.lines.len(), lines, "{message:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1403,7 +1447,7 @@ mod tests {
         let refused = |session: &Session| title(session) == "The server did not let you in";
         play_until(&mut session, "the refusal", refused).await;
         let message = session.message(Instant::now()).unwrap();
-        assert!(message.lines[0].contains("--invite"), "{message:?}");
+        assert!(message.lines[1].contains("--invite"), "{message:?}");
 
         let mut session = start(Login::Code { code, store });
         play_until(&mut session, "the game", playing).await;

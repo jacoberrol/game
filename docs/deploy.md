@@ -43,6 +43,8 @@ the game asks:
 cargo play --server wss://<name of the server>/play --name Ann --invite
 ```
 
+With the app, the player types the name of the server and pastes the code on its first page instead.
+
 From then on, `cargo play --server wss://<name of the server>/play` is enough on that computer.
 
 End the first command with one of these instead of `new`:

@@ -1,6 +1,8 @@
 //! The game client.
 
+mod app_icon;
 mod audio;
+mod backdrop;
 mod bar;
 mod canvas;
 mod hud;
@@ -23,6 +25,8 @@ mod server_clock;
 mod session;
 mod solo;
 mod sound;
+mod start_page;
+mod start_window;
 mod storage;
 mod strollers;
 mod time_skip;
@@ -40,6 +44,8 @@ use game_server::ClockOptions;
 use crate::login::Login;
 use crate::session::Session;
 use crate::solo::Solo;
+use crate::start_page::StartPage;
+use crate::window::First;
 
 /// The name of players who did not choose one.
 const DEFAULT_NAME: &str = "Player";
@@ -48,14 +54,15 @@ const DEFAULT_NAME: &str = "Player";
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Server to join. Use wss://, unless it is on this computer or in your home network
+    /// Server to join, instead of asking for one. Use wss://, unless it is on this computer or in
+    /// your home network
     #[arg(
         long,
         value_name = "URL",
-        default_value = "ws://127.0.0.1:7000/play",
+        overrides_with = "server",
         value_parser = network::check_url
     )]
-    server: String,
+    server: Option<String>,
     /// Play alone in a world of your own, without a server
     #[arg(long, conflicts_with = "server")]
     solo: bool,
@@ -79,7 +86,7 @@ struct Args {
     #[arg(long)]
     name: Option<String>,
     /// Ask for an invite code, which gives you a login on the server with --name. Only needed once
-    #[arg(long, conflicts_with = "solo")]
+    #[arg(long, requires = "server")]
     invite: bool,
     /// Show an item that turns, and again each time its file in data/items is saved
     #[arg(long, value_name = "ITEM", num_args = 0..=1,
@@ -102,6 +109,11 @@ fn main() -> ExitCode {
     let args = Args::parse();
     if !args.solo && !args.clock.is_empty() {
         let problem = "only a solo game can change the clock; for others, the server does";
+        let error = Args::command().error(ErrorKind::MissingRequiredArgument, problem);
+        error.exit();
+    }
+    if args.server.is_none() && !args.solo && args.name.is_some() {
+        let problem = "a name needs --server or --solo; without them, the game asks for it";
         let error = Args::command().error(ErrorKind::MissingRequiredArgument, problem);
         error.exit();
     }
@@ -146,10 +158,13 @@ fn main() -> ExitCode {
 
 fn play(args: Args) -> Result<(), Box<dyn Error>> {
     let everything = args.solo && !args.normal;
-    let (name, login) = if args.solo {
-        (args.name.unwrap_or(DEFAULT_NAME.to_owned()), Login::None)
-    } else {
-        login::choose(&args.server, args.name, args.invite)?
+    let (name, login) = match &args.server {
+        Some(server) => login::choose(server, args.name, args.invite)?,
+        None if args.solo => (args.name.unwrap_or(DEFAULT_NAME.to_owned()), Login::None),
+        None => {
+            let folder = bar::folder().ok_or("The system does not say where to keep files")?;
+            return window::run(First::Page(Box::new(StartPage::new(folder))), None);
+        }
     };
     let solo = if args.solo {
         let world = args.world.as_deref();
@@ -162,13 +177,14 @@ fn play(args: Args) -> Result<(), Box<dyn Error>> {
         (Some(path), _) => Some(format!("{everything} {}", path.canonicalize()?.display())),
         (None, true) => Some("everything".to_owned()),
         // Such a world is a new one each time.
-        (None, false) => (!args.solo).then(|| args.server.clone()),
+        (None, false) => args.server.clone(),
     };
     let bar = world.and_then(|world| bar::path(&world, &name));
-    let server = solo.as_ref().map_or(args.server, |solo| solo.url.clone());
+    let server = (solo.as_ref().map(|solo| solo.url.clone())).or(args.server);
+    let server = server.ok_or("there is no server to join")?;
     let session = Session::new(server.clone(), name.clone(), login, everything)?;
     if let Some(count) = args.people {
         strollers::start(server, session.position(), &name, count)?;
     }
-    window::run(session, solo, bar)
+    window::run(First::Game(Box::new(session), bar), solo)
 }

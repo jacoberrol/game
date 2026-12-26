@@ -14,7 +14,8 @@ pub fn is_private(address: IpAddr) -> bool {
 /// Whether what is sent to the host of a URL stays on this computer. Only there can a login go
 /// without encryption.
 pub fn is_this_computer(host: &str) -> bool {
-    host == "localhost" || parse(host).is_some_and(|address| address.is_loopback())
+    host.eq_ignore_ascii_case("localhost")
+        || parse(host).is_some_and(|address| address.is_loopback())
 }
 
 /// Whether the host of a URL is this computer or in a private network.
