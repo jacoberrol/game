@@ -7,6 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # Without a name of a file, some programs would wait for text.
 exec </dev/null
+unset GAME_PROGRAM
 export WORK=$work HOME=$work/home PATH=$work/bin:$PATH
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.com
@@ -32,7 +33,10 @@ mkdir -p "$(dirname "$program")"
 printf '#!/usr/bin/env bash\necho picture >"${!#}"\n' >"$program"
 chmod +x "$program"
 STUB
-stub "$work/bin/cargo" <<<'[ "${TESTS:-}" != fail ]'
+stub "$work/bin/cargo" <<'STUB'
+echo "$* with ${GAME_PROGRAM##*/unzipped/}" >>"$WORK/tests"
+[ "${TESTS:-}" != fail ]
+STUB
 stub "$work/bin/sips" <<<'cp "${@: -3:1}" "${!#}"'
 # Run 3 was good without building anything, and run 4 is from somebody else's main.
 stub "$work/bin/gh" <<'STUB'
@@ -112,6 +116,9 @@ done
 check "an unknown option is refused" failed "$(publish --dryrun)"
 check "a dry run needs no settings" done "$(publish --dry-run)"
 check "it uploads nothing" "" "$(sent)"
+app=Game/Game.app/Contents/MacOS/Game
+check "it tests everything, and the app with a graphics card" "test --workspace --locked with $app
+test --workspace --locked --test screenshot -- --include-ignored with $app" "$(cat "$work/tests")"
 ready=$repo/target/publish/$(cat "$work/commit")
 check "it leaves the page and its files" "Game-mac Game-windows index.html picture " "$(ls "$ready" | sed 's/-[0-9a-f]\{8\}.*//' | tr '\n' ' ')"
 check "the file for Windows is the one of the workflow" "windows one" "$(cat "$ready"/Game-windows-*)"
@@ -140,17 +147,19 @@ check "the page comes last, and nothing is outside game/" "${files}game/index.ht
 check "it says where" 1 "$(grep -c '^Published: https://downloads.example.com/game/index.html$' "$work/output")"
 check "nobody else's file changed" "somebody else's" "$(cat "$bucket/index.html")"
 check "all of it was built once" 1 "$(wc -l <"$work/builds" | tr -d ' ')"
-check "files stay in the cache, and are never replaced" 3 "$(grep -c -- "--if-none-match \* .*max-age=31536000, immutable" "$work/puts")"
+check "files stay in the cache, and are never replaced" 3 "$(grep -c -- "--if-none-match \* --checksum-sha256 [^ ]\{44\} .*max-age=31536000, immutable" "$work/puts")"
 check "they are saved as Game.zip" 2 "$(grep -c 'application/zip --content-disposition attachment; filename="Game.zip"' "$work/puts")"
 check "the page does not stay in the cache" 1 "$(grep -c 'text/html; charset=utf-8 .*max-age=60$' "$work/puts")"
-for file in "$bucket/game/"*-*; do
-  check "the page names ${file##*/}" 1 "$(page | grep -c "\"${file##*/}\"")"
-done
-for file in "$bucket/game/"*.zip; do
-  check "the page has the checksum of ${file##*/}" 1 "$(page | grep -c "$(shasum -a 256 "$file" | cut -d ' ' -f 1)")"
+check "the page shows the picture" 1 "$(page | grep -c "src=\"$(cd "$bucket/game" && ls picture-*)\"")"
+for system in Mac Windows; do
+  file=$(ls "$bucket/game/Game-$(tr MW mw <<<"$system")"-*)
+  check "the button for $system" 1 "$(page | grep -c "href=\"${file##*/}\">For $system<")"
+  check "the checksum for $system" 1 "$(page | grep -c "for $system <code>$(shasum -a 256 "$file" | cut -d ' ' -f 1)<")"
 done
 check "again, it only sends the page" "done game/index.html --paths /game/index.html " "$(publish) $(sent)"
 check "a cache that is not emptied is reported" failed "$(CACHE=fail publish)"
+echo changed >>"$(ls "$ready"/Game-mac-*)"
+check "a finished file that was changed is not used" "failed " "$(publish) $(sent)"
 
 before=$(cd "$bucket/game" && shasum *-*)
 first=$(page)
