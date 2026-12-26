@@ -329,13 +329,17 @@ impl Sign {
     }
 }
 
-pub fn draw_sign(painter: &Painter, screen: Rect, text: &str, strength: f32) {
+/// Draws the sign at the top, or below the small map if it would cover that.
+pub fn draw_sign(painter: &Painter, screen: Rect, map: Option<Rect>, text: &str, strength: f32) {
     let mut painter = painter.clone();
     painter.multiply_opacity(strength);
     let style = strong(26.0);
     let wide = (width(&painter, text, style)).min(screen.width() - 80.0);
     let size = vec2(wide + 48.0, 54.0);
-    let place = Align2::CENTER_TOP.anchor_size(screen.center_top() + vec2(0.0, 34.0), size);
+    let mut place = Align2::CENTER_TOP.anchor_size(screen.center_top() + vec2(0.0, 34.0), size);
+    if let Some(map) = map.filter(|map| map.expand(10.0).intersects(place)) {
+        place = place.translate(vec2(0.0, map.bottom() + 12.0 - place.top()));
+    }
     let shadow = place.translate(vec2(0.0, 4.0)).expand(1.0);
     painter.rect_filled(shadow, 17.0, INK.gamma_multiply(0.35));
     paper(&painter, place, 16.0, PAPER, 2.6, 31);
@@ -475,18 +479,58 @@ pub mod tests {
         assert_eq!(land(&mut page).chosen, HERE + IVec2::new(0, -3));
     }
 
+    const WINDOWS: [(f32, f32); 7] = [
+        (1280.0, 720.0),
+        (2560.0, 1440.0),
+        (800.0, 600.0),
+        (760.0, 500.0),
+        (640.0, 360.0),
+        (384.0, 700.0),
+        (300.0, 640.0),
+    ];
+
+    #[test]
+    fn the_sign_covers_no_part_of_the_map() {
+        for (width, height) in WINDOWS {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+            // The longest name has 24 characters.
+            for text in [
+                "Open land",
+                "Land of Ben",
+                "Land of Bartholomew the Builder",
+            ] {
+                for is_hidden in [false, true] {
+                    let mut map = Sample::new(YAW, &[], &[]).map;
+                    map.is_hidden = is_hidden;
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let mut output = egui::Context::default().run_ui(input, |ui| {
+                        let place = map.small_place(screen);
+                        draw_sign(ui.painter(), screen, place, text, 1.0);
+                    });
+                    output.textures_delta.clear();
+                    let mut sign = Rect::NOTHING;
+                    for clipped in output.shapes {
+                        sign = sign.union(clipped.shape.visual_bounding_rect());
+                    }
+                    assert!(screen.contains_rect(sign), "{screen}: {text} at {sign}");
+                    match map.small_place(screen) {
+                        Some(map) => assert!(!map.expand(3.0).intersects(sign), "{screen}: {text}"),
+                        // Then it stays at the top.
+                        None => assert!(sign.top() < 40.0),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_page_fits_in_all_windows() {
         let refusal = (reason(game_proto::Refusal::PlotApart), 1.0);
         for (asks, refusal) in [(false, None), (true, None), (false, Some(refusal))] {
-            for (width, height) in [
-                (1280.0, 720.0),
-                (2560.0, 1440.0),
-                (760.0, 500.0),
-                (640.0, 360.0),
-                (384.0, 700.0),
-                (300.0, 640.0),
-            ] {
+            for (width, height) in WINDOWS {
                 let mut page = page(&[(0, 0, 0)], &[]);
                 page.size = vec2(width, height);
                 land(&mut page).asks = asks;

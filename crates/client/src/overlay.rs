@@ -82,16 +82,16 @@ pub fn draw(
             page.draw(ui, context.content_rect(), contents.map);
         } else {
             let painter = context.layer_painter(egui::LayerId::background());
-            if !contents.map.is_hidden {
-                contents.map.draw_small(&painter, context.content_rect());
-            }
+            contents.map.draw_small(&painter, context.content_rect());
             if let Some(hud) = contents.hud {
                 hud::draw(&painter, context.content_rect(), hud);
             }
         }
         if let (None, Some((text, strength))) = (&contents.page, contents.sign) {
             let painter = context.layer_painter(egui::LayerId::background());
-            land::draw_sign(&painter, context.content_rect(), text, strength);
+            let screen = context.content_rect();
+            let map = contents.map.small_place(screen);
+            land::draw_sign(&painter, screen, map, text, strength);
         }
         if !contents.status.is_empty() {
             egui::Area::new(egui::Id::unique("status"))

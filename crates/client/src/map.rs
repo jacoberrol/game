@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use egui::epaint::Vertex;
 use egui::{
-    Color32, ColorImage, Mesh, Painter, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2,
-    pos2, vec2,
+    Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions,
+    Vec2, pos2, vec2,
 };
 use game_core::PLOT_SIZE;
 use game_core::block::BlockState;
@@ -45,12 +45,14 @@ pub const TILES: usize = 2;
 
 const UNEXPLORED: Color32 = Color32::from_rgb(176, 173, 170);
 /// The size of the small map, if the window has room for it.
-const SMALL: f32 = 220.0;
+const SMALL: f32 = 224.0;
 const MARGIN: f32 = 16.0;
 
 /// For other players, and for north.
 const OTHER: Color32 = Color32::from_rgb(84, 116, 146);
 const NORTH: Color32 = Color32::from_rgb(196, 62, 40);
+/// For the other directions.
+const SIDES: Color32 = Color32::from_rgb(112, 84, 80);
 
 /// How a deposit is shown.
 pub struct Mark {
@@ -408,7 +410,7 @@ impl Map {
     }
 
     fn view(&self, map: Rect) -> Option<View> {
-        let rim = (0.066 * map.width()).clamp(11.0, 19.0);
+        let rim = (0.072 * map.width()).clamp(11.0, 22.0);
         Some(View {
             center: map.center(),
             radius: map.width() / 2.0 - rim,
@@ -418,12 +420,19 @@ impl Map {
         })
     }
 
-    /// Draws the map into a corner.
-    pub fn draw_small(&mut self, painter: &Painter, screen: Rect) {
+    /// Where the small map is, or `None` if it is hidden or there is no game yet.
+    pub fn small_place(&self, screen: Rect) -> Option<Rect> {
         let size = SMALL.min(0.3 * screen.size().min_elem());
         let corner = screen.right_top() + vec2(-MARGIN - size, MARGIN);
-        let map = Rect::from_min_size(corner, Vec2::splat(size));
-        self.draw(painter, map, None);
+        let is_shown = !self.is_hidden && self.here.is_some();
+        is_shown.then(|| Rect::from_min_size(corner, Vec2::splat(size)))
+    }
+
+    /// Draws the map into a corner, unless it is hidden.
+    pub fn draw_small(&mut self, painter: &Painter, screen: Rect) {
+        if let Some(map) = self.small_place(screen) {
+            self.draw(painter, map, None);
+        }
     }
 
     /// Draws the map into a square. With a chosen plot, the borders of all plots are shown.
@@ -437,7 +446,7 @@ impl Map {
         } = view;
         let shadow = center + vec2(0.0, 4.0);
         painter.circle_filled(shadow, radius + rim + 1.0, INK.gamma_multiply(0.35));
-        painter.circle(center, radius + rim, PAPER, Stroke::new(2.4, INK));
+        painter.circle_filled(center, radius + rim, PAPER);
         self.draw_picture(painter, &view);
 
         if let Some(chosen) = chosen {
@@ -445,13 +454,18 @@ impl Map {
         }
         // Words and marks stay easy to read on a small map.
         let scale = (radius / 97.0).clamp(0.8, 1.35);
-        for (mark, at) in self.deposits() {
+        // Always in the same order, so that marks over each other do not change places.
+        let mut deposits: Vec<_> = self.deposits().collect();
+        deposits.sort_by(|(_, one), (_, other)| {
+            (one.x.total_cmp(&other.x)).then(one.y.total_cmp(&other.y))
+        });
+        for (mark, at) in deposits {
             let at = view.on_screen(at);
             if at.distance(center) < radius - 6.0 * scale {
                 mark.draw(painter, at, scale);
             }
         }
-        painter.circle_stroke(center, radius, Stroke::new(2.0, INK));
+        draw_directions(painter, &view);
 
         for other in &self.others {
             let away = view.on_screen(*other) - center;
@@ -461,7 +475,6 @@ impl Map {
             draw_other(painter, center + away, scale);
         }
         draw_player(painter, center, scale);
-        draw_directions(painter, &view);
     }
 
     /// Draws the land. The graphics card turns it.
@@ -566,33 +579,134 @@ fn draw_other(painter: &Painter, at: Pos2, scale: f32) {
     painter.circle_filled(at, 1.9 * scale, OTHER);
 }
 
-/// The letters of the four directions on the ring. They move around as the player turns.
+/// The four directions, painted on the ring, which turns with the land: a colored part of the ring
+/// with a letter, whose top points away from the middle of the map.
 fn draw_directions(painter: &Painter, view: &View) {
+    let (inner, outer) = (view.radius, view.radius + view.rim);
+    let middle = (inner + outer) / 2.0;
+    let size = 0.62 * view.rim;
     let directions = [
-        ("N", glam::Vec2::NEG_Y),
-        ("E", glam::Vec2::X),
-        ("S", glam::Vec2::Y),
-        ("W", glam::Vec2::NEG_X),
+        (glam::Vec2::NEG_Y, letter_n(), NORTH),
+        (glam::Vec2::X, letter_e(), SIDES),
+        (glam::Vec2::Y, letter_s(), SIDES),
+        (glam::Vec2::NEG_X, letter_w(), SIDES),
     ];
-    for (letter, direction) in directions {
-        let is_north = direction == glam::Vec2::NEG_Y;
-        let away = view.turn(direction).normalized();
-        let at = view.center + (view.radius + view.rim / 2.0) * away;
-        let mut style = strong(0.95 * view.rim);
-        if is_north {
-            // On a badge, which is a little wider than the ring.
-            let line = Stroke::new(1.6, INK);
-            painter.circle(at, 0.62 * view.rim, NORTH, line);
-            style = strong(0.95 * view.rim).colored(PAPER);
+    for (direction, letter, color) in directions {
+        let out = view.turn(direction).normalized();
+        let half = 0.95 * size / middle;
+        let across = |part: f32| {
+            let (sin, cos) = (part * half).sin_cos();
+            let out = cos * out + sin * out.rot90();
+            [inner, outer].map(|radius| view.center + radius * out)
+        };
+        const STEPS: u32 = 12;
+        let mut band = Mesh::default();
+        for step in 0..=STEPS {
+            for at in across(2.0 * step as f32 / STEPS as f32 - 1.0) {
+                band.colored_vertex(at, color);
+            }
+            if step > 0 {
+                let last = 2 * step + 1;
+                band.add_triangle(last - 3, last - 2, last - 1);
+                band.add_triangle(last - 2, last - 1, last);
+            }
         }
-        let left = at.x - width(painter, letter, style) / 2.0;
-        write(painter, pos2(left, at.y), letter, style, f32::INFINITY);
+        painter.add(band);
+        for end in [-1.0, 1.0] {
+            painter.line_segment(across(end), Stroke::new(1.4, INK));
+        }
+        // Clockwise around the map, which is to the right for a letter.
+        let right = -out.rot90();
+        let place = |at: Pos2| view.center + middle * out + size * (at.x * right - at.y * out);
+        match letter {
+            Letter::Bars(bars) => {
+                for bar in bars {
+                    let corners = bar.map(place).to_vec();
+                    painter.add(Shape::convex_polygon(corners, PAPER, Stroke::NONE));
+                }
+            }
+            Letter::Line(points) => {
+                let points = points.into_iter().map(place).collect();
+                painter.add(Shape::line(points, Stroke::new(THICK * size, PAPER)));
+            }
+        }
     }
+    // Over the edges of the land and of the colored parts. A line starts at its radius and goes outwards.
+    for (radius, thick) in [(inner, 2.0), (outer, 2.4)] {
+        painter.circle_stroke(view.center, radius - thick / 2.0, Stroke::new(thick, INK));
+    }
+}
+
+/// A letter that is drawn as shapes, because text is only sharp and at its exact place while it is
+/// upright. It is 1 high, with its middle at 0, and y goes down.
+enum Letter {
+    /// The corners of straight pieces.
+    Bars(Vec<[Pos2; 4]>),
+    /// The middle of a line.
+    Line(Vec<Pos2>),
+}
+
+/// How thick the lines of letters are.
+const THICK: f32 = 0.18;
+
+/// A straight piece from the top to the bottom, with level ends.
+fn bar(top: f32, bottom: f32, thick: f32) -> [Pos2; 4] {
+    let half = thick / 2.0;
+    [
+        pos2(top - half, -0.5),
+        pos2(top + half, -0.5),
+        pos2(bottom + half, 0.5),
+        pos2(bottom - half, 0.5),
+    ]
+}
+
+fn letter_n() -> Letter {
+    let side = 0.31;
+    Letter::Bars(vec![
+        bar(-side, -side, THICK),
+        bar(0.02 - side, side - 0.02, THICK + 0.04),
+        bar(side, side, THICK),
+    ])
+}
+
+fn letter_e() -> Letter {
+    let level = |top: f32, right: f32| {
+        let (left, bottom) = (-0.3, top + THICK);
+        [
+            pos2(left, top),
+            pos2(right, top),
+            pos2(right, bottom),
+            pos2(left, bottom),
+        ]
+    };
+    let upright = THICK / 2.0 - 0.3;
+    Letter::Bars(vec![
+        bar(upright, upright, THICK),
+        level(-0.5, 0.3),
+        level(-THICK / 2.0, 0.22),
+        level(0.5 - THICK, 0.3),
+    ])
+}
+
+fn letter_w() -> Letter {
+    let ends = [(-0.46, -0.24), (0.0, -0.24), (0.0, 0.24), (0.46, 0.24)];
+    Letter::Bars(ends.map(|(top, bottom)| bar(top, bottom, THICK)).into())
+}
+
+fn letter_s() -> Letter {
+    let half = (1.0 - THICK) / 4.0;
+    // From the upper right over the top to the middle. The rest is the same, turned by half a turn.
+    let upper = (0..=20).map(|step| {
+        let angle = -(20.0 + 250.0 * step as f32 / 20.0).to_radians();
+        pos2(0.23 * angle.cos(), half * angle.sin() - half)
+    });
+    let lower = upper.clone().rev().skip(1);
+    Letter::Line(upper.chain(lower.map(|at| pos2(-at.x, -at.y))).collect())
 }
 
 #[cfg(test)]
 pub mod tests {
-    use egui::{Context, RawInput, Shape};
+    use egui::{Context, RawInput};
     use game_core::catalog::ITEMS;
     use game_core::chunk::Chunk;
     use game_core::movement::Spaces;
@@ -604,11 +718,12 @@ pub mod tests {
 
     /// The plot of the player, who is in its middle.
     pub const HERE: IVec2 = IVec2::new(20, 30);
-    const DEPOSITS: [(&str, IVec2); 3] = [
+    const DEPOSITS: [(&str, IVec2); 4] = [
         ("coal_deposit", IVec2::new(-1, 1)),
         ("ore_deposit", IVec2::new(1, 1)),
-        // Not explored.
-        ("wood_deposit", IVec2::new(0, -4)),
+        ("stone_deposit", IVec2::new(1, -1)),
+        // On the map, 115 blocks away, and not explored.
+        ("wood_deposit", IVec2::new(2, -3)),
     ];
 
     pub struct Sample {
@@ -756,20 +871,51 @@ pub mod tests {
             }
 
             let radius = mesh.vertices[1].pos.distance(center);
-            for (letter, x, z) in [("N", 0, -1), ("E", 1, 0), ("S", 0, 1), ("W", -1, 0)] {
-                let mut texts = shapes.iter().filter_map(|shape| match shape {
-                    Shape::Text(text) if text.galley.text() == letter => {
-                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
-                    }
+            let bands = shapes.iter().filter_map(|shape| match shape {
+                Shape::Mesh(mesh) if [NORTH, SIDES].contains(&mesh.vertices[0].color) => Some(mesh),
+                _ => None,
+            });
+            let bands: Vec<_> = bands.collect();
+            let directions = [("N", 0, -1), ("E", 1, 0), ("S", 0, 1), ("W", -1, 0)];
+            assert_eq!(bands.len(), directions.len());
+            for (band, (letter, x, z)) in bands.into_iter().zip(directions) {
+                let direction = IVec2::new(x, z).as_vec2();
+                let out = (point(&shapes, yaw, direction * 50.0) - center).normalized();
+                let clockwise = IVec2::new(-z, x).as_vec2();
+                let right = (point(&shapes, yaw, clockwise * 50.0) - center).normalized();
+                assert_eq!(band.vertices[0].color == NORTH, letter == "N");
+                for vertex in &band.vertices {
+                    let away = vertex.pos - center;
+                    assert!((radius - 0.2..radius + 16.5).contains(&away.length()));
+                    assert!(away.normalized().dot(out) > 0.98);
+                }
+
+                // The letter as seen by someone in the middle: to the right, and outwards.
+                let paths = shapes.iter().filter_map(|shape| match shape {
+                    Shape::Path(path) => Some(&path.points),
                     _ => None,
                 });
-                let away = texts.next_back().unwrap() - center;
-                let direction = IVec2::new(x, z).as_vec2();
-                let wanted = point(&shapes, yaw, direction * 50.0) - center;
-                let is_right = away.normalized().dot(wanted.normalized()) > 0.999;
-                assert!(is_right, "{yaw}: {letter} at {away}");
-                // On the ring, where no player is shown.
-                assert!(away.length() > radius + 3.0);
+                let points: Vec<_> = (paths.flatten())
+                    .map(|at| *at - center - radius * out)
+                    .filter(|away| away.length() < 16.0)
+                    .map(|away| vec2(away.dot(right), away.dot(out)))
+                    .collect();
+                let mut around = Rect::NOTHING;
+                points
+                    .iter()
+                    .for_each(|at| around.extend_with(at.to_pos2()));
+                // The ring starts at 0 and is about 16 wide.
+                let off = around.center() - pos2(0.0, 8.0);
+                assert!(off.length() < 0.2, "{yaw}: {letter} {around}");
+                assert!(around.top() > 2.0 && around.bottom() < 14.0);
+                // The others look the same upside down.
+                let sum = points.iter().fold(Vec2::ZERO, |sum, at| sum + *at);
+                let widest = points.iter().max_by(|one, other| one.x.total_cmp(&other.x));
+                match letter {
+                    "E" => assert!(sum.x / (points.len() as f32) < -0.5, "{yaw}: {sum}"),
+                    "W" => assert!(widest.unwrap().y > 8.0, "{yaw}"),
+                    _ => {}
+                }
             }
         }
     }
@@ -827,23 +973,25 @@ pub mod tests {
         assert_ne!(sample.color(HERE * SIZE + 5), plain);
         assert_ne!(sample.color((HERE + IVec2::X * 3) * SIZE + 9), plain);
 
-        assert_eq!(
-            letters(&small(&mut sample.map)),
-            ["C", "E", "N", "O", "S", "W"]
-        );
+        assert_eq!(letters(&small(&mut sample.map)), ["C", "O", "S"]);
         let names: Vec<_> = sample.map.kinds().iter().map(|mark| &mark.name).collect();
-        assert_eq!(names, ["Coal deposit", "Ore deposit"]);
+        assert_eq!(names, ["Coal deposit", "Ore deposit", "Stone deposit"]);
 
         // A deposit is found from the distance, and stays on the map.
         let north = middle - glam::vec2(0.0, 40.0);
         sample.map.explore(north, Instant::now());
         sample.map.explore(middle, Instant::now());
         sample.show(0.0, usize::MAX);
-        // It is on the edge of the map, so the player goes a little nearer.
-        sample.map.here = Some(middle - glam::vec2(0.0, 20.0));
-        small(&mut sample.map);
         let names: Vec<_> = sample.map.kinds().iter().map(|mark| &mark.name).collect();
-        assert_eq!(names, ["Coal deposit", "Ore deposit", "Wood deposit"]);
+        assert_eq!(
+            names,
+            [
+                "Coal deposit",
+                "Ore deposit",
+                "Stone deposit",
+                "Wood deposit"
+            ]
+        );
     }
 
     #[test]

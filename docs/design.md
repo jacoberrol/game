@@ -230,7 +230,8 @@ Adding an item or recipe should be a data change, as described in
 ### Map
 
 - While playing, a small round map is in the upper right corner. It updates by itself, and where the
-  player looks is always up. N, E, S and W on its ring show the directions **(chosen by Jake)**.
+  player looks is always up. N, E, S and W are painted on its ring, each on a colored part, and turn
+  with it, so that the top of a letter points outwards **(chosen by Jake)**. The one of N is red.
 - It shows only land that the player has explored, which is all land within 100 blocks of where they
   have been **(chosen by Jake)**. The rest is gray. The map reaches a little farther, 128 blocks.
 - The player is a bright icon of circles around each other with a soft pulse. Other players are quieter ones.
