@@ -8,13 +8,13 @@ use game_core::block::BlockState;
 use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
-use game_core::inventory::{Inventory, InventoryError};
+use game_core::inventory::Inventory;
 use game_core::movement::{self, Input, Settings, Spaces};
 use game_core::position::BlockPos;
 use game_draw::{Figure, Material, PEOPLE, Terrain, VIEW_DISTANCE, is_in_air, on_slope};
 use game_proto::input::Action;
 use game_proto::{
-    BlockPosition, CloseStorage, Craft, Flight, MoveItems, Place, TurnDoor, client_message,
+    BlockPosition, CloseStorage, Craft, Flight, MoveItems, Place, Refusal, TurnDoor, client_message,
 };
 use glam::{DVec2, DVec3, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use crate::login::Login;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
 use crate::noise::{self, Noise, Noises};
-use crate::notices::{Notices, Refusal};
+use crate::notices::Notices;
 use crate::players::Players;
 use crate::prediction::{Clock, Prediction};
 use crate::server_clock::ServerClock;
@@ -68,7 +68,7 @@ pub struct Game {
     prediction: Prediction,
     digging: Option<Digging>,
     noises: Noises,
-    /// What was picked up, and that nothing more fits.
+    /// What was picked up, and what the server refused.
     pub notices: Notices,
     /// The items that the player crafts or takes out of a storage, and the number of the last
     /// input that does. The server has not said yet that it is done.
@@ -118,6 +118,8 @@ struct Digging {
     block: BlockPos,
     /// The number of the first input that dug it.
     first: u64,
+    /// Why the server refused it, if it did.
+    refusal: Option<Refusal>,
 }
 
 /// Something to tell the player about the connection.
@@ -252,7 +254,7 @@ impl Session {
     /// The block that the player digs, and how far that is, from 0 to 1.
     pub fn digging(&self, now: Instant) -> Option<(BlockPos, f32)> {
         let game = self.game.as_ref()?;
-        let Digging { block, first } = game.digging.as_ref()?;
+        let Digging { block, first, .. } = game.digging.as_ref()?;
         // After a refusal, the first one may still have to come.
         let sent = game.prediction.last_number().saturating_sub(*first);
         let steps = sent as f64 + self.clock.progress(now);
@@ -365,6 +367,15 @@ impl Game {
                 // While it is being opened again, this is about the time before.
                 (self.storage).take_if(|open| open.block == block && open.contents.is_some());
             }
+            Event::Refused(input, reason) => {
+                self.notices.refused(reason, Instant::now());
+                // It can also be about something from before the player started to dig.
+                if let Some(digging) = &mut self.digging
+                    && input >= digging.first
+                {
+                    digging.refusal = Some(reason);
+                }
+            }
             // Handled by the session.
             Event::Positions(_) | Event::Joined(_) | Event::Disconnected { .. } => {}
         }
@@ -397,26 +408,11 @@ impl Game {
         {
             let refused = done / u64::from(steps);
             digging.first += refused * u64::from(steps);
-            if !self.has_room(block) {
+            if let Some(reason) = digging.refusal {
                 // While the player goes on, it stays, although most blocks take longer to dig.
-                if refused > 0 || self.notices.shows_full(now) {
-                    self.notices.refused(Refusal::Full, now);
-                }
-            } else if refused > 0
-                && let Some((item, _)) = self.storage_at(block)
-            {
-                let item = item.id.clone();
-                self.notices.refused(Refusal::NotEmpty { item }, now);
+                self.notices.refused(reason, now);
             }
         }
-    }
-
-    /// Whether the player can carry what a block gives.
-    fn has_room(&self, block: BlockPos) -> bool {
-        let block = self.terrain.block(block);
-        block
-            .and_then(|block| self.rules.dig(block))
-            .is_none_or(|dig| self.inventory.clone().add(&dig.gives) != Err(InventoryError::Full))
     }
 
     /// The item of a storage block and its limit, or `None` if there is no storage.
@@ -518,7 +514,11 @@ impl Game {
         let first = self.prediction.last_number() + 1;
         self.digging = before
             .filter(|digging| digging.block == block)
-            .or(Some(Digging { block, first }));
+            .or(Some(Digging {
+                block,
+                first,
+                refusal: None,
+            }));
         Some(Action::Dig(position(block)))
     }
 
@@ -579,7 +579,7 @@ impl Game {
     /// The next input digs. Only the server decides when the block breaks, so there are no more
     /// hits after the last input that it needs.
     fn hear_digging(&mut self) {
-        let Some(Digging { block, first }) = self.digging else {
+        let Some(Digging { block, first, .. }) = self.digging else {
             return;
         };
         // After a refusal, the first one may still have to come.
@@ -1935,7 +1935,7 @@ mod tests {
                 // From the first time on, it is there without a break.
                 let notices = &session.game.as_ref().unwrap().notices;
                 let shown: Vec<_> = notices.shown(Instant::now()).collect();
-                let full = [(Notice::Refused(&Refusal::Full), 1.0)];
+                let full = [(Notice::Refused(Refusal::InventoryFull), 1.0)];
                 assert_eq!(shown, full[..round], "{round}");
                 part(session) > 0.8
             })
@@ -1943,14 +1943,15 @@ mod tests {
             hold(&mut session, down, dig, |session| part(session) < 0.5).await;
             assert!(session.game.as_ref().unwrap().digging.is_some());
         }
-        // If there is room, it must have been refused for another reason.
-        let game = session.game_mut().unwrap();
-        let full = std::mem::replace(&mut game.inventory, Inventory::new(u32::MAX));
-        game.notices = Notices::default();
+        // It is not told again for a new try that was not refused yet.
+        hold(&mut session, down, Hands::default(), |session| {
+            session.game.as_ref().unwrap().digging.is_none()
+        })
+        .await;
+        Walk::settle(&mut session).await;
+        session.game_mut().unwrap().notices = Notices::default();
         hold(&mut session, down, dig, |session| part(session) > 0.8).await;
-        hold(&mut session, down, dig, |session| part(session) < 0.5).await;
         assert_eq!(notices(&session, Instant::now()), []);
-        session.game_mut().unwrap().inventory = full;
         let game = session.game.as_ref().unwrap();
         assert_eq!(game.terrain.block(ground), kind);
         assert_eq!(game.inventory.total(), settings.carry_limit());
@@ -2202,8 +2203,7 @@ mod tests {
             ..Hands::default()
         };
         let says_why = |session: &Session| {
-            let item = "storage".to_owned();
-            notices(session, Instant::now()) == [Notice::Refused(&Refusal::NotEmpty { item })]
+            notices(session, Instant::now()) == [Notice::Refused(Refusal::StorageNotEmpty)]
         };
         hold(&mut ann.session, look, dig, says_why).await;
         assert_eq!(ann.target(), Some(block));

@@ -348,7 +348,7 @@ async fn play(
                 Message::Inventory(inventory) => if let Some(builder) = &mut builder {
                     builder.carry(inventory);
                 },
-                Message::PlayerList(_) => {}
+                Message::PlayerList(_) | Message::Refused(_) => {}
                 Message::Welcome(_) => return Err("welcomed twice".into()),
                 Message::StorageContents(_)
                 | Message::StorageClosed(_) => return Err("an answer without a request".into()),

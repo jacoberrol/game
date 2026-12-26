@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use game_core::building::Target;
 use game_core::catalog::{AIR, ItemCounts};
 use game_core::position::BlockPos;
-use game_proto::{BlockPosition, Place, TurnDoor};
+use game_proto::{BlockPosition, Place, Refusal, TurnDoor};
 
 use super::player::Digging;
 use super::{Simulation, block_pos};
@@ -32,8 +32,12 @@ impl Simulation {
         let player = &mut self.players[index];
         if steps < player.inventory.dig_steps(&self.catalog, dig) {
             player.digging = Some(Digging { block: pos, steps });
-        } else if !self.storages.contains_key(&pos) && player.inventory.add(&dig.gives).is_ok() {
+        } else if self.storages.contains_key(&pos) {
             // What is in a block would be lost, also if it is no storage any more.
+            player.refuse(Refusal::StorageNotEmpty);
+        } else if player.inventory.add(&dig.gives).is_err() {
+            player.refuse(Refusal::InventoryFull);
+        } else {
             player.inventory_changed();
             self.change_block(pos, AIR);
         }
@@ -85,7 +89,14 @@ impl Simulation {
         };
         let (players, block_at) = (self.positions(), |pos| self.world.block(pos));
         let parts = (self.rules).turn_door(&self.movement, pos, open, &players, block_at);
-        for (part, block) in parts.into_iter().flatten() {
+        let Some(parts) = parts else {
+            let is_door = |block| self.rules.is_open(block).is_some();
+            if self.world.block(pos).is_some_and(is_door) {
+                self.players[index].refuse(Refusal::SomeoneInTheWay);
+            }
+            return;
+        };
+        for (part, block) in parts {
             if self.world.block(part) != Some(block) {
                 self.change_block(part, block);
             }
@@ -275,11 +286,16 @@ mod tests {
             action: dig(ground),
             ..DOWN
         };
+        let mut step = 0;
         // As after the limit was lowered.
         for count in [1000, 5000] {
             game.give(&client, &[("wood", count)]);
             for _ in 0..25 {
+                step += 1;
                 assert!(!game.act(&mut client, digs, ground));
+                // Told each time that it would be gone.
+                let full = (step % 10 == 0).then_some(Refusal::InventoryFull);
+                assert_eq!(client.refusal.take(), full, "{step}");
             }
             assert_eq!(game.carried(&client), [("wood".to_owned(), count)]);
         }
@@ -483,7 +499,9 @@ mod tests {
         let mut check = |game: &mut Game, input: Input, action, expected| {
             ann.send(Input { action, ..input });
             game.simulation.step();
+            ann.read();
             assert_eq!(parts(game, door), [expected; 3], "{action:?}");
+            assert_eq!(ann.refusal, None);
         };
 
         // Another part than the one looked at, behind it, nowhere, and while looking elsewhere.
@@ -537,9 +555,10 @@ mod tests {
                 ..EAST
             });
             game.simulation.step();
-            parts(game, door)
+            ann.read();
+            (parts(game, door), ann.refusal.take())
         };
-        assert_eq!(close(&mut game, true), [true; 3]);
+        assert_eq!(close(&mut game, true), ([true; 3], None));
         let feet = [door.x(), door.y(), door.z()].map(f64::from);
         // In the middle, with one shoulder, only with the head from below, and with the feet from
         // above. Ann still looks at the second block.
@@ -550,14 +569,15 @@ mod tests {
                 body.velocity = [0.0; 3];
             };
             hold(&mut game);
-            assert_eq!(close(&mut game, false), [true; 3], "{x} {y}");
+            let blocked = ([true; 3], Some(Refusal::SomeoneInTheWay));
+            assert_eq!(close(&mut game, false), blocked, "{x} {y}");
         }
         // Right beside it is not in it.
         game.player(&ben).body.position = [feet[0] + 1.31, feet[1], feet[2] + 0.5];
-        assert_eq!(close(&mut game, false), [false; 3]);
+        assert_eq!(close(&mut game, false), ([false; 3], None));
         // Nobody is moved, and opening works with someone there.
         game.player(&ben).body.position = [feet[0] + 0.5, feet[1], feet[2] + 0.5];
-        assert_eq!(close(&mut game, true), [true; 3]);
+        assert_eq!(close(&mut game, true), ([true; 3], None));
     }
 
     #[test]

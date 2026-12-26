@@ -27,6 +27,7 @@ message ServerMessage {
     Inventory inventory = 8;
     StorageContents storage_contents = 10;
     StorageClosed storage_closed = 11;
+    Refused refused = 12;
   }
 }
 
@@ -110,7 +111,8 @@ message Input {
   double pitch = 6;
   // What the player does before moving. Digging and placing are at the block that the server
   // finds in this look direction from its own position of the player. If that is not the block
-  // named here, or the action is not allowed, nothing happens.
+  // named here, or the action is not allowed, nothing happens. Refused says why, if there is
+  // a reason that the player should know.
   oneof action {
     // Digs the block looked at. It is gone after enough inputs in a row that dig it.
     BlockPosition dig = 7;
@@ -265,6 +267,23 @@ message StorageContents {
 // reach.
 message StorageClosed {
   BlockPosition position = 1;
+}
+
+// The server did not do what an input asked for, and nothing changed. Requests that come too late or
+// make no sense get no answer. If several are refused before one is sent, only the last is told.
+message Refused {
+  // The number of the input.
+  uint64 input = 1;
+  Refusal reason = 2;
+}
+
+enum Refusal {
+  // The player cannot carry what the block gives.
+  REFUSAL_INVENTORY_FULL = 0;
+  // Something is in the storage that the player digs.
+  REFUSAL_STORAGE_NOT_EMPTY = 1;
+  // A player is in the door.
+  REFUSAL_SOMEONE_IN_THE_WAY = 2;
 }
 
 message Ping {

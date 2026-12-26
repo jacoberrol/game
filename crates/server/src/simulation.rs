@@ -359,7 +359,8 @@ impl Simulation {
     /// Does what a player does besides moving, if that is allowed. Otherwise nothing changes.
     ///
     /// A new action gets a line here and a method in the module of its topic, which checks
-    /// everything that the client says.
+    /// everything that the client says. It calls [`Player::refuse`] where the player has to know why
+    /// nothing happens.
     fn act(&mut self, index: usize, action: Option<Action>) {
         // Only an input that goes on with it brings this back.
         let digging = self.players[index].digging.take();
@@ -397,6 +398,7 @@ impl Simulation {
         if outbound.capacity() < room {
             return;
         }
+        self.players[index].send_refused();
         self.players[index].send_changed_blocks();
         if self.players[index].needs_inventory {
             let inventory = self.inventory_message(&self.players[index].inventory);

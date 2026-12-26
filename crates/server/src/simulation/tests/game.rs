@@ -13,7 +13,7 @@ use game_proto::input::Action;
 use game_proto::server_message::Message;
 use game_proto::{
     ChangedBlock, ChunkColumn, ColumnPosition, Craft, Input, MAX_CHANGED_BLOCKS, MoveItems, Place,
-    Positions, ServerMessage, StorageClosed, StorageContents, TurnDoor, Vector,
+    Positions, Refusal, ServerMessage, StorageClosed, StorageContents, TurnDoor, Vector,
 };
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
@@ -75,6 +75,8 @@ pub struct Client {
     pub storage: Option<(BlockPos, HashMap<u32, u32>)>,
     /// How often the server closed one.
     pub lost_storages: u32,
+    /// Why the last action was refused, until a test takes it.
+    pub refusal: Option<Refusal>,
 }
 
 impl Game {
@@ -166,6 +168,7 @@ impl Game {
             inventory,
             storage: None,
             lost_storages: 0,
+            refusal: None,
         }
     }
 
@@ -252,6 +255,10 @@ impl Client {
                     let pos = block_pos(position.unwrap());
                     self.storage.take_if(|(open, _)| Some(*open) == pos);
                     self.lost_storages += 1;
+                }
+                Message::Refused(refused) => {
+                    assert!((1..=self.last_number).contains(&refused.input));
+                    self.refusal = Some(refused.reason());
                 }
                 other => panic!("unexpected {other:?}"),
             }

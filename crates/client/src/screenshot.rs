@@ -19,6 +19,7 @@ use game_draw::{
     Camera, Daylight, Figure, Gpu, Highlight, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
     chunk_positions, columns_in_view,
 };
+use game_proto::Refusal;
 use game_server::{ItemFiles, built_in_items};
 use glam::{IVec2, IVec3, Vec3};
 use serde::Deserialize;
@@ -28,7 +29,7 @@ use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::inventory::InventoryPage;
 use crate::menu::Menu;
-use crate::notices::{Notices, Refusal};
+use crate::notices::Notices;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Page};
 use crate::preview::{self, Preview};
@@ -547,7 +548,7 @@ impl Studio {
                 notices.carries(&Inventory::new(limit), &picked_up, |_| false, now);
             }
             if options.full {
-                notices.refused(Refusal::Full, now);
+                notices.refused(Refusal::InventoryFull, now);
             }
             let inventory = sample_inventory(&catalog, limit, options);
             let everything = options.everything.then_some(&inventory);
