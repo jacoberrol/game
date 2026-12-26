@@ -92,7 +92,7 @@ mod tests {
 
     use game_core::catalog::AIR;
     use game_proto::input::Action;
-    use game_proto::{CloseStorage, Input};
+    use game_proto::{CloseStorage, Input, Refusal};
     use tempfile::TempDir;
 
     use super::*;
@@ -342,6 +342,7 @@ mod tests {
             assert!(!game.act(&mut ann, digs, chest));
         }
         assert_eq!(game.stock(), before);
+        assert_eq!(ann.refusal, Some(Refusal::StorageNotEmpty));
 
         // Ben puts something in just before it would be gone.
         game.run(&mut ben, take(chest, wood, 1));

@@ -10,10 +10,11 @@ use egui::{
 
 use game_core::catalog::{Catalog, Item};
 use game_core::inventory::Inventory;
+use game_proto::Refusal;
 
 use crate::bar::Bar;
 use crate::icons::Icons;
-use crate::notices::{Notice, Notices, Refusal};
+use crate::notices::{Notice, Notices};
 use crate::overlay::{INK, PAPER};
 use crate::page::amount;
 
@@ -108,11 +109,7 @@ impl Hud {
                     let name = &catalog.item(item)?.name;
                     (icons.part(item), format!("+{count} {name}"))
                 }
-                Notice::Refused(Refusal::Full) => (None, "Inventory full".to_owned()),
-                Notice::Refused(Refusal::NotEmpty { item }) => {
-                    let name = &catalog.item(item)?.name;
-                    (icons.part(item), format!("{name} is not empty"))
-                }
+                Notice::Refused(why) => (None, reason(why).to_owned()),
             };
             Some(Note {
                 picture,
@@ -127,6 +124,16 @@ impl Hud {
             progress,
             notes: notices.shown(now).filter_map(note).collect(),
         }
+    }
+}
+
+/// Tells a player why the server refused something.
+fn reason(why: Refusal) -> &'static str {
+    match why {
+        Refusal::InventoryFull => "Inventory full",
+        Refusal::StorageNotEmpty => "This storage is not empty",
+        Refusal::DoorwayNotClear => "The doorway is not clear",
+        Refusal::SomeoneThere => "Someone is standing there",
     }
 }
 

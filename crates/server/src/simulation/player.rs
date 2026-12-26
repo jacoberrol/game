@@ -8,7 +8,7 @@ use game_core::position::BlockPos;
 use game_proto::input::Action;
 use game_proto::{
     ChangedBlock, ChangedBlocks, ColumnPosition, DropColumns, Flight, Input, MAX_CHANGED_BLOCKS,
-    StorageClosed, server_message,
+    Refusal, Refused, StorageClosed, server_message,
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -83,6 +83,9 @@ pub(super) struct Player {
     pub(super) needs_storage: bool,
     /// The storage that was closed for the player, who was not told yet.
     lost_storage: Option<BlockPos>,
+    /// Why the last action was refused, if the player was not told yet. Only one waits, so that
+    /// nobody can fill their queue with these.
+    refused: Option<Refused>,
 }
 
 pub(super) struct Digging {
@@ -135,6 +138,7 @@ impl Player {
             open_storage: None,
             needs_storage: false,
             lost_storage: None,
+            refused: None,
         }
     }
 
@@ -220,6 +224,7 @@ impl Player {
             + usize::from(self.needs_inventory)
             + usize::from(self.needs_storage && self.open_storage.is_some())
             + usize::from(self.lost_storage.is_some())
+            + usize::from(self.refused.is_some())
     }
 
     /// Sends the blocks that changed, as far as the queue has room.
@@ -254,6 +259,23 @@ impl Player {
             });
             if self.outbound.try_send(encode(message)).is_ok() {
                 self.lost_storage = None;
+            }
+        }
+    }
+
+    /// Tells the player soon why nothing came of the input that runs now.
+    pub(super) fn refuse(&mut self, reason: Refusal) {
+        self.refused = Some(Refused {
+            input: self.last_input,
+            reason: reason.into(),
+        });
+    }
+
+    pub(super) fn send_refused(&mut self) {
+        if let Some(refused) = self.refused {
+            let message = server_message::Message::Refused(refused);
+            if self.outbound.try_send(encode(message)).is_ok() {
+                self.refused = None;
             }
         }
     }
@@ -404,6 +426,39 @@ mod tests {
         game.simulation.step();
         other.read();
         assert_eq!(other.names, ["other"]);
+    }
+
+    #[test]
+    fn only_the_last_refusal_waits_and_comes_before_the_positions_with_its_input() {
+        let mut game = Game::start();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        let capacity = client.messages.max_capacity();
+        // Reads nothing.
+        while client.messages.len() < capacity {
+            let list = Frame::Text("full".into());
+            game.player(&client).outbound.try_send(list).unwrap();
+        }
+        for number in 1..=100 {
+            let player = game.player(&client);
+            player.last_input = number;
+            player.refuse(Refusal::InventoryFull);
+            assert_eq!(player.messages_waiting(), 1);
+            game.simulation.step();
+        }
+        game.player(&client).refuse(Refusal::DoorwayNotClear);
+        while client.messages.try_recv().is_ok() {}
+        client.last_number = 100;
+        for _ in 0..STEPS_PER_POSITIONS {
+            game.simulation.step();
+        }
+        while client.refusal.is_none() {
+            assert!(client.read_one());
+            assert!(client.positions.last_input < 100);
+        }
+        assert_eq!(client.refusal.take(), Some(Refusal::DoorwayNotClear));
+        client.read();
+        assert_eq!((client.refusal, client.positions.last_input), (None, 100));
     }
 
     /// Lets a player fall to where `hole` was. Returns a block beside it, and how to look at it.

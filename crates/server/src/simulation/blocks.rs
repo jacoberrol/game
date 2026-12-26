@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use game_core::building::Target;
 use game_core::catalog::{AIR, ItemCounts};
 use game_core::position::BlockPos;
-use game_proto::{BlockPosition, Place, TurnDoor};
+use game_proto::{BlockPosition, Place, Refusal, TurnDoor};
 
 use super::player::Digging;
 use super::{Simulation, block_pos};
@@ -32,8 +32,12 @@ impl Simulation {
         let player = &mut self.players[index];
         if steps < player.inventory.dig_steps(&self.catalog, dig) {
             player.digging = Some(Digging { block: pos, steps });
-        } else if !self.storages.contains_key(&pos) && player.inventory.add(&dig.gives).is_ok() {
+        } else if self.storages.contains_key(&pos) {
             // What is in a block would be lost, also if it is no storage any more.
+            player.refuse(Refusal::StorageNotEmpty);
+        } else if player.inventory.add(&dig.gives).is_err() {
+            player.refuse(Refusal::InventoryFull);
+        } else {
             player.inventory_changed();
             self.change_block(pos, AIR);
         }
@@ -60,7 +64,14 @@ impl Simulation {
         let players = self.positions();
         let builder = player.body.position;
         let block_at = |pos| self.world.block(pos);
-        if !(self.rules).can_place(&self.movement, block, place, builder, &players, block_at) {
+        let can_place = |players: &[_]| {
+            (self.rules).can_place(&self.movement, block, place, builder, players, block_at)
+        };
+        if !can_place(&players) {
+            // The player's own body is in the way in ordinary play, when jumping to build below.
+            if can_place(&[]) {
+                self.players[index].refuse(Refusal::SomeoneThere);
+            }
             return;
         }
         let block = self.rules.placed(block, yaw, side, place, block_at);
@@ -85,7 +96,14 @@ impl Simulation {
         };
         let (players, block_at) = (self.positions(), |pos| self.world.block(pos));
         let parts = (self.rules).turn_door(&self.movement, pos, open, &players, block_at);
-        for (part, block) in parts.into_iter().flatten() {
+        let Some(parts) = parts else {
+            let is_door = |block| self.rules.is_open(block).is_some();
+            if self.world.block(pos).is_some_and(is_door) {
+                self.players[index].refuse(Refusal::DoorwayNotClear);
+            }
+            return;
+        };
+        for (part, block) in parts {
             if self.world.block(part) != Some(block) {
                 self.change_block(part, block);
             }
@@ -275,11 +293,16 @@ mod tests {
             action: dig(ground),
             ..DOWN
         };
+        let mut step = 0;
         // As after the limit was lowered.
         for count in [1000, 5000] {
             game.give(&client, &[("wood", count)]);
             for _ in 0..25 {
+                step += 1;
                 assert!(!game.act(&mut client, digs, ground));
+                // Told each time that it would be gone.
+                let full = (step % 10 == 0).then_some(Refusal::InventoryFull);
+                assert_eq!(client.refusal.take(), full, "{step}");
             }
             assert_eq!(game.carried(&client), [("wood".to_owned(), count)]);
         }
@@ -372,8 +395,15 @@ mod tests {
             for _ in 0..30 {
                 client.send(Input { action, ..look });
                 game.simulation.step();
+                client.read();
             }
             assert!(land(&game) == land_before, "{index}");
+            // Only where someone else is in the way of a real block.
+            let told = client.refusal.take();
+            let blocks = [dirt, brick].map(|block| place(block, in_front));
+            let is_ben_in_the_way = look == level && blocks.contains(&action);
+            let why = is_ben_in_the_way.then_some(Refusal::SomeoneThere);
+            assert_eq!(told, why, "{index}");
             assert_eq!(game.stock(), before, "{index}");
         }
         let odd_looks = [f64::NAN, f64::INFINITY, 1e300];
@@ -483,7 +513,9 @@ mod tests {
         let mut check = |game: &mut Game, input: Input, action, expected| {
             ann.send(Input { action, ..input });
             game.simulation.step();
+            ann.read();
             assert_eq!(parts(game, door), [expected; 3], "{action:?}");
+            assert_eq!(ann.refusal, None);
         };
 
         // Another part than the one looked at, behind it, nowhere, and while looking elsewhere.
@@ -525,6 +557,35 @@ mod tests {
     }
 
     #[test]
+    fn nobody_is_told_that_their_own_body_is_in_the_way() {
+        let mut game = Game::start();
+        let (mut ann, ben) = (game.join("Ann"), game.join("Ben"));
+        game.load(&mut ann);
+        let feet = beside(ground(&game), 0, 1, 0);
+        let dirt = game.number("dirt");
+        game.give(&ann, &[("dirt", 1)]);
+        let place = Input {
+            action: place(dirt, feet),
+            ..DOWN
+        };
+        let mut refusal = |game: &mut Game| {
+            assert!(!game.act(&mut ann, place, feet));
+            ann.refusal.take()
+        };
+        // Both stand there, and then Ann alone.
+        assert_eq!(refusal(&mut game), None);
+        game.player(&ben).body.position[0] += 3.0;
+        assert_eq!(refusal(&mut game), None);
+        // Ann is just high enough, but Ben is not.
+        game.player(&ben).body.position[0] -= 3.0;
+        let id = game.simulation.players[0].id;
+        assert_ne!(id, ben.id);
+        let body = &mut game.simulation.players[0].body;
+        body.position[1] += 1.1;
+        assert_eq!(refusal(&mut game), Some(Refusal::SomeoneThere));
+    }
+
+    #[test]
     fn a_door_does_not_close_while_a_player_is_in_any_part_of_it() {
         let mut game = Game::start();
         let (mut ann, ben) = (game.join("Ann"), game.join("Ben"));
@@ -537,9 +598,10 @@ mod tests {
                 ..EAST
             });
             game.simulation.step();
-            parts(game, door)
+            ann.read();
+            (parts(game, door), ann.refusal.take())
         };
-        assert_eq!(close(&mut game, true), [true; 3]);
+        assert_eq!(close(&mut game, true), ([true; 3], None));
         let feet = [door.x(), door.y(), door.z()].map(f64::from);
         // In the middle, with one shoulder, only with the head from below, and with the feet from
         // above. Ann still looks at the second block.
@@ -550,14 +612,15 @@ mod tests {
                 body.velocity = [0.0; 3];
             };
             hold(&mut game);
-            assert_eq!(close(&mut game, false), [true; 3], "{x} {y}");
+            let blocked = ([true; 3], Some(Refusal::DoorwayNotClear));
+            assert_eq!(close(&mut game, false), blocked, "{x} {y}");
         }
         // Right beside it is not in it.
         game.player(&ben).body.position = [feet[0] + 1.31, feet[1], feet[2] + 0.5];
-        assert_eq!(close(&mut game, false), [false; 3]);
+        assert_eq!(close(&mut game, false), ([false; 3], None));
         // Nobody is moved, and opening works with someone there.
         game.player(&ben).body.position = [feet[0] + 0.5, feet[1], feet[2] + 0.5];
-        assert_eq!(close(&mut game, true), [true; 3]);
+        assert_eq!(close(&mut game, true), ([true; 3], None));
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! What to tell the player for a short time: what was picked up, and why a block was not dug.
+//! What to tell the player for a short time: what was picked up, and why the server refused something.
 
 use std::time::{Duration, Instant};
 
 use game_core::inventory::Inventory;
+use game_proto::Refusal;
 
 /// How long something is shown after it last changed, and how long it then takes to fade.
 const SHOWN: Duration = Duration::from_secs(2);
@@ -12,7 +13,7 @@ const FADING: Duration = Duration::from_millis(400);
 pub struct Notices {
     /// In the order they were first picked up.
     gained: Vec<Gained>,
-    /// Why a block was last not dug, and when.
+    /// Why the server last refused something, and when.
     refusal: Option<(Refusal, Instant)>,
 }
 
@@ -23,19 +24,10 @@ struct Gained {
     at: Instant,
 }
 
-/// Why the server did not let the player have a block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refusal {
-    /// The player cannot carry what it gives.
-    Full,
-    /// This item stores something.
-    NotEmpty { item: String },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice<'a> {
     Gained { item: &'a str, count: u32 },
-    Refused(&'a Refusal),
+    Refused(Refusal),
 }
 
 impl Notices {
@@ -68,14 +60,9 @@ impl Notices {
         }
     }
 
-    /// A block was not dug.
+    /// The server did not do what the player wanted.
     pub fn refused(&mut self, why: Refusal, now: Instant) {
         self.refusal = Some((why, now));
-    }
-
-    pub fn shows_full(&self, now: Instant) -> bool {
-        (self.refusal.as_ref())
-            .is_some_and(|(why, at)| *why == Refusal::Full && strength(*at, now) > 0.0)
     }
 
     /// What to show, and how strongly, from 0 to 1.
@@ -84,8 +71,7 @@ impl Notices {
             let count = *count;
             (Notice::Gained { item, count }, *at)
         });
-        let refusal = self.refusal.as_ref();
-        let refusal = refusal.map(|(why, at)| (Notice::Refused(why), *at));
+        let refusal = self.refusal.map(|(why, at)| (Notice::Refused(why), at));
         (gained.chain(refusal))
             .map(move |(notice, at)| (notice, strength(at, now)))
             .filter(|(_, strength)| *strength > 0.0)

@@ -19,8 +19,8 @@ use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_draw::{Column, in_world};
 use game_proto::{
     BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS,
-    MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, ServerMessage, StorageClosed,
-    StorageContents, Vector, Welcome, client_message, server_message,
+    MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, Refusal, Refused, ServerMessage,
+    StorageClosed, StorageContents, Vector, Welcome, client_message, server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -87,6 +87,8 @@ pub enum Event {
     StorageContents(BlockPos, Inventory),
     /// The player can no longer use this storage.
     StorageClosed(BlockPos),
+    /// The server did not do what the input with this number asked for.
+    Refused(u64, Refusal),
     Disconnected {
         problem: Problem,
         /// How long until the next attempt, or `None` if there is none.
@@ -496,6 +498,11 @@ fn read_message(
         Message::StorageClosed(StorageClosed { position }) => {
             Ok(Event::StorageClosed(read_block(position)?))
         }
+        Message::Refused(Refused { input, reason }) => {
+            check_input(input, last_sent)?;
+            let reason = Refusal::try_from(reason).map_err(|_| "a reason")?;
+            Ok(Event::Refused(input, reason))
+        }
         Message::Welcome(_) => Err("a second welcome".to_owned()),
         Message::Pong(_) => Err("a pong without a ping".to_owned()),
     }
@@ -508,10 +515,15 @@ fn check_count(count: usize, limit: usize, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String> {
-    if positions.last_input > last_sent {
-        return Err("an input that was never sent".to_owned());
+fn check_input(number: u64, last_sent: u64) -> Result<(), &'static str> {
+    if number > last_sent {
+        return Err("an input that was never sent");
     }
+    Ok(())
+}
+
+fn read_positions(positions: Positions, last_sent: u64) -> Result<Event, String> {
+    check_input(positions.last_input, last_sent)?;
     check_count(positions.others.len(), MAX_PLAYERS, "players")?;
     let others = (positions.others.iter())
         .map(|other| {
@@ -795,6 +807,16 @@ mod tests {
         assert!(matches!(closed(position(2)), Ok(Event::StorageClosed(at)) if at == pos));
         assert!(closed(position(-2)).is_err());
         assert!(closed(None).is_err());
+    }
+
+    #[test]
+    fn refusals_need_an_input_that_was_sent_and_a_known_reason() {
+        let read = |input, reason| read_later(Message::Refused(Refused { input, reason }));
+        let reason = Refusal::DoorwayNotClear;
+        let refused = read(5, reason.into());
+        assert!(matches!(refused, Ok(Event::Refused(5, why)) if why == reason));
+        assert!(read(6, reason.into()).is_err());
+        assert!(read(5, 1000).is_err());
     }
 
     #[test]
