@@ -9,6 +9,7 @@ pub mod clock;
 pub mod inventory;
 pub mod movement;
 pub mod name;
+pub mod plots;
 pub mod position;
 pub mod random;
 pub mod slope;

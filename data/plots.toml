@@ -1,0 +1,8 @@
+# Who can claim how much land. Only the server uses these numbers.
+
+# How many plots around the one of spawn stay open to all, in every direction.
+spawn_distance = 1
+# The most plots of one player, the home plot included. It goes away when claiming costs coin.
+plots_per_player = 9
+# The most people that one player can allow on their land.
+allowed_per_player = 50

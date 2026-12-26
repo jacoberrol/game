@@ -12,6 +12,7 @@ message ClientMessage {
     Hello hello = 1;
     Ping ping = 2;
     Input input = 3;
+    AllowPlayer allow_player = 4;
   }
 }
 
@@ -28,6 +29,7 @@ message ServerMessage {
     StorageContents storage_contents = 10;
     StorageClosed storage_closed = 11;
     Refused refused = 12;
+    Estates estates = 13;
   }
 }
 
@@ -125,6 +127,10 @@ message Input {
     MoveItems move_items = 11;
     CloseStorage close_storage = 12;
     TurnDoor turn_door = 13;
+    // Makes a plot the player's own. It must be in land that the server has sent.
+    PlotPosition claim_plot = 15;
+    // Opens a plot of the player to all again, with everything on it.
+    PlotPosition give_up_plot = 16;
   }
   // The player flies instead of walking. Only in a solo game. On a shared server, the player
   // walks all the same.
@@ -174,6 +180,19 @@ message TurnDoor {
   BlockPosition position = 1;
   // How the door should be afterwards.
   bool open = 2;
+}
+
+// Allows someone to change all land of the player, or no longer.
+message AllowPlayer {
+  // Exactly the name of someone who has joined this world before.
+  string name = 1;
+  bool allowed = 2;
+}
+
+// Counts plots of 32 x 32 blocks.
+message PlotPosition {
+  int32 x = 1;
+  int32 z = 2;
 }
 
 message BlockPosition {
@@ -269,12 +288,31 @@ message StorageClosed {
   BlockPosition position = 1;
 }
 
-// The server did not do what an input asked for, and nothing changed. Requests that come too late or
-// make no sense get no answer. If several are refused before one is sent, only the last is told.
+// What belongs to some players. Sent for everyone after joining, before the first positions, and
+// for a player whenever it changes. It replaces what the receiver knew about these players. The
+// server sends at most MAX_ESTATES of game-proto at once.
+message Estates {
+  repeated Estate estates = 1;
+}
+
+// Only the owner and the people they allow can change blocks, open doors and use storages on the
+// plots of an estate. All land that is in none is open to everyone.
+message Estate {
+  // The name of the player.
+  string owner = 1;
+  // The home plot first. None if the player has given up all.
+  repeated PlotPosition plots = 2;
+  // The names of the people.
+  repeated string allowed = 3;
+}
+
+// The server did not do what an input or AllowPlayer asked for, and nothing changed. Requests that
+// come too late or make no sense get no answer. If several are refused before one is sent, only the
+// last is told.
 // A client loses the connection at a reason that it does not know, so a new one needs a new protocol
 // version.
 message Refused {
-  // The number of the input.
+  // The number of the input, or of the last one that ran before an AllowPlayer.
   uint64 input = 1;
   Refusal reason = 2;
 }
@@ -288,6 +326,25 @@ enum Refusal {
   REFUSAL_DOORWAY_NOT_CLEAR = 2;
   // Another player is where the block would be placed.
   REFUSAL_SOMEONE_THERE = 3;
+  // The land belongs to someone who does not allow the player to change it. Or the player gives up
+  // a plot of someone else.
+  REFUSAL_NOT_YOUR_LAND = 4;
+  // The plot to claim already belongs to someone.
+  REFUSAL_PLOT_TAKEN = 5;
+  // The plots around spawn stay open to all.
+  REFUSAL_PLOT_NEAR_SPAWN = 6;
+  // Someone else stands on the plot to claim.
+  REFUSAL_PLOT_OCCUPIED = 7;
+  // The player does not have the land of the plot to claim.
+  REFUSAL_PLOT_TOO_FAR = 8;
+  // The plot to claim has no side in common with a plot of the player.
+  REFUSAL_PLOT_APART = 9;
+  REFUSAL_TOO_MANY_PLOTS = 10;
+  // The home plot can only be given up last.
+  REFUSAL_HOME_PLOT = 11;
+  REFUSAL_TOO_MANY_PEOPLE = 12;
+  // Nobody with this name has joined the world.
+  REFUSAL_UNKNOWN_PLAYER = 13;
 }
 
 message Ping {

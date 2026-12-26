@@ -16,7 +16,7 @@ impl Simulation {
         let Some(pos) = target.filter(|&pos| block_pos(block) == Some(pos)) else {
             return;
         };
-        if self.contents(pos).is_some() {
+        if self.contents(pos).is_some() && self.may_change(index, pos) {
             let player = &mut self.players[index];
             player.open_storage = Some(pos);
             player.needs_storage = true;
@@ -30,10 +30,13 @@ impl Simulation {
         Some(contents.unwrap_or(Inventory::new(limit)).with_limit(limit))
     }
 
-    /// The storage that a player has open, if it is still there and in reach.
+    /// The storage that a player has open, if it is still there and in reach, and the player may
+    /// still use it.
     fn usable_storage(&self, player: &Player) -> Option<(BlockPos, Inventory)> {
         let eye = self.movement.eye(player.body.position);
-        let pos = (player.open_storage).filter(|&pos| self.rules.reaches(eye, pos))?;
+        let pos = (player.open_storage)
+            .filter(|&pos| self.rules.reaches(eye, pos))
+            .filter(|&pos| self.plots.may_change(&player.name, pos))?;
         Some((pos, self.contents(pos)?))
     }
 
@@ -79,7 +82,11 @@ impl Simulation {
     pub(super) fn close_storages(&mut self) {
         for index in 0..self.players.len() {
             let player = &self.players[index];
-            if player.open_storage.is_some() && self.usable_storage(player).is_none() {
+            if let Some(pos) = player.open_storage
+                && self.usable_storage(player).is_none()
+            {
+                // Says why, if it is about the land.
+                self.may_change(index, pos);
                 self.players[index].lose_storage();
             }
         }

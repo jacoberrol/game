@@ -43,6 +43,12 @@ impl Simulation {
                     (pos, contents.unwrap_or(Inventory::new(0)))
                 })
                 .collect(),
+            estates: (self.unsaved_estates.start_writing())
+                .map(|owner| {
+                    let estate = self.plots.estate(owner).cloned();
+                    (owner.clone(), estate.unwrap_or_default())
+                })
+                .collect(),
         }
     }
 
@@ -51,6 +57,7 @@ impl Simulation {
         self.world.unsaved.finish_writing(written);
         self.unsaved_players.finish_writing(written);
         self.unsaved_storages.finish_writing(written);
+        self.unsaved_estates.finish_writing(written);
     }
 
     pub(super) fn remember(&mut self, name: String, state: PlayerState) {
@@ -84,7 +91,8 @@ mod tests {
 
     use game_core::WORLD_HEIGHT;
     use game_core::catalog::AIR;
-    use game_core::position::BlockPos;
+    use game_core::plots::Estate;
+    use game_core::position::{BlockPos, PlotPos};
     use game_proto::ServerMessage;
     use game_proto::server_message::Message;
     use prost::Message as _;
@@ -275,20 +283,23 @@ mod tests {
         assert_eq!(chunks(), 1);
     }
 
-    /// Of each kind that is saved, the first thing changes once and the second again after that.
+    /// Of each kind that is saved, the first thing changes once, the second again after that, and the
+    /// third for the first time while the write runs.
     #[test]
     fn what_a_failed_write_held_is_in_the_next_one_with_later_changes() {
         for stopped in [false, true] {
             let folder = TempDir::new().unwrap();
             let path = folder.path().join("world.db");
             let mut game = Game::open(&path);
-            let clients = ["Ann", "Ben"].map(|name| {
+            let clients = ["Ann", "Ben", "Cid"].map(|name| {
                 let mut client = game.join(name);
                 game.load(&mut client);
                 client
             });
             game.wait_until_saved();
-            let blocks = [ground(&game), beside(ground(&game), 32, 0, 0)];
+            let blocks = [0, 32, 64].map(|x| beside(ground(&game), x, 0, 0));
+            let plot =
+                |index: usize, value: u16| Some(PlotPos::new(index as i32, value.into()).unwrap());
             let change = |game: &mut Game, index: usize, value: u16| {
                 let items = [("wood".to_owned(), value.into())];
                 let contents = Inventory::with_items(0, items).unwrap();
@@ -296,7 +307,18 @@ mod tests {
                 assert!(simulation.world.set_block(blocks[index], value));
                 simulation.storages.insert(blocks[index], contents);
                 simulation.unsaved_storages.add(blocks[index]);
-                game.player(&clients[index]).look = look(f64::from(value), 0.0);
+                let player = game.player(&clients[index]);
+                player.look = look(f64::from(value), 0.0);
+                let (name, state) = (player.name.clone(), player.state());
+                let estate = Estate {
+                    plots: plot(index, value).into_iter().collect(),
+                    ..Estate::default()
+                };
+                let simulation = &mut game.simulation;
+                simulation.plots.set(name.clone(), estate);
+                simulation.unsaved_estates.add(name.clone());
+                // As when the player leaves.
+                simulation.remember(name, state);
             };
             // Only the first write has this, so it fails and the next one works.
             let fail = "CREATE TRIGGER fail BEFORE INSERT ON players
@@ -311,6 +333,7 @@ mod tests {
             game.wait_until("the write", |simulation| {
                 simulation.saver.as_ref().unwrap().is_writing()
             });
+            change(&mut game, 2, 1);
             if stopped {
                 change(&mut game, 1, 2);
                 game.simulation.stop().unwrap();
@@ -324,11 +347,13 @@ mod tests {
             }
 
             let mut game = Game::open(&path);
-            game.visit("Cid");
-            for (index, name, value) in [(0, "Ann", 1), (1, "Ben", 2)] {
+            game.visit("Dan");
+            for (index, name, value) in [(0, "Ann", 1), (1, "Ben", 2), (2, "Cid", 1)] {
                 assert_eq!(game.simulation.known[name].yaw, f64::from(value));
                 assert_eq!(game.stored(blocks[index]), owned([("wood", value.into())]));
                 assert_eq!(game.block(blocks[index]), value);
+                let estate = game.simulation.plots.estate(name).unwrap();
+                assert!(estate.plots.iter().copied().eq(plot(index, value)));
             }
         }
     }

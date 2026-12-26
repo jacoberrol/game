@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use game_core::chunk::Chunk;
 use game_core::inventory::Inventory;
-use game_core::position::{BlockPos, ChunkPos, LocalPos};
+use game_core::plots::Estate;
+use game_core::position::{BlockPos, ChunkPos, LocalPos, PlotPos};
 use game_server::WorldFile;
 use game_server::saving::{Changes, PlayerState, Saver};
 use rusqlite::Connection;
@@ -26,7 +27,7 @@ fn corner() -> LocalPos {
 }
 
 /// Does nothing in a normal run. The test below runs it in another process and kills that. It
-/// saves chunks, players and storages that all hold the same count, and tells which counts are saved.
+/// saves chunks, players, storages and plots that all hold the same count, and tells which counts are saved.
 #[test]
 fn save_until_killed() {
     let Some(path) = std::env::var_os(WORLD) else {
@@ -57,6 +58,14 @@ fn save_until_killed() {
                 .map(|name| (name.to_owned(), player.clone()))
                 .into(),
             storages: vec![(BlockPos::new(96, 0, 96).unwrap(), items)],
+            // One plot, and as many allowed people as there are kinds.
+            estates: vec![(
+                "Ann".to_owned(),
+                Estate {
+                    plots: vec![PlotPos::new(i32::from(count % 64), 0).unwrap()],
+                    allowed: (0..=count % 3).map(|n| n.to_string()).collect(),
+                },
+            )],
         });
         saver.wait().unwrap();
         println!("\n{count}");
@@ -88,6 +97,9 @@ fn saved_count(path: &Path) -> u16 {
     counts.extend(carried.map(|count| count.unwrap()));
     let kinds = 1 + usize::from(counts[0] % 3);
     assert_eq!(counts, vec![counts[0]; 6 + 3 * kinds]);
+    let estate = "SELECT x, (SELECT count(*) FROM allowed) FROM plots";
+    let estate = file.query_row(estate, [], |row| Ok((row.get(0)?, row.get(1)?)));
+    assert_eq!(estate.unwrap(), (counts[0] % 64, 1 + counts[0] % 3));
     counts[0]
 }
 

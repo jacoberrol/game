@@ -178,6 +178,25 @@ Catalog changes take effect when the server restarts. To see an item while chang
   again when the block or the place looked at changes, or when an input does something else.
   `Inventory::dig_steps` says how many it takes with the tools carried at the end.
 
+## Land
+
+- `crates/core/src/plots.rs` has the rules: who owns which plot, who may claim one, and whom an owner
+  allows. `Plots::may_change` is the only place that decides whether a player may change a block,
+  and nothing else may decide it. The server asks it for digging, placing, doors and storages. The
+  client asks it in advance, so that it shows no progress where the server refuses.
+- Players are known by name, as everywhere in a world. So solo games and `--no-login` work the same.
+- Everything that belongs to one player is an `Estate`: the plots, home first, and the people. It is
+  saved and sent as a whole after each change.
+- **Every client knows all estates,** also far away. They come after joining and before the first
+  positions, and later those that change. A client that shows the land of others needs nothing more.
+  When a player does not explore land, it still learns who owns it. The map of explored land has to
+  change that.
+- A storage that is open closes as soon as its player may no longer use it, because someone claimed
+  the land or removed them.
+- The shape of a slope follows from blocks up to 2 away, so building at a border can still change the
+  edge of a roof beside it. No block of the neighbor changes.
+- The client cannot claim land yet. A bot can, as [below](#playing-on-one-mac).
+
 ## Clock
 
 - `crates/core/src/clock.rs` works out the date, the time and the direction to the sun from the
@@ -213,11 +232,11 @@ Catalog changes take effect when the server restarts. To see an item while chang
   or generate chunks and encode them, and all players share one copy.
 - **The loop is in `crates/server/src/simulation.rs`,** which holds the state of the game, the order of
   everything in a step, and what goes out to players. What players do is in modules beside it by
-  topic: `blocks`, `crafting` and `storages`. `joining` lets players in, `player` is what the server
+  topic: `blocks`, `claims`, `crafting` and `storages`. `joining` lets players in, `player` is what the server
   knows about one of them, and `saves` collects what is written together. Each has its tests, and
   they share the helpers in `simulation/tests/game.rs`.
 - A new action of a player gets a line in `Simulation::act` and a method in the module of its topic,
-  such as a new `claims` for land. The method makes all checks. What has to be saved joins `Changes`,
+  such as `claims` for land. The method makes all checks. What has to be saved joins `Changes`,
   which `saves` fills.
 - If a step runs long, the lost time is skipped, not caught up with a burst of steps.
 - Position updates go out 10 times a second and the client smooths between them.
@@ -256,7 +275,7 @@ Catalog changes take effect when the server restarts. To see an item while chang
 - **In a solo game, players can fly.** An input says so, and the server moves the player with it like
   with any other, so building, land and saving work as on foot. Only `Config::solo` allows this, and
   only the client sets it, for the server it runs itself. On a shared server, such an input walks.
-- The server checks every action: reach, speed, inventory. Later also plot permission.
+- The server checks every action: reach, speed, inventory, and whose land it is.
 - Machines and upkeep run on a slow timer, not every tick.
 
 ## Saving
@@ -269,7 +288,7 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
   seed 1 or the one given with `--seed`. An existing world keeps its own, and another `--seed` is
   an error.
 - Once a second, everything that changed is written in **one transaction**, as it was at the end
-  of one simulation step: blocks, players and what they carry, and later coin and orders. A crash
+  of one simulation step: blocks, players and what they carry, land, and later coin and orders. A crash
   loses about a second at most, and can never duplicate items or coin. Control-C, SIGTERM
   and closing a solo game write the rest first.
 - One thread writes, one set of changes at a time. If the disk is slow, the next set waits and
@@ -300,11 +319,13 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 | `players` | Name, position of the feet, and look direction in radians |
 | `inventories` | How many of each item a player carries, by player name and item number. Items that have left the catalog are kept |
 | `storages` | How many of each item is in a storage block, by position and item number. An empty storage has no rows |
+| `plots` | The owner of each claimed plot, by player name, and whether it is their home plot. Positions count plots |
+| `allowed` | Who may change the land of an owner, both by player name |
 | `accounts` | The permanent number, the name, and the hash of the token of everyone who used an invite code |
 | `invites` | Every invite code: its number, its hash, the existing name it is for, if any, when it was made in seconds since 1970, and whether it is open, used or taken back |
 
 `PRAGMA application_id` marks the file as a world of this game, and `PRAGMA user_version` is the
-version of the format, now 5. To change the format, add a step to `MIGRATIONS` and never edit an
+version of the format, now 6. To change the format, add a step to `MIGRATIONS` and never edit an
 old one. A step can be empty if only older games must not open the file, as when blocks began to
 face a way. The simulation never reads `accounts` and `invites`. The code is in
 `crates/server/src/logins.rs`, on a connection of its own. Also add a small world of the new version to `crates/server/tests/worlds`.
@@ -350,6 +371,11 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
   whether the door should be open afterwards, so that two players who press at the same time
   want the same. `Craft` names a recipe by its place in the catalog that the server sent, and how many times to make it. The server makes all of them or, if the recipe does
   not exist, something is missing or they do not fit, nothing.
+- An input also claims a plot (`claim_plot`) or gives one up (`give_up_plot`). A plot can only be
+  claimed if the server has sent its column. `AllowPlayer`, which allows and removes people, is a
+  message of its own, because it has nothing to do with where the player is.
+- `Estates` holds everything that belongs to some players, and replaces what the client knew about
+  them. `Refused` for land does not name the owner, because the client can look it up.
 - The server remembers one open storage for each player. To open one, the player must look at it,
   and for each move of items it must still be there and in reach. Otherwise the server closes it
   and says so with `StorageClosed`.
@@ -646,6 +672,10 @@ The names must differ, because a second player with the same name takes over fro
 Both players start at the same place, so walk away and look back to see the other one. More
 players can walk around on their own: `cargo run -p game-bot -- --bots 5 --duration 60`.
 With `--build`, the bots stay at the start and dig and place blocks instead.
+
+With `--claim`, a bot claims the plots that it walks over, as far as the rules allow, and prints the
+answers. Then its land can be tried out in the game. `--allow Ann` lets Ann change it, if she has
+played in that world before: `cargo run -p game-bot -- --claim --allow Ann --duration 60`.
 
 The server uses port 7000. AirPlay on a Mac uses the same port, so without a server, the
 client may say that something answered with status 403. To use another port:

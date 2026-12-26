@@ -206,10 +206,24 @@ Adding an item or recipe should be a data change, as described in
 
 ## Estates
 
-- A plot is 32 x 32 m, full height. Only the owner and people they allow can edit it.
+- A plot is 32 x 32 m, full height. Only the owner and people they allow can dig, build, open doors
+  and use storages on it. Everyone can walk there. For a block at a border, its own place counts.
 - The first plot is the **home plot**. It has no upkeep and can never be lost.
-- More plots must touch land you already own, or be bought at auction. Claiming costs coin.
+- More plots must touch a side of land you already own, or be bought at auction. Claiming will cost
+  coin. Until there is coin (milestone 4), a player can have 9 plots, the home plot included.
 - Unclaimed land can be edited by anyone.
+- The plot where new players start and the 8 around it stay open to all, so nobody can shut them in.
+- Only land that the player has seen can be claimed: the game must have sent it, which is up to 11
+  plots away. Otherwise a changed client could take any plot in the world, such as a deposit that
+  nobody has found.
+- A plot cannot be claimed while someone else stands on it. Who built there does not count, so claim
+  land before building on it. The first plot is free.
+- The owner allows people by name, on all of their land at once. They must have played in the world
+  before.
+- A plot can be given up, for a claim by mistake. What stands there stays, also storages with what is
+  in them, and is open to all. The home plot can only be given up last, and the next claim is then the
+  new home. Giving up a plot in the middle can leave land in two parts.
+- The numbers are in `data/plots.toml`.
 
 ### Upkeep
 

@@ -134,6 +134,16 @@ fn reason(why: Refusal) -> &'static str {
         Refusal::StorageNotEmpty => "This storage is not empty",
         Refusal::DoorwayNotClear => "The doorway is not clear",
         Refusal::SomeoneThere => "Someone is standing there",
+        Refusal::NotYourLand => "This is not your land",
+        Refusal::PlotTaken => "This land already belongs to someone",
+        Refusal::PlotNearSpawn => "The land around the start stays open to all",
+        Refusal::PlotOccupied => "Someone else stands on this land",
+        Refusal::PlotTooFar => "This land is too far away",
+        Refusal::PlotApart => "New land must touch your own",
+        Refusal::TooManyPlots => "You have as much land as you can own",
+        Refusal::HomePlot => "Give up your other land first",
+        Refusal::TooManyPeople => "You allow as many people as you can",
+        Refusal::UnknownPlayer => "Nobody with this name has played here",
     }
 }
 

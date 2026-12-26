@@ -13,7 +13,8 @@ use std::thread::{self, JoinHandle};
 use game_core::catalog::{Catalog, ItemNumbers, built_in_items};
 use game_core::chunk::Chunk;
 use game_core::inventory::Inventory;
-use game_core::position::{BlockPos, ChunkPos};
+use game_core::plots::{Estate, Plots};
+use game_core::position::{BlockPos, ChunkPos, PlotPos};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
@@ -87,6 +88,22 @@ const MIGRATIONS: &[&str] = &[
         state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'used', 'taken back'))
     ) STRICT;
 ",
+    // Positions count plots. `home` is 1 for the home plot of the owner. `owner` and `player` are
+    // names of players, and `player` may change all land of `owner`.
+    "
+    CREATE TABLE plots (
+        x INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        owner TEXT NOT NULL,
+        home INTEGER NOT NULL CHECK (home IN (0, 1)),
+        PRIMARY KEY (x, z)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE allowed (
+        owner TEXT NOT NULL,
+        player TEXT NOT NULL,
+        PRIMARY KEY (owner, player)
+    ) STRICT, WITHOUT ROWID;
+",
 ];
 
 /// Marks the file as a world of this game. Spells "game".
@@ -117,6 +134,8 @@ pub struct Changes {
     pub players: Vec<(String, PlayerState)>,
     /// Everything in these storage blocks, which can be nothing.
     pub storages: Vec<(BlockPos, Inventory)>,
+    /// Everything that belongs to these players, which can be nothing.
+    pub estates: Vec<(String, Estate)>,
 }
 
 impl Changes {
@@ -176,6 +195,7 @@ pub struct WorldFile {
     pub(crate) players: HashMap<String, PlayerState>,
     /// What is in storage blocks, without the empty ones. The limit is not known here.
     pub(crate) storages: HashMap<BlockPos, Inventory>,
+    pub(crate) plots: Plots,
     /// One for each generator thread.
     pub(crate) readers: Vec<Connection>,
     pub writer: Writer,
@@ -232,6 +252,27 @@ impl Writer {
                     )?
                     .execute(params![x, y, z, count, item])?;
                 check_added(added)?;
+            }
+        }
+        // First, because a plot can go from one of them to another.
+        for (owner, _) in &changes.estates {
+            for sql in [
+                "DELETE FROM plots WHERE owner = ?",
+                "DELETE FROM allowed WHERE owner = ?",
+            ] {
+                transaction.prepare_cached(sql)?.execute([owner])?;
+            }
+        }
+        for (owner, estate) in &changes.estates {
+            for (index, plot) in estate.plots.iter().enumerate() {
+                transaction
+                    .prepare_cached("INSERT INTO plots (x, z, owner, home) VALUES (?, ?, ?, ?)")?
+                    .execute(params![plot.x(), plot.z(), owner, index == 0])?;
+            }
+            for player in &estate.allowed {
+                transaction
+                    .prepare_cached("INSERT INTO allowed (owner, player) VALUES (?, ?)")?
+                    .execute([owner, player])?;
             }
         }
         transaction.commit()
@@ -305,6 +346,7 @@ impl WorldFile {
         let numbers = load_numbers(&transaction, &catalog)?;
         let players = load_players(&transaction, &numbers)?;
         let storages = load_storages(&transaction, &numbers)?;
+        let plots = load_plots(&transaction)?;
         transaction.commit()?;
 
         let readers = (0..GENERATOR_THREADS)
@@ -316,6 +358,7 @@ impl WorldFile {
             numbers,
             players,
             storages,
+            plots,
             readers,
             writer: Writer {
                 path,
@@ -514,6 +557,28 @@ fn load_storages(
         .collect()
 }
 
+fn load_plots(transaction: &Transaction) -> Result<Plots, Error> {
+    let mut estates: HashMap<String, Estate> = HashMap::new();
+    let mut statement = transaction.prepare("SELECT owner, x, z FROM plots ORDER BY home DESC")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let plot = PlotPos::new(row.get(1)?, row.get(2)?);
+        let plot = plot.ok_or("it is damaged: a plot is outside the world")?;
+        estates.entry(row.get(0)?).or_default().plots.push(plot);
+    }
+    let mut statement = transaction.prepare("SELECT owner, player FROM allowed")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let estate = estates.entry(row.get(0)?).or_default();
+        estate.allowed.insert(row.get(1)?);
+    }
+    let mut plots = Plots::default();
+    for (owner, estate) in estates {
+        plots.set(owner, estate);
+    }
+    Ok(plots)
+}
+
 fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let reader = Connection::open_with_flags(path, flags)?;
@@ -661,6 +726,7 @@ mod tests {
     const VERSION_3: &str = include_str!("../tests/worlds/version-3.sql");
     const VERSION_4: &str = include_str!("../tests/worlds/version-4.sql");
     const VERSION_5: &str = include_str!("../tests/worlds/version-5.sql");
+    const VERSION_6: &str = include_str!("../tests/worlds/version-6.sql");
 
     fn items(ids: &[&str]) -> ItemFiles {
         let text = "name = \"\"\ncategory = \"\"";
@@ -881,9 +947,17 @@ mod tests {
 
         assert_eq!(
             files(&folder),
-            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+            [
+                "world.db",
+                "world.db-shm",
+                "world.db-wal",
+                "world.db.lock",
+                "world.db.v5-backup"
+            ]
         );
         assert_eq!((world.players.len(), world.storages.len()), (2, 2));
+        // Nobody has any land yet.
+        assert_eq!(world.plots, Plots::default());
         let read = |path: &Path, sql: &str| -> Vec<String> {
             let file = Connection::open(path).unwrap();
             let mut rows = file.prepare(sql).unwrap();
@@ -893,11 +967,77 @@ mod tests {
         };
         let logins = "SELECT number || name FROM accounts UNION ALL SELECT state FROM invites";
         assert_eq!(read(&path, logins), ["7Ben", "used", "open", "takenback"]);
-        // An older world has the same tables after its migration.
-        let (_folder, older) = world_from(VERSION_4);
-        drop(WorldFile::open(&older, None).unwrap());
+        // It has the same tables as a newer world after its migration.
+        let (_folder, newer) = world_from(VERSION_6);
         let tables = "SELECT sql FROM sqlite_schema WHERE sql NOT NULL ORDER BY name";
-        assert_eq!(read(&older, tables), read(&path, tables));
+        assert_eq!(read(&path, tables), read(&newer, tables));
+    }
+
+    fn plot(x: i32, z: i32) -> PlotPos {
+        PlotPos::new(x, z).unwrap()
+    }
+
+    fn estate(plots: &[(i32, i32)], allowed: &[&str]) -> Estate {
+        Estate {
+            plots: plots.iter().map(|&(x, z)| plot(x, z)).collect(),
+            allowed: allowed.iter().map(|&name| name.to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_world_of_version_6_opens_with_its_plots() {
+        let (folder, path) = world_from(VERSION_6);
+
+        let world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(
+            files(&folder),
+            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+        );
+        assert_eq!((world.players.len(), world.storages.len()), (2, 2));
+        let ann = world.plots.estate("Ann").unwrap();
+        assert_eq!(ann.plots[0], plot(0, 63));
+        assert_eq!(ann.plots.len(), 3);
+        assert_eq!(ann.allowed, estate(&[], &["Ben"]).allowed);
+        let ben = Some(&estate(&[], &["Ann"]));
+        assert_eq!(world.plots.estate("Ben"), ben);
+        assert_eq!(world.plots.owners().count(), 2);
+
+        let sql = format!("{VERSION_6}; INSERT INTO plots VALUES (64, 1, 'Ben', 1)");
+        let (_folder, path) = world_from(&sql);
+        let error = error(WorldFile::open(&path, None));
+        assert!(error.contains("a plot is outside the world"), "{error}");
+    }
+
+    #[test]
+    fn a_plot_can_go_from_one_player_to_another_in_one_write() {
+        let (_folder, path) = world_from(VERSION_6);
+        // In this and in the other order.
+        for (from, to) in [("Ann", "Ben"), ("Ben", "Ann")] {
+            let mut world = WorldFile::open(&path, None).unwrap();
+            // The plot of the first change is still that of the other player in the file.
+            let before = [
+                (from, estate(&[(5, 5), (5, 6)], &["Cid"])),
+                (to, estate(&[], &[])),
+            ];
+            let after = [
+                (to, estate(&[(5, 6), (5, 5)], &[])),
+                (from, estate(&[], &["Dan"])),
+            ];
+            for estates in [before, after] {
+                let estates = estates.map(|(name, estate)| (name.to_owned(), estate));
+                let changes = Changes {
+                    estates: estates.into(),
+                    ..Changes::default()
+                };
+                world.writer.write(&changes).unwrap();
+            }
+            drop(world);
+            let world = WorldFile::open(&path, None).unwrap();
+            let expected = estate(&[(5, 6), (5, 5)], &[]);
+            assert_eq!(world.plots.estate(to), Some(&expected));
+            assert_eq!(world.plots.estate(from), Some(&estate(&[], &["Dan"])));
+        }
     }
 
     #[test]
@@ -965,6 +1105,7 @@ mod tests {
             MIGRATIONS[2],
             MIGRATIONS[3],
             MIGRATIONS[4],
+            MIGRATIONS[5],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
         let open = |seed| WorldFile::open_with(&path, seed, items(&["stone"]), &newer);
@@ -995,6 +1136,7 @@ mod tests {
             MIGRATIONS[2],
             MIGRATIONS[3],
             MIGRATIONS[4],
+            MIGRATIONS[5],
             "DROP TABLE players; DROP TABLE missing",
         ];
 

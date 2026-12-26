@@ -14,13 +14,16 @@ use game_core::chunk::Chunk;
 use game_core::clock::Clock;
 use game_core::inventory::Inventory;
 use game_core::movement;
-use game_core::position::BlockPos;
+use game_core::name;
+use game_core::plots;
+use game_core::position::{BlockPos, PlotPos};
 use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use game_draw::{Column, in_world};
 use game_proto::{
-    BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Hello, MAX_CHANGED_BLOCKS,
-    MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Positions, Refusal, Refused, ServerMessage,
-    StorageClosed, StorageContents, Vector, Welcome, client_message, server_message,
+    BlockPosition, ChangedBlock, ChunkColumn, ClientMessage, Estate, Hello, MAX_CHANGED_BLOCKS,
+    MAX_ESTATES, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, PlotPosition, Positions, Refusal,
+    Refused, ServerMessage, StorageClosed, StorageContents, Vector, Welcome, client_message,
+    server_message,
 };
 use glam::{IVec2, Vec3};
 use prost::Message as _;
@@ -89,6 +92,8 @@ pub enum Event {
     StorageClosed(BlockPos),
     /// The server did not do what the input with this number asked for.
     Refused(u64, Refusal),
+    /// Everything that belongs now to each of these players, by name.
+    Estates(Vec<(String, plots::Estate)>),
     Disconnected {
         problem: Problem,
         /// How long until the next attempt, or `None` if there is none.
@@ -97,6 +102,8 @@ pub enum Event {
 }
 
 pub struct Joined {
+    /// The player's own ID.
+    pub id: u32,
     pub world: World,
     pub rules: BlockRules,
     pub inventory: Inventory,
@@ -438,6 +445,7 @@ fn read_welcome(
         return Err("a look direction".to_owned());
     }
     let joined = Joined {
+        id: welcome.player_id,
         rules: BlockRules::new(building, &world.catalog, &world.numbers),
         inventory: items.read(welcome.inventory.unwrap_or_default())?,
         world,
@@ -502,6 +510,11 @@ fn read_message(
             check_input(input, last_sent)?;
             let reason = Refusal::try_from(reason).map_err(|_| "a reason")?;
             Ok(Event::Refused(input, reason))
+        }
+        Message::Estates(message) => {
+            check_count(message.estates.len(), MAX_ESTATES, "estates")?;
+            let estates = message.estates.into_iter().map(read_estate);
+            Ok(Event::Estates(estates.collect::<Result<_, _>>()?))
         }
         Message::Welcome(_) => Err("a second welcome".to_owned()),
         Message::Pong(_) => Err("a pong without a ping".to_owned()),
@@ -576,6 +589,18 @@ fn read_changed_block(changed: &ChangedBlock) -> Result<(BlockPos, u16), &'stati
 fn read_block(position: Option<BlockPosition>) -> Result<BlockPos, &'static str> {
     let BlockPosition { x, y, z } = position.ok_or("a missing block position")?;
     BlockPos::new(x, y, z).ok_or("a block outside the world")
+}
+
+fn read_estate(estate: Estate) -> Result<(String, plots::Estate), String> {
+    for name in estate.allowed.iter().chain([&estate.owner]) {
+        name::check(name)?;
+    }
+    let plot = |PlotPosition { x, z }| PlotPos::new(x, z).ok_or("a plot outside the world");
+    let read = plots::Estate {
+        plots: (estate.plots.into_iter().map(plot)).collect::<Result<_, _>>()?,
+        allowed: estate.allowed.into_iter().collect(),
+    };
+    Ok((estate.owner, read))
 }
 
 fn read_column(message: &ChunkColumn) -> Result<Event, String> {
@@ -817,6 +842,32 @@ mod tests {
         assert!(matches!(refused, Ok(Event::Refused(5, why)) if why == reason));
         assert!(read(6, reason.into()).is_err());
         assert!(read(5, 1000).is_err());
+    }
+
+    #[test]
+    fn bad_estates_are_errors() {
+        let read = |owner: &str, x, allowed: &str, count| {
+            let estate = Estate {
+                owner: owner.to_owned(),
+                plots: vec![PlotPosition { x, z: 63 }],
+                allowed: vec![allowed.to_owned()],
+            };
+            let estates = vec![estate; count];
+            read_later(Message::Estates(game_proto::Estates { estates }))
+        };
+        let Ok(Event::Estates(estates)) = read("Ann", 0, "Ben", MAX_ESTATES) else {
+            panic!("the estates are valid");
+        };
+        let ann = plots::Estate {
+            plots: vec![PlotPos::new(0, 63).unwrap()],
+            allowed: ["Ben".to_owned()].into(),
+        };
+        assert_eq!(estates[0], ("Ann".to_owned(), ann));
+        assert!(read("Ann", 0, "Ben", MAX_ESTATES + 1).is_err());
+        assert!(read("Ann", 64, "Ben", 1).is_err());
+        assert!(read("Ann", -1, "Ben", 1).is_err());
+        assert!(read("", 0, "Ben", 1).is_err());
+        assert!(read("Ann", 0, &"x".repeat(25), 1).is_err());
     }
 
     #[test]
