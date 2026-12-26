@@ -344,11 +344,8 @@ impl Builder<'_> {
     /// Finds all blocks that are cut, and marks each [`Cell::Hanging`]. As far away as sides and
     /// rounded edges look.
     fn find_slopes(&mut self) {
-        let range = || -2..SIZE + 2;
-        let places = (range())
-            .flat_map(|y| range().flat_map(move |z| range().map(move |x| IVec3::new(x, y, z))));
         let mut hanging = Vec::new();
-        for pos in places {
+        for pos in places(IVec3::splat(-2), IVec3::splat(SIZE + 1)) {
             let Cell::Block(look, ..) = self.cell(pos) else {
                 continue;
             };
@@ -780,6 +777,14 @@ impl Kind {
         let packed = self.packed | number.min(63) << 26;
         Self { packed, ..self }
     }
+}
+
+/// All places in the box between two corners, with both of them. None if `high` is below `low`
+/// along any axis.
+pub fn places(low: IVec3, high: IVec3) -> impl Iterator<Item = IVec3> {
+    (low.y..=high.y).flat_map(move |y| {
+        (low.z..=high.z).flat_map(move |z| (low.x..=high.x).map(move |x| IVec3::new(x, y, z)))
+    })
 }
 
 /// A number from 0 to less than 1 that looks random and is always the same for a place. Each

@@ -9,7 +9,7 @@ use game_core::CHUNK_SIZE;
 use glam::{IVec3, Vec3};
 
 use crate::decorations::OVERHANG;
-use crate::mesh::{Builder, CUBE, Cell, Kind, Paint, REACH, Shape, Side, Style, hash};
+use crate::mesh::{Builder, CUBE, Cell, Kind, Paint, REACH, Shape, Side, Style, hash, places};
 
 const SIZE: f32 = CHUNK_SIZE as f32;
 /// How far away the trunk can be, and the blocks that the surface follows. Those next to the
@@ -136,28 +136,21 @@ impl Builder<'_> {
     /// The blocks up to [`AROUND`] away that the surface follows.
     fn blocks_around(&self, pos: IVec3) -> Vec<Near> {
         let mut around = Vec::new();
-        for y in -AROUND..=AROUND {
-            for z in -AROUND..=AROUND {
-                for x in -AROUND..=AROUND {
-                    let there = pos + IVec3::new(x, y, z);
-                    let is_leaves = match self.cell(there) {
-                        Cell::Block(_, Shape::Clump, _) => true,
-                        Cell::Block(_, Shape::Cube, _) | Cell::Hanging(_) => false,
-                        _ => continue,
-                    };
-                    around.push((there.as_vec3() + 0.5, is_leaves));
-                }
-            }
+        for there in places(pos - AROUND, pos + AROUND) {
+            let is_leaves = match self.cell(there) {
+                Cell::Block(_, Shape::Clump, _) => true,
+                Cell::Block(_, Shape::Cube, _) | Cell::Hanging(_) => false,
+                _ => continue,
+            };
+            around.push((there.as_vec3() + 0.5, is_leaves));
         }
         around
     }
 
     /// The top of the trunk that leaves belong to: the nearest one, mostly sideways.
     fn trunk_of(&self, pos: IVec3) -> Option<IVec3> {
-        let range = || -AROUND..=AROUND;
-        let away = (range())
-            .flat_map(|y| range().flat_map(move |z| range().map(move |x| IVec3::new(x, y, z))));
-        away.filter(|away| self.is_trunk(pos + away))
+        places(IVec3::splat(-AROUND), IVec3::splat(AROUND))
+            .filter(|away| self.is_trunk(pos + away))
             .min_by_key(|away| 100 * (away.x * away.x + away.z * away.z) + away.y * away.y)
             .map(|away| pos + away)
     }
