@@ -50,7 +50,8 @@ fn play(world: &Path, app_data: &Path, options: &[&str], bars: usize) {
     let kept = app_data.join("game-client").join("bars");
     let start = Instant::now();
     let has_joined = || fs::read_dir(&kept).is_ok_and(|files| files.count() >= bars);
-    while !has_joined() && start.elapsed() < Duration::from_secs(60) {
+    // Without a graphics card, it takes about 10 seconds.
+    while !has_joined() && start.elapsed() < Duration::from_secs(120) {
         sleep(Duration::from_millis(100));
     }
     let joined = has_joined();

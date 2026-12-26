@@ -66,18 +66,6 @@ jobs:
       # Not the tests of the server as a program of its own, which nobody runs on Windows.
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --locked -p game-client -p game-server --lib --no-fail-fast
-      - name: EXTRA
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          cd target/tmp
-          game=../debug/game-client.exe
-          time $game --version
-          for i in 1 2; do time $game --preview lantern --icon --screenshot icon.png; done
-          WGPU_DX12_COMPILER=dxc; export WGPU_DX12_COMPILER
-          where dxcompiler.dll || find "/c/Program Files (x86)/Windows Kits/10/bin" -name dxcompiler.dll | grep x64 || true
-          dxc=$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name dxcompiler.dll | grep x64 | tail -1)
-          PATH="$(dirname "$dxc"):$PATH"
-          time $game --preview lantern --icon --screenshot icon-dxc.png || true
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
