@@ -363,13 +363,13 @@ impl Builder<'_> {
         let thickness = self.thickness(pos);
         for (side, points) in caps(slope, thickness) {
             let is_underside = side == BOTTOM && thickness.is_some();
-            // Over a wall, the underside shows only where the wall has rounded edges.
-            if side == BOTTOM && self.is_hidden(pos, side, None) {
-                continue;
-            }
             let inside = self.looks.0[usize::from(look)].inside;
             let look = if is_underside { inside } else { look };
+            let start = self.mesh.lengths();
             self.add_face(pos, look, side, &points, None);
+            if side == BOTTOM && self.is_covered(pos, IVec3::NEG_Y) {
+                self.keep_at_rounded_edges(start, pos);
+            }
         }
         for (side, normal) in upright_sides() {
             let ends = self.shown(pos, normal);
@@ -394,6 +394,12 @@ impl Builder<'_> {
                 tops.map(|top| [0.0, top])
             });
             let is_nothing = own.is_some_and(|own| own.iter().all(|[_, top]| *top == 0.0));
+            if side == BOTTOM {
+                for (a, b) in [(u, v), (u, -v), (-u, v), (-u, -v)] {
+                    self.add_notch(pos, look, side, a, b);
+                }
+                continue;
+            }
             if side == TOP || is_nothing || self.is_hidden(pos, side, own) {
                 continue;
             }
@@ -405,19 +411,63 @@ impl Builder<'_> {
         self.cut_at_slope(start, pos);
     }
 
+    /// Leaves only what shows of the lower side of the slope at `pos`, which was added to the mesh
+    /// since that was as long as `start`: the block below hides all but the notches at its rounded
+    /// upright edges. The outline of anything more would show as a line across the wall.
+    fn keep_at_rounded_edges(&mut self, start: [usize; 2], pos: IVec3) {
+        let below = pos - IVec3::Y;
+        let radius = self.rounding(below);
+        let vertices = self.mesh.vertices.split_off(start[0]);
+        let indices = self.mesh.indices.split_off(start[1]);
+        if radius == 0.0 {
+            return;
+        }
+        for x in [IVec3::X, IVec3::NEG_X] {
+            for z in [IVec3::Z, IVec3::NEG_Z] {
+                if !self.is_rounded(below, x, z) {
+                    continue;
+                }
+                let corner = pos.as_vec3() + 0.5 + (x + z).as_vec3() * 0.5;
+                // The notch is on the outer side of a straight line between its ends.
+                let notch = |vertex: &Vertex| {
+                    let away = (vertex.position() - corner).abs();
+                    radius - away.x - away.z
+                };
+                for triangle in indices.as_chunks::<3>().0 {
+                    let triangle = triangle.map(|index| vertices[usize::from(index) - start[0]]);
+                    self.add_piece(&part(&triangle, notch));
+                }
+            }
+        }
+    }
+
+    /// Adds a flat shape. Triangles from its first corner to all others fill it.
+    fn add_piece(&mut self, piece: &[Vertex]) {
+        let first = self.mesh.vertices.len() as u16;
+        for corner in 2..piece.len() as u16 {
+            (self.mesh.indices).extend([first, first + corner - 1, first + corner]);
+        }
+        self.mesh.vertices.extend(piece);
+    }
+
+    /// How far a place is below the underside of the slope at `pos`, if that has one.
+    pub fn room_below(&self, pos: IVec3) -> Option<impl Fn(Vec3) -> f32 + use<>> {
+        let slope = self.slope(pos);
+        let thickness = self.thickness(pos)?;
+        Some(move |place: Vec3| {
+            let at = place - pos.as_vec3();
+            (slope.height(at.x.into(), at.z.into()) - thickness) as f32 - at.y
+        })
+    }
+
     /// Cuts what was added to the mesh since it was as long as `start` where the underside of the
     /// slope at `pos` is, and leaves only what is below that.
     pub fn cut_at_slope(&mut self, start: [usize; 2], pos: IVec3) {
-        let slope = self.slope(pos);
-        let Some(thickness) = self.thickness(pos) else {
+        let Some(room_below) = self.room_below(pos) else {
             return;
         };
-        // From a place up to the slope.
-        let room = |vertex: &Vertex| {
-            let at = vertex.position() - pos.as_vec3();
-            (slope.height(at.x.into(), at.z.into()) - thickness) as f32 - at.y
-        };
-        let folds = folds(slope);
+        let room = |vertex: &Vertex| room_below(vertex.position());
+        let folds = folds(self.slope(pos));
         let vertices = self.mesh.vertices.split_off(start[0]);
         let indices = self.mesh.indices.split_off(start[1]);
         // The new numbers of corners that stay.
@@ -447,12 +497,7 @@ impl Builder<'_> {
                 continue;
             }
             for piece in pieces {
-                let piece = part(&piece, room);
-                let first = mesh.vertices.len() as u16;
-                for corner in 2..piece.len() as u16 {
-                    (mesh.indices).extend([first, first + corner - 1, first + corner]);
-                }
-                mesh.vertices.extend(piece);
+                self.add_piece(&part(&piece, room));
             }
         }
     }
@@ -473,7 +518,7 @@ impl Builder<'_> {
         // for what goes down to it, or the outline of the side would show next to them.
         let goes_down = || {
             let own = own.unwrap_or_else(|| self.upright(pos, normal));
-            normal.y != 0 || own.iter().any(|[low, _]| *low < 0.0)
+            own.iter().any(|[low, _]| *low < 0.0)
         };
         is_covered
             && !self.is_round(front, u, v)

@@ -595,7 +595,7 @@ impl Builder<'_> {
     /// Fills the notch at a corner of a hidden side, if the block in front of it has a rounder
     /// edge between `a` and `b`. The notch ends exactly where the blocks do, because anything
     /// more would show through the sides next to it.
-    fn add_notch(&mut self, pos: IVec3, look: u16, side: usize, a: IVec3, b: IVec3) {
+    pub fn add_notch(&mut self, pos: IVec3, look: u16, side: usize, a: IVec3, b: IVec3) {
         let (u, v) = CUBE[side];
         let normal = u.cross(v);
         let front = pos + normal;
@@ -813,6 +813,7 @@ mod tests {
     const DOOR: u16 = 9;
     const LADDER: u16 = 10;
     const TILE: u16 = 11;
+    const CHEST: u16 = 12;
     const UNKNOWN: u16 = 999;
 
     const FULL_BRIGHTNESS: i8 = 127;
@@ -859,6 +860,10 @@ mod tests {
             BlockLook {
                 role: Role::Slope(THICKNESS.into()),
                 ..look(Shape::Cube, 0.08)
+            },
+            BlockLook {
+                is_wall: false,
+                ..look(Shape::Cube, 0.1)
             },
         ])
     }
@@ -1315,6 +1320,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The place of the lower sides of a slope on a wall whose corners are rounded.
+    #[test]
+    fn a_wall_hides_the_lower_sides_of_a_roof_up_to_its_rounded_edges() {
+        let mesh = build_blocks(&[
+            ([8, 11, 6], TILE),
+            ([8, 10, 6], BRICK),
+            ([9, 10, 6], TILE),
+            ([9, 9, 6], STONE),
+        ]);
+        let radius = looks().0[usize::from(STONE)].rounding;
+        let mut found = [false; 2];
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let vertices = triangle.map(|i| &mesh.vertices[usize::from(i)]);
+            let is_low = block(vertices[0]) == IVec3::new(9, 10, 6) && side(vertices[0]) == 4;
+            if !is_low {
+                continue;
+            }
+            found[usize::from(vertices[0].look == STONE)] = true;
+            let [a, b, c] = vertices.map(position);
+            let size = a.max(b).max(c) - a.min(b).min(c);
+            assert!(size.x.max(size.z) < radius + 0.01, "{a} {b} {c}");
+        }
+        // Of the roof and of the wall, or there would be holes.
+        assert_eq!(found, [true; 2]);
+    }
+
+    #[test]
+    fn nothing_that_sticks_out_of_a_wall_is_cut_at_a_roof() {
+        let is_ball = |v: &&Vertex| side(v) == 6;
+        let lumps = |blocks: &[([i32; 3], u16)]| {
+            let mesh = build_blocks(blocks);
+            let at = mesh.vertices.iter().filter(is_ball).map(position);
+            at.collect::<Vec<_>>()
+        };
+        let all = lumps(&[([9, 9, 6], ORE)]);
+        let below = lumps(&[([9, 9, 6], ORE), ([9, 10, 6], TILE), ([8, 11, 6], TILE)]);
+        // Whole ones, and none in the roof. There are 4 on each of the 6 sides.
+        assert!(!below.is_empty() && below.len() < all.len());
+        assert_eq!(below.len() % (all.len() / 24), 0);
+        for at in &below {
+            assert!(all.contains(at) && at.y < 20.01 - at.x - THICKNESS, "{at}");
+        }
+    }
+
+    #[test]
+    fn a_chest_does_not_go_up_into_a_roof() {
+        let above = |block| [([9, 9, 6], block), ([9, 10, 6], TILE), ([8, 11, 6], TILE)];
+        let in_roof = |of| {
+            let sides = sides(&build_blocks(&above(of)));
+            (sides.iter()).any(|(pos, _, look)| *pos == IVec3::new(9, 10, 6) && *look == of)
+        };
+        assert!(in_roof(STONE) && !in_roof(CHEST));
     }
 
     /// Its outline would show as a dark line across the wall and the roof.

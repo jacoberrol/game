@@ -136,6 +136,7 @@ are worth competing for.
   The part of the tile's place below the band looks like the block below, and the part of that block
   in the band looks like the roof. Both are still whole blocks for everything but the look. Glass,
   doors, chests, lanterns and other blocks that are not a plain cube of one material keep their look.
+  Stones that stick out of a deposit are left out where they would reach into the roof.
 - **Roofs built by hand look and feel the same.** Players can place a tile only at the side of
   another block, so there are tiles below the ones that are seen. Where the place below such a
   tile is empty, only what hangs from the upper tile is left of it, as if it were not there. It is
