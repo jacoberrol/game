@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 # Runs every check CI runs. Checks run at the same time; all of them finish
 # even if one fails, so one run shows every problem.
+#
+# CI gives the name of a part, `programs` or `rest`, and runs each on a machine of its own.
 set -uo pipefail
 cd "$(dirname "$0")"
+
+part=${1:-all}
+case $part in
+  all | programs | rest) ;;
+  *) echo "There is no part named $part" && exit 1 ;;
+esac
 
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
@@ -17,9 +25,11 @@ fi
 export CARGO_BUILD_WARNINGS=deny
 
 names=() pids=()
+# Every check names the part it is in. The parts take about as long.
 start() {
-  local name=$1
-  shift
+  local name=$2
+  if [ "$part" != all ] && [ "$part" != "$1" ]; then return; fi
+  shift 2
   (
     began=$SECONDS
     "$@" >"$logs/$name" 2>&1
@@ -31,15 +41,15 @@ start() {
   pids+=($!)
 }
 
-start format cargo fmt --all --check
+start rest format cargo fmt --all --check
 # Lint has its own target directory so it does not wait for the test build.
-start lint cargo clippy --workspace --all-targets --locked --target-dir target/lint -- -D warnings
-start tools tools/test-secret.sh
-start commands tools/test-commands.sh
-start times tools/test-agent-times.sh
-start tidy tools/test-tidy.sh
-start server tools/test-server.sh
-start publish tools/test-publish.sh
+start rest lint cargo clippy --workspace --all-targets --locked --target-dir target/lint -- -D warnings
+start rest tools tools/test-secret.sh
+start programs commands tools/test-commands.sh
+start rest times tools/test-agent-times.sh
+start rest tidy tools/test-tidy.sh
+start rest server tools/test-server.sh
+start rest publish tools/test-publish.sh
 # CI has no graphics card. Naming no package shares the build with the tests above.
 graphics() {
   local test=the_graphics_device_has_the_light_of_all_land_that_is_drawn output
@@ -47,18 +57,23 @@ graphics() {
   # Cargo is also happy when no test has that name.
   grep -q "$test ... ok" <<<"$output" || { echo "No test ran that is named $test" && return 1; }
 }
-if [ "$(uname)" = Darwin ]; then start graphics graphics; fi
+if [ "$(uname)" = Darwin ]; then start programs graphics graphics; fi
 
 # Tests that depend on time do not run beside this.
-start build cargo test --workspace --locked --no-run
+case $part in
+  all) targets=() ;;
+  programs) targets=(--bins --test '*') ;;
+  rest) targets=(--lib) ;;
+esac
+start "$part" build cargo test --workspace --locked --no-run ${targets[@]+"${targets[@]}"}
 if wait "$!"; then
   # Groups that take about as long. All name the workspace, because the packages it builds for
   # one alone are different. Each test program in `tests/` is in one of the last two.
-  start test-lib cargo test --workspace --locked --lib
-  start test-bins cargo test --workspace --locked --bins
-  start test-doc cargo test --workspace --locked --doc
-  start test-b cargo test --workspace --locked --test 'b*'
-  start test-others cargo test --workspace --locked --test '[!b]*'
+  start rest test-lib cargo test --workspace --locked --lib
+  start programs test-bins cargo test --workspace --locked --bins
+  start programs test-doc cargo test --workspace --locked --doc
+  start programs test-b cargo test --workspace --locked --test 'b*'
+  start programs test-others cargo test --workspace --locked --test '[!b]*'
 fi
 
 failed=0
