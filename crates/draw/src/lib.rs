@@ -28,7 +28,7 @@ pub use figure::Figure;
 pub use highlight::Highlight;
 pub use icons::{Model, draw_items, item_corners};
 pub use light::Daylight;
-pub use looks::{Material, looks};
+pub use looks::{Material, colored_look, looks};
 pub use mesh::Looks;
 pub use people::PEOPLE;
 pub use pose::{Walk, is_in_air, on_slope, step_length};

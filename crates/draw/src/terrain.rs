@@ -161,6 +161,9 @@ pub struct Terrain {
     view_distance: f32,
     /// Everything that was inserted and not removed.
     columns: HashMap<Column, Chunks>,
+    /// For the same columns, a number that is higher after each change.
+    changes: HashMap<Column, u64>,
+    last_change: u64,
     /// What shines, for the same columns. Those where nothing does are left out.
     sources: HashMap<Column, Vec<Source>>,
     meshed: HashMap<Column, Meshed>,
@@ -219,6 +222,8 @@ impl Terrain {
             looks,
             view_distance,
             columns: HashMap::new(),
+            changes: HashMap::new(),
+            last_change: 0,
             sources: HashMap::new(),
             meshed: HashMap::new(),
             ready: VecDeque::new(),
@@ -247,6 +252,7 @@ impl Terrain {
         } else {
             self.sources.insert(column, sources);
         }
+        self.count_change(column);
         let chunks = Arc::new(chunks);
         let earlier = self.columns.insert(column, chunks.clone());
         // Meshes can be left from before the column was removed, and its blocks may have changed
@@ -273,6 +279,7 @@ impl Terrain {
         // Meshes being built keep the blocks they started with.
         let chunks = self.columns.get_mut(&column).expect("it was here before");
         Arc::make_mut(chunks)[chunk.y() as usize].set(pos.local(), block);
+        self.count_change(column);
         self.outdate_around(place);
         // Light goes through the place of a block that hangs.
         for place in hung.symmetric_difference(&self.hanging_around(place)) {
@@ -383,6 +390,7 @@ impl Terrain {
     /// Forgets the blocks of a column. Its mesh stays until it is too far away.
     pub fn remove(&mut self, column: Column) {
         self.columns.remove(&column);
+        self.changes.remove(&column);
         self.sources.remove(&column);
     }
 
@@ -396,6 +404,30 @@ impl Terrain {
         let chunk = pos.chunk();
         let chunks = (self.columns).get(&IVec2::new(chunk.x() as i32, chunk.z() as i32))?;
         Some(chunks.get(chunk.y() as usize)?.get(pos.local()))
+    }
+
+    fn count_change(&mut self, column: Column) {
+        self.last_change += 1;
+        self.changes.insert(column, self.last_change);
+    }
+
+    /// A number that is another one after each change in a column, or `None` if it is not here.
+    pub fn last_change(&self, column: Column) -> Option<u64> {
+        self.changes.get(&column).copied()
+    }
+
+    /// All blocks above each other at `x` and `z`, from the highest down, and how high each is. None
+    /// if their column is not here.
+    pub fn blocks_below_sky(&self, place: IVec2) -> impl Iterator<Item = (i32, u16)> {
+        let size = CHUNK_SIZE as i32;
+        let chunks = self.columns.get(&place.div_euclid(IVec2::splat(size)));
+        let [x, z] = [place.x, place.y].map(|at| at.rem_euclid(size));
+        chunks.into_iter().flat_map(move |chunks| {
+            (0..chunks.len() as i32 * size).rev().map(move |y| {
+                let pos = LocalPos::new(x, y % size, z).expect("it is in the chunk");
+                (y, chunks[(y / size) as usize].get(pos))
+            })
+        })
     }
 
     /// `None` for air.

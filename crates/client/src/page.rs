@@ -1,6 +1,8 @@
 //! What all pages over the view have in common, such as the crafting menu, the inventory and
 //! storages: how they open, close and follow the game, and the parts that they are drawn from.
 
+use std::time::Instant;
+
 use egui::ecolor::gamma_u8_from_linear_f32;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -14,6 +16,7 @@ use crate::bar::Bar;
 use crate::hud::{CHOSEN, WORN, bold_width, paper};
 use crate::icons::Icons;
 use crate::inventory::{self, InventoryPage};
+use crate::land::{self, LandPage};
 use crate::menu::{self, Menu};
 use crate::overlay::{INK, PAPER};
 use crate::session::{Game, Hands, StorageUse};
@@ -42,6 +45,7 @@ pub enum Page {
     Crafting(Menu),
     Inventory(Box<InventoryPage>),
     Storage(StoragePage),
+    Land(Box<LandPage>),
 }
 
 /// What the keys are for while a page is open. All but `Typing` have a key in the window that
@@ -51,6 +55,7 @@ pub enum PageKeys {
     /// They write into a field.
     Typing,
     Inventory,
+    Land,
     /// For whatever is in front of the player, or otherwise for crafting.
     Other,
 }
@@ -71,6 +76,7 @@ impl Page {
             PageKeys::Inventory => {
                 Self::Inventory(Box::new(InventoryPage::new(icons, catalog, inventory, bar)))
             }
+            PageKeys::Land => Self::Land(Box::new(LandPage::new(game))),
             _ => Self::Crafting(Menu::new(icons, catalog, inventory, String::new())),
         }
     }
@@ -91,6 +97,7 @@ impl Page {
             }
             // It closes, or follows the game anyway.
             Self::Storage(_) => {}
+            Self::Land(page) => **page = LandPage::new(game),
         }
     }
 
@@ -99,6 +106,7 @@ impl Page {
             Self::Storage(_) => PageKeys::Other,
             _ if is_typing(context) => PageKeys::Typing,
             Self::Inventory(_) => PageKeys::Inventory,
+            Self::Land(_) => PageKeys::Land,
             Self::Crafting(_) => PageKeys::Other,
         }
     }
@@ -108,6 +116,7 @@ impl Page {
             Self::Crafting(menu) => menu::draw(ui, screen, menu),
             Self::Inventory(page) => inventory::draw(ui, screen, page),
             Self::Storage(page) => storage::draw(ui, screen, page),
+            Self::Land(page) => land::draw(ui, screen, page),
         }
     }
 
@@ -118,6 +127,7 @@ impl Page {
             Self::Storage(page) => {
                 hands.storage = page.take_move().map(StorageUse::Move).or(hands.storage);
             }
+            Self::Land(page) => hands.land = page.take_choice().or(hands.land),
             Self::Inventory(_) => {}
         }
     }
@@ -144,6 +154,7 @@ pub fn follow(
             page.change(bar);
             page.follow(icons, &game.catalog, &game.inventory, bar);
         }
+        Some(Page::Land(page)) => page.follow(game, Instant::now()),
         Some(Page::Storage(_)) | None => {
             let Some((block, name, stored)) = game.storage() else {
                 return match page.take() {
@@ -189,16 +200,21 @@ pub fn draw_page(ui: &mut Ui, screen: Rect) -> (Rect, f32, bool) {
     };
     let size = LARGEST.min(screen.size() - Vec2::splat(2.0 * around));
     let page = Align2::CENTER_CENTER.align_size_within_rect(size, screen);
-    let shadow = page.translate(vec2(0.0, 5.0)).expand(1.0);
-    painter.rect_filled(shadow, 21.0, INK.gamma_multiply(0.35));
-    paper(painter, page, 20.0, PAPER, 2.8, 1);
-
-    *ui.visuals_mut() = visuals();
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
     let is_wide = size.x >= WIDE;
-    let inner = page.shrink2(vec2(if is_wide { 26.0 } else { 16.0 }, 16.0));
+    let inner = draw_sheet(ui, page, vec2(if is_wide { 26.0 } else { 16.0 }, 16.0));
     // Lists go on to the edge of the page, but not over its line.
     (inner, page.bottom() - 3.0, is_wide)
+}
+
+/// Draws a sheet of paper to write on, and returns the room inside its margins.
+pub fn draw_sheet(ui: &mut Ui, sheet: Rect, margin: Vec2) -> Rect {
+    let painter = ui.painter();
+    let shadow = sheet.translate(vec2(0.0, 5.0)).expand(1.0);
+    painter.rect_filled(shadow, 21.0, INK.gamma_multiply(0.35));
+    paper(painter, sheet, 20.0, PAPER, 2.8, 1);
+    *ui.visuals_mut() = visuals();
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    sheet.shrink2(margin)
 }
 
 /// Draws the line between two parts of a page.

@@ -24,6 +24,7 @@ use crate::bar::{Bar, BarFile};
 use crate::canvas::{self, Canvas, Frame};
 use crate::hud::Hud;
 use crate::icons::Icons;
+use crate::land::Sign;
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Change, Page, PageKeys};
@@ -200,6 +201,7 @@ struct GameWindow {
     audio: Audio,
     /// While it is open. Then the mouse is free.
     page: Option<Page>,
+    sign: Sign,
     /// Of the items in the current game, once there is one.
     icons: Option<Icons>,
     /// When to try again to draw the window, if that failed.
@@ -233,6 +235,7 @@ impl GameWindow {
             bar_file,
             audio: Audio::start(),
             page: None,
+            sign: Sign::default(),
             icons: None,
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
@@ -294,6 +297,7 @@ impl GameWindow {
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
             self.scene.start_world(&self.canvas.gpu, &materials);
+            self.sign = Sign::default();
             if let Some(game) = self.session.game_mut() {
                 let renderer = &mut self.canvas.egui_renderer;
                 let icons = Icons::new(&self.canvas.gpu, &self.scene, renderer, &game.catalog);
@@ -334,6 +338,7 @@ impl GameWindow {
             self.controls.forget_taps();
         }
         if let Some(game) = self.session.game_mut() {
+            self.sign.follow(game, self.page.is_some(), now);
             let noises = game.take_noises();
             self.hear(noises);
         }
@@ -440,6 +445,7 @@ impl GameWindow {
                 names: &names,
                 hud: hud.as_ref(),
                 page: self.page.as_mut(),
+                sign: self.sign.shown(now),
             },
         );
         self.controls.choose(self.page.as_mut());
@@ -500,6 +506,7 @@ fn page_of(key: KeyCode) -> Option<PageKeys> {
     match key {
         KeyCode::KeyE => Some(PageKeys::Other),
         KeyCode::KeyI => Some(PageKeys::Inventory),
+        KeyCode::KeyL => Some(PageKeys::Land),
         _ => None,
     }
 }
@@ -730,7 +737,7 @@ mod tests {
     fn keys_do_nothing_else_while_a_page_is_open() {
         use KeyCode::*;
         let all = [
-            Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit0, KeyT, KeyI,
+            Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit0, KeyT, KeyI, KeyL,
         ];
         let uses = |open: Option<PageKeys>, pressed| {
             let use_of = |key| use_of(key, pressed, open, open.is_none());
@@ -754,7 +761,14 @@ mod tests {
                 closes(KeyI)
             ]
         );
-        for open in [PageKeys::Typing, PageKeys::Inventory, PageKeys::Other] {
+        let land = uses(Some(PageKeys::Land), true);
+        assert_eq!(land, [closes(Escape), closes(KeyL)]);
+        for open in [
+            PageKeys::Typing,
+            PageKeys::Inventory,
+            PageKeys::Land,
+            PageKeys::Other,
+        ] {
             assert_eq!(uses(Some(open), false), []);
         }
 
@@ -764,6 +778,7 @@ mod tests {
         assert_eq!(closed[7], (KeyUse::Choose(9), Digit0));
         assert_eq!(closed[8], (KeyUse::SkipTime, KeyT));
         assert_eq!(closed[9], (KeyUse::Open(PageKeys::Inventory), KeyI));
+        assert_eq!(closed[10], (KeyUse::Open(PageKeys::Land), KeyL));
         // Otherwise, letting go of Escape after closing the menu would free the mouse.
         assert!((uses(None, false).iter()).all(|(what, _)| *what == KeyUse::Move));
     }

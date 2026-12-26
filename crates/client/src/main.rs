@@ -6,6 +6,7 @@ mod canvas;
 mod hud;
 mod icons;
 mod inventory;
+mod land;
 mod limiter;
 mod login;
 mod menu;

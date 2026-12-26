@@ -78,7 +78,8 @@ impl Notices {
     }
 }
 
-fn strength(at: Instant, now: Instant) -> f32 {
+/// How strongly to show what changed at a time, from 0 to 1.
+pub fn strength(at: Instant, now: Instant) -> f32 {
     let fading = now.saturating_duration_since(at).saturating_sub(SHOWN);
     1.0 - (fading.as_secs_f32() / FADING.as_secs_f32()).min(1.0)
 }
