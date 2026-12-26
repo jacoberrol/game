@@ -39,6 +39,17 @@ leaves = "leaves"
 spacing = 8
 percent = 25
 
+# Squares of plots, `plots` wide and with an uneven edge, where trees stand close and grow back.
+# They keep as far from spawn as deposits. `spacing` and `percent` are like those of the trees
+# above. A tree is whole again `regrow_minutes` after the last of its wood was dug. Only the
+# time that the server runs counts.
+[forests]
+count = 12
+plots = 2
+spacing = 4
+percent = 62
+regrow_minutes = 20
+
 # `percent` of surface blocks hold a plant.
 [plants]
 block = "fiber_plant"
@@ -50,8 +61,6 @@ width = 8
 depth = 3
 spawn_distance = 64
 kinds = [
-    { block = "wood_deposit", count = 12 },
-    { block = "stone_deposit", count = 12 },
     { block = "ore_deposit", count = 12 },
     { block = "fiber_deposit", count = 12 },
     { block = "coal_deposit", count = 12 },

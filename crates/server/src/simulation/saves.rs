@@ -2,7 +2,7 @@
 
 use game_core::inventory::Inventory;
 
-use super::{STEPS_PER_SAVE, Simulation};
+use super::{STEPS_PER_SAVE, STEPS_PER_TIME_SAVE, Simulation};
 use crate::saving::{self, Changes, PlayerState, Saver};
 
 impl Simulation {
@@ -32,7 +32,7 @@ impl Simulation {
         for (name, state) in playing {
             self.remember(name, state);
         }
-        Changes {
+        let mut changes = Changes {
             chunks: self.world.start_writing(),
             players: (self.unsaved_players.start_writing())
                 .map(|name| (name.clone(), self.known[name].clone()))
@@ -49,7 +49,18 @@ impl Simulation {
                     (owner.clone(), estate.unwrap_or_default())
                 })
                 .collect(),
+            cut_trees: (self.unsaved_trees.start_writing())
+                .map(|&tree| (tree, self.cut_trees.get(&tree).copied()))
+                .collect(),
+            steps: None,
+        };
+        // On its own, the time matters only to what waits for it.
+        let is_due = !self.cut_trees.is_empty() && self.steps >= self.next_time_save;
+        if is_due || !changes.is_empty() {
+            changes.steps = Some(self.steps);
+            self.next_time_save = self.steps + STEPS_PER_TIME_SAVE;
         }
+        changes
     }
 
     /// Tells every list in [`start_writing`](Self::start_writing) how the write ended.
@@ -58,6 +69,7 @@ impl Simulation {
         self.unsaved_players.finish_writing(written);
         self.unsaved_storages.finish_writing(written);
         self.unsaved_estates.finish_writing(written);
+        self.unsaved_trees.finish_writing(written);
     }
 
     pub(super) fn remember(&mut self, name: String, state: PlayerState) {
@@ -73,6 +85,7 @@ impl Simulation {
             return Ok(());
         };
         self.finish_writing(saver.wait().is_ok());
+        self.next_time_save = 0;
         // This also tries again what failed.
         let changes = self.start_writing();
         if !changes.is_empty() {
@@ -317,6 +330,10 @@ mod tests {
                 let simulation = &mut game.simulation;
                 simulation.plots.set(name.clone(), estate);
                 simulation.unsaved_estates.add(name.clone());
+                // Not due while the test runs.
+                let due = u64::from(u32::MAX) + u64::from(value);
+                simulation.cut_trees.insert(blocks[index], due);
+                simulation.unsaved_trees.add(blocks[index]);
                 // As when the player leaves.
                 simulation.remember(name, state);
             };
@@ -354,6 +371,8 @@ mod tests {
                 assert_eq!(game.block(blocks[index]), value);
                 let estate = game.simulation.plots.estate(name).unwrap();
                 assert!(estate.plots.iter().copied().eq(plot(index, value)));
+                let due = u64::from(u32::MAX) + u64::from(value);
+                assert_eq!(game.simulation.cut_trees[&blocks[index]], due);
             }
         }
     }

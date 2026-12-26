@@ -40,6 +40,9 @@ impl Simulation {
         } else {
             player.inventory_changed();
             self.change_block(pos, AIR);
+            if let Some(block) = block_there {
+                self.cut_tree(pos, block);
+            }
         }
     }
 
@@ -85,7 +88,7 @@ impl Simulation {
     }
 
     /// Where all players are.
-    fn positions(&self) -> Vec<[f64; 3]> {
+    pub(super) fn positions(&self) -> Vec<[f64; 3]> {
         let positions = self.players.iter().map(|player| player.body.position);
         positions.collect()
     }
