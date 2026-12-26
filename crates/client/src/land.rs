@@ -1,24 +1,21 @@
-//! The page for land, with a map of the plots around the player, and the sign that tells whose
+//! Choosing plots on the large map, to claim them and give them up, and the sign that tells whose
 //! land the player walked onto.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use egui::{
-    Align2, Color32, ColorImage, CursorIcon, Id, Painter, Pos2, Rect, Rgba, Sense, Shape, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CursorIcon, Id, Painter, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use game_core::PLOT_SIZE;
-use game_core::block::BlockState;
-use game_core::catalog::{Catalog, Color, ItemNumbers, Pattern};
 use game_core::position::PlotPos;
-use game_draw::{Terrain, colored_look};
 use glam::{IVec2, Vec3, Vec3Swizzles};
 
-use crate::hud::{WORN, paper, reason};
+use crate::hud::{paper, reason};
+use crate::map::{Map, Mark};
 use crate::notices::strength;
 use crate::overlay::{INK, PAPER};
-use crate::page::{MISSING, draw_sheet, plain, press, strong, width, write};
+use crate::page::{MISSING, plain, press, strong, width, write};
 use crate::session::{Game, LandUse, plot_place};
 
 /// Whose land it is, for the player who looks at it.
@@ -31,12 +28,12 @@ pub enum Land {
 }
 
 impl Land {
-    /// On the map and in its legend.
-    fn color(self) -> Color32 {
+    /// On the map and in its legend. Open land looks as it is.
+    pub fn color(self) -> Color32 {
         match self {
-            Self::Own => Color32::from_rgb(0xf4, 0xc4, 0x5c),
+            Self::Own => Color32::from_rgb(0xff, 0xc8, 0x4a),
             Self::Other => Color32::from_rgb(0xa8, 0x50, 0x3c),
-            Self::Open => Color32::from_rgb(0xf4, 0xe6, 0xcb),
+            Self::Open => PAPER,
         }
     }
 }
@@ -44,34 +41,14 @@ impl Land {
 /// Every plot that belongs to someone, counted in plots, with a number for each owner.
 pub type Owners = HashMap<IVec2, (u32, Land)>;
 
-/// How many plots the map shows along each side.
-const ACROSS: i32 = 7;
-const SIZE: i32 = PLOT_SIZE as i32;
-/// How many plots to draw on the map in one frame. The others follow.
-const TILES: usize = 4;
-
 /// Sizes in points.
-const LARGEST_MAP: f32 = 364.0;
-const HEADER: f32 = 36.0;
-const LEGEND: f32 = 32.0;
+const LARGEST_MAP: f32 = 470.0;
 const CHOSEN: f32 = 48.0;
-const REFUSAL: f32 = 30.0;
+const LEGEND_LINE: f32 = 25.0;
+const GAP: f32 = 9.0;
 
+/// What the player does on the large map.
 pub struct LandPage {
-    /// The plot in the upper left corner of the map.
-    corner: IVec2,
-    /// Where the player is, and where they look.
-    player: (Vec3, f32),
-    /// Only of land that is here.
-    owners: Owners,
-    /// The plots of the map that are here, and the number of their last change when they were
-    /// drawn.
-    drawn: HashMap<IVec2, Option<u64>>,
-    /// Pictures of plots that are not on the map yet.
-    tiles: Vec<(IVec2, ColorImage)>,
-    map: Option<TextureHandle>,
-    /// The color of each block number on the map. `None` for what is not shown.
-    colors: HashMap<u16, Option<Color>>,
     chosen: IVec2,
     /// The owner of the chosen plot.
     owner: Option<String>,
@@ -89,62 +66,24 @@ fn plot_at(position: Vec3) -> IVec2 {
     (position.xz() / PLOT_SIZE as f32).floor().as_ivec2()
 }
 
-/// How each block looks from far above.
-fn map_colors(catalog: &Catalog, numbers: &ItemNumbers) -> HashMap<u16, Option<Color>> {
-    let color = |id: &str| {
-        let look = catalog.item(id)?.block.as_ref()?.look.as_ref();
-        let look = colored_look(look, id);
-        (look.pattern != Some(Pattern::Plant)).then(|| look.colors[0])
-    };
-    numbers
-        .entries()
-        .map(|(number, id)| (number, color(id)))
-        .collect()
-}
-
 impl LandPage {
     /// The plot of the player is chosen.
     pub fn new(game: &Game) -> Self {
-        let mut page = Self::at(game.place(), map_colors(&game.catalog, &game.numbers));
+        let mut page = Self::sample(plot_at(game.place().0), None, None);
         page.show(game, Instant::now());
         page
     }
 
-    fn at(player: (Vec3, f32), colors: HashMap<u16, Option<Color>>) -> Self {
-        let plot = plot_at(player.0);
+    /// For pictures, with an owner that is made up.
+    pub fn sample(chosen: IVec2, owner: Option<&str>, refusal: Option<&'static str>) -> Self {
         Self {
-            corner: plot - ACROSS / 2,
-            player,
-            owners: Owners::new(),
-            drawn: HashMap::new(),
-            tiles: Vec::new(),
-            map: None,
-            colors,
-            chosen: plot,
-            owner: None,
+            chosen,
+            owner: owner.map(str::to_owned),
             asks: false,
             choice: None,
-            refusal: None,
+            refusal: refusal.map(|text| (text, 1.0)),
             went_on: false,
         }
-    }
-
-    /// For pictures, with land that is made up.
-    pub fn sample(
-        player: (Vec3, f32),
-        world: (&Terrain, &Catalog, &ItemNumbers),
-        owners: &Owners,
-        chosen: IVec2,
-        owner: Option<&str>,
-        refusal: Option<&'static str>,
-    ) -> Self {
-        let (terrain, catalog, numbers) = world;
-        let mut page = Self::at(player, map_colors(catalog, numbers));
-        page.show_land(terrain, owners, usize::MAX);
-        page.chosen = chosen;
-        page.owner = owner.map(str::to_owned);
-        page.refusal = refusal.map(|text| (text, 1.0));
-        page
     }
 
     /// Shows what is there now.
@@ -157,16 +96,7 @@ impl LandPage {
     }
 
     fn show(&mut self, game: &Game, now: Instant) {
-        self.player = game.place();
-        let corner = plot_at(self.player.0) - ACROSS / 2;
-        if corner != self.corner {
-            self.corner = corner;
-            self.drawn.clear();
-            self.tiles.clear();
-            self.map = None;
-        }
-        self.show_land(&game.terrain, game.owners(), TILES);
-        self.asks &= self.land(self.chosen) == Land::Own;
+        self.asks &= game.owners().get(&self.chosen).map(|(_, land)| *land) == Some(Land::Own);
         self.owner = game.owner_name(self.chosen).map(str::to_owned);
         self.refusal = (game.refused_land)
             .filter(|(plot, ..)| plot_place(*plot) == self.chosen)
@@ -184,265 +114,120 @@ impl LandPage {
         (self.refusal, self.went_on) = (None, true);
     }
 
-    fn plots(&self) -> impl Iterator<Item = IVec2> + use<> {
-        let corner = self.corner;
-        (0..ACROSS * ACROSS).map(move |index| corner + IVec2::new(index % ACROSS, index / ACROSS))
-    }
-
-    /// Draws at most `limit` plots that are new or changed, the nearest first.
-    fn show_land(&mut self, terrain: &Terrain, owners: &Owners, limit: usize) {
-        let is_here = |plot: &IVec2| terrain.last_change(*plot).is_some();
-        let here = plot_at(self.player.0);
-        let mut plots: Vec<_> = self.plots().collect();
-        plots.sort_by_key(|plot| plot.distance_squared(here));
-        self.owners = (plots.iter().filter(|plot| is_here(plot)))
-            .filter_map(|plot| Some((*plot, *owners.get(plot)?)))
-            .collect();
-        let outdated = (plots.into_iter())
-            .map(|plot| (plot, terrain.last_change(plot)))
-            .filter(|(plot, change)| self.drawn.get(plot) != Some(change));
-        for (plot, change) in outdated.take(limit).collect::<Vec<_>>() {
-            self.tiles.push((plot, self.tile(terrain, plot)));
-            self.drawn.insert(plot, change);
-        }
-    }
-
-    /// One pixel for each block, with light and shade at steps. The light comes from the north.
-    fn tile(&self, terrain: &Terrain, plot: IVec2) -> ColorImage {
-        let top = |place: IVec2| {
-            (terrain.blocks_below_sky(place)).find_map(|(y, block)| {
-                let color = self.colors.get(&BlockState::of(block).number)?;
-                color.map(|color| (y, color))
-            })
-        };
-        let pixels = (0..SIZE).flat_map(|x| {
-            let mut north = top(plot * SIZE + IVec2::new(x, -1));
-            (0..SIZE).map(move |z| {
-                let here = top(plot * SIZE + IVec2::new(x, z));
-                let step = here
-                    .zip(north)
-                    .map_or(0, |((here, _), (north, _))| here - north);
-                north = here;
-                let Some((_, Color(color))) = here else {
-                    // Stripes where the land is not known.
-                    let is_dark = (x + z).rem_euclid(8) < 2;
-                    return if is_dark { UNKNOWN } else { WORN };
-                };
-                let light = match step.signum() {
-                    -1 => 0.84,
-                    1 => 1.1,
-                    _ => 1.0,
-                };
-                let [r, g, b] = color.map(|part| (f32::from(part) * light).min(255.0) as u8);
-                Color32::from_rgb(r, g, b)
-            })
-        });
-        // They are in columns, and a picture has rows.
-        let columns: Vec<_> = pixels.collect();
-        let size = SIZE as usize;
-        let rows = (0..size * size).map(|index| columns[index % size * size + index / size]);
-        ColorImage::new([size; 2], rows.collect())
-    }
-
     /// What the player chose since the last time.
     pub fn take_choice(&mut self) -> Option<LandUse> {
         self.choice.take()
     }
-
-    fn land(&self, plot: IVec2) -> Land {
-        self.owners.get(&plot).map_or(Land::Open, |(_, land)| *land)
-    }
 }
 
-const UNKNOWN: Color32 = Color32::from_rgb(222, 203, 170);
-
-pub fn draw(ui: &mut Ui, screen: Rect, page: &mut LandPage) {
-    let around = if screen.size().min_elem() < 480.0 {
+/// The large map in the corner, and below it the chosen plot and what the colors and marks mean.
+pub fn draw(ui: &mut Ui, screen: Rect, page: &mut LandPage, map: &mut Map) {
+    let room = screen.shrink(if screen.size().min_elem() < 480.0 {
         10.0
     } else {
-        18.0
-    };
-    let margin = vec2(18.0, 12.0);
-    let room = screen.size() - 2.0 * (Vec2::splat(around) + margin);
-    let below = LEGEND + CHOSEN + REFUSAL;
-    let side = LARGEST_MAP.min(room.x).min(room.y - HEADER - below);
-    // Room for the words, also if the window is so low that the map is small.
-    let size = vec2(side.max(room.x.min(300.0)), HEADER + side + below) + 2.0 * margin;
-    let sheet = Align2::RIGHT_CENTER.align_size_within_rect(size, screen.shrink(around));
-    let inner = draw_sheet(ui, sheet, margin);
+        16.0
+    });
+    let wide = LARGEST_MAP.min(room.width());
+    let legend = legend(ui.painter(), map, wide - 24.0);
+    let legend_height = legend.len() as f32 * LEGEND_LINE + 8.0;
+    let below = CHOSEN + legend_height + 2.0 * GAP + 4.0;
+    let side = wide.min(room.height() - below);
+    let place = Align2::RIGHT_TOP.align_size_within_rect(vec2(wide, side), room);
+    let place = Align2::CENTER_CENTER.align_size_within_rect(Vec2::splat(side), place);
 
-    let title = inner.left_top() + vec2(0.0, 14.0);
-    write(ui.painter(), title, "Land", strong(22.0), inner.width());
-    let map =
-        Align2::CENTER_TOP.anchor_size(inner.center_top() + vec2(0.0, HEADER), Vec2::splat(side));
-    draw_map(ui, map, page);
-    let rows = inner.with_min_y(map.bottom());
-    draw_legend(ui.painter(), rows.with_max_y(rows.top() + LEGEND));
-    let row = rows.with_min_y(rows.top() + LEGEND);
-    draw_chosen(ui, row.with_max_y(row.top() + CHOSEN), page);
+    let response = ui.interact(place, Id::unique("map"), Sense::click());
+    let plot = |at: Option<_>| at.and_then(|at| map.plot_at(place, at));
+    if plot(response.hover_pos()).is_some() {
+        ui.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if response.clicked()
+        && let Some(plot) = plot(response.interact_pointer_pos())
+        && plot != page.chosen
+    {
+        (page.chosen, page.asks) = (plot, false);
+        // Its name follows from the game.
+        page.owner = None;
+        page.go_on();
+    }
+    map.draw(ui.painter(), place, Some(page.chosen));
+
+    let left = pos2(room.right() - wide, place.bottom() + GAP);
+    let row = Rect::from_min_size(left, vec2(wide, CHOSEN));
+    draw_chosen(ui, row, page, map.land(page.chosen));
+    let row = Rect::from_min_size(
+        row.left_bottom() + vec2(0.0, GAP),
+        vec2(wide, legend_height),
+    );
     if let Some((text, strength)) = page.refusal {
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(strength);
-        let at = pos2(inner.left() + 2.0, inner.bottom() - REFUSAL / 2.0 + 3.0);
-        write(
-            &painter,
-            at,
-            text,
-            strong(15.0).colored(MISSING),
-            inner.width(),
-        );
+        let row = row.with_max_y(row.top() + LEGEND_LINE + 8.0);
+        paper(&painter, row, 12.0, PAPER, 1.8, 24);
+        let at = row.left_center() + vec2(14.0, 0.0);
+        let style = strong(15.0).colored(MISSING);
+        write(&painter, at, text, style, wide - 28.0);
+    } else {
+        draw_legend(ui.painter(), row, &legend, map);
     }
 }
 
-fn draw_map(ui: &mut Ui, map: Rect, page: &mut LandPage) {
-    let context = ui.ctx().clone();
-    let texture = page.map.get_or_insert_with(|| {
-        let empty = ColorImage::filled([(ACROSS * SIZE) as usize; 2], WORN);
-        context.load_texture("land", empty, TextureOptions::NEAREST)
-    });
-    for (plot, tile) in page.tiles.drain(..) {
-        let at = (plot - page.corner) * SIZE;
-        texture.set_partial(
-            [at.x as usize, at.y as usize],
-            tile,
-            TextureOptions::NEAREST,
-        );
-    }
-    let texture = texture.id();
+/// What the legend explains.
+enum Entry {
+    Land(Land),
+    /// A deposit, by its place in [`Map::kinds`].
+    Deposit(usize),
+}
 
-    let response = (ui.interact(map, Id::unique("map"), Sense::click()))
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let plot_size = map.width() / ACROSS as f32;
-    if let (true, Some(at)) = (response.clicked(), response.interact_pointer_pos()) {
-        let away = ((at - map.min) / plot_size).floor();
-        let plot = page.corner + IVec2::new(away.x as i32, away.y as i32);
-        // Land that is not here cannot be claimed, and nobody should learn whose it is.
-        if page.drawn.get(&plot).is_some_and(Option::is_some) && plot != page.chosen {
-            (page.chosen, page.asks) = (plot, false);
-            page.go_on();
-        }
-    }
+const SWATCH: f32 = 18.0;
 
-    let painter = ui.painter().with_clip_rect(map.expand(4.0));
-    let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-    painter.image(texture, map, whole, Color32::WHITE);
-    let place = |plot: IVec2| {
-        let away = plot - page.corner;
-        let corner = map.min + vec2(away.x as f32, away.y as f32) * plot_size;
-        Rect::from_min_size(corner, Vec2::splat(plot_size))
-    };
-    // Light on dark, so that the lines are clear on every kind of ground.
-    let lines = [
-        Stroke::new(2.6, INK.gamma_multiply(0.45)),
-        Stroke::new(1.3, Land::Open.color()),
-    ];
-    for stroke in lines {
-        for line in 1..ACROSS {
-            let away = line as f32 * plot_size;
-            painter.vline(map.left() + away, map.y_range(), stroke);
-            painter.hline(map.x_range(), map.top() + away, stroke);
+/// The entries of the legend in lines that fit, and how far from the left each starts.
+fn legend(painter: &Painter, map: &Map, room: f32) -> Vec<Vec<(Entry, String, f32)>> {
+    let lands = [(Land::Own, "Yours"), (Land::Other, "Someone else's")];
+    let lands = lands.map(|(land, text)| (Entry::Land(land), text.to_owned()));
+    let kinds = map.kinds().into_iter().enumerate();
+    let kinds = kinds.map(|(index, mark)| (Entry::Deposit(index), mark.name.clone()));
+    let mut lines = vec![Vec::new()];
+    let mut end = 0.0;
+    for (entry, text) in lands.into_iter().chain(kinds) {
+        let wide = SWATCH + 6.0 + width(painter, &text, plain(14.0));
+        if end + wide > room && end > 0.0 {
+            lines.push(Vec::new());
+            end = 0.0;
         }
+        let line = lines.last_mut().expect("it starts with one");
+        line.push((entry, text, end));
+        end += wide + 16.0;
     }
-    for plot in page.plots() {
-        let Some((owner, land)) = page.owners.get(&plot) else {
-            continue;
-        };
-        let (rect, color) = (place(plot), land.color());
-        // The graphics card mixes linear colors.
-        let tint = Color32::from(Rgba::from(color) * 0.6);
-        painter.rect_filled(rect, 0.0, tint);
-        let inside = rect.shrink(2.0);
-        let corners = [
-            inside.left_top(),
-            inside.right_top(),
-            inside.right_bottom(),
-            inside.left_bottom(),
-        ];
-        let sides = [IVec2::NEG_Y, IVec2::X, IVec2::Y, IVec2::NEG_X];
-        for (index, out) in sides.into_iter().enumerate() {
-            let next = page.owners.get(&(plot + out));
-            if next.is_none_or(|(next, _)| next != owner) {
-                let ends = [corners[index], corners[(index + 1) % 4]];
-                painter.line_segment(ends, Stroke::new(4.0, color));
+    lines
+}
+
+/// Says what the colors and marks mean.
+fn draw_legend(painter: &Painter, row: Rect, lines: &[Vec<(Entry, String, f32)>], map: &Map) {
+    paper(painter, row, 12.0, PAPER, 1.8, 24);
+    let kinds: Vec<&Mark> = map.kinds();
+    for (number, line) in lines.iter().enumerate() {
+        let y = row.top() + 4.0 + (number as f32 + 0.5) * LEGEND_LINE;
+        for (entry, text, start) in line {
+            let at = pos2(row.left() + 12.0 + start, y);
+            match entry {
+                Entry::Land(land) => {
+                    let swatch = Align2::LEFT_CENTER.anchor_size(at, vec2(SWATCH, 10.0));
+                    let line = Stroke::new(1.4, INK);
+                    painter.rect(swatch, 4.0, land.color(), line, StrokeKind::Middle);
+                }
+                Entry::Deposit(index) => {
+                    kinds[*index].draw(painter, at + vec2(SWATCH / 2.0, 0.0), 1.0);
+                }
             }
+            let at = at + vec2(SWATCH + 6.0, 0.0);
+            write(painter, at, text, plain(14.0), f32::INFINITY);
         }
-    }
-    let chosen = place(page.chosen);
-    for (width, color) in [(5.6, INK), (2.6, PAPER)] {
-        painter.rect_stroke(chosen, 4.0, Stroke::new(width, color), StrokeKind::Middle);
-    }
-    let (position, yaw) = page.player;
-    let away = position.xz() / PLOT_SIZE as f32 - page.corner.as_vec2();
-    draw_arrow(
-        &painter,
-        map.min + vec2(away.x, away.y) * plot_size,
-        yaw,
-        plot_size / 52.0,
-    );
-
-    let painter = ui.painter();
-    painter.rect_stroke(map, 3.0, Stroke::new(2.4, INK), StrokeKind::Middle);
-    let north = pos2(map.right() - 26.0, map.top() - 14.0);
-    let needle = [vec2(0.0, -8.0), vec2(5.0, 6.0), vec2(-5.0, 6.0)].map(|to| north + to);
-    painter.add(Shape::convex_polygon(needle.to_vec(), INK, Stroke::NONE));
-    write(painter, north + vec2(10.0, 0.0), "N", strong(15.0), 20.0);
-}
-
-/// Shows where the player is and looks, small enough to see where in a plot that is. `yaw` 0 is
-/// north, which is up.
-fn draw_arrow(painter: &Painter, at: Pos2, yaw: f32, scale: f32) {
-    let (sin, cos) = yaw.sin_cos();
-    let scale = scale.max(0.6);
-    let turned = |x: f32, y: f32| at + scale * vec2(x * cos - y * sin, x * sin + y * cos);
-    let [tip, right, back, left] =
-        [(0.0, -11.0), (7.5, 8.0), (0.0, 4.0), (-7.5, 8.0)].map(|(x, y)| turned(x, y));
-    let outline = Shape::closed_line(vec![tip, right, back, left], Stroke::new(4.5 * scale, INK));
-    painter.add(outline);
-    for side in [[tip, right, back], [tip, back, left]] {
-        painter.add(Shape::convex_polygon(
-            side.to_vec(),
-            PAPER,
-            Stroke::new(0.5, PAPER),
-        ));
-    }
-}
-
-/// Says what the colors mean.
-fn draw_legend(painter: &Painter, row: Rect) {
-    const SWATCH: f32 = 18.0;
-    let entries = [
-        (Land::Own, "Yours"),
-        (Land::Other, "Someone else's"),
-        (Land::Open, "Open"),
-    ];
-    let style = plain(14.0);
-    let widths = entries.map(|(_, text)| SWATCH + 6.0 + width(painter, text, style));
-    let space = ((row.width() - widths.iter().sum::<f32>()) / 2.0).clamp(4.0, 24.0);
-    let mut at = row.left_center();
-    for ((land, text), wide) in entries.into_iter().zip(widths) {
-        let swatch = Align2::LEFT_CENTER.anchor_size(at, vec2(SWATCH, 9.0));
-        painter.rect(
-            swatch,
-            4.0,
-            land.color(),
-            Stroke::new(1.4, INK),
-            StrokeKind::Middle,
-        );
-        write(
-            painter,
-            at + vec2(SWATCH + 6.0, 0.0),
-            text,
-            style,
-            f32::INFINITY,
-        );
-        at.x += wide + space;
     }
 }
 
 /// The chosen plot, its owner, and what can be done with it.
-fn draw_chosen(ui: &mut Ui, row: Rect, page: &mut LandPage) {
+fn draw_chosen(ui: &mut Ui, row: Rect, page: &mut LandPage, land: Land) {
     let style = strong(15.0);
-    let land = page.land(page.chosen);
     let painter = ui.painter().clone();
     paper(
         &painter,
@@ -562,52 +347,26 @@ pub fn draw_sign(painter: &Painter, screen: Rect, text: &str, strength: f32) {
 pub mod tests {
     use std::time::Duration;
 
-    use game_core::catalog::ITEMS;
-    use game_core::chunk::Chunk;
-    use game_core::movement::Spaces;
-    use game_core::position::BlockPos;
-    use game_draw::{Camera, looks};
+    use egui::Shape;
 
     use super::*;
+    use crate::map::tests::{HERE, Sample, point};
     use crate::menu::tests::Page;
     use crate::page;
 
-    /// A flat world of one kind of block, 32 high. The plots are counted from the one in the middle.
-    fn world(missing: &[(i32, i32)]) -> (Terrain, Catalog, ItemNumbers) {
-        let catalog = Catalog::parse(&ITEMS).unwrap();
-        let mut numbers = ItemNumbers::default();
-        numbers.extend(&catalog).unwrap();
-        let (looks, _) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
-        let mut terrain = Terrain::new(looks, 256.0);
-        let ground = numbers.number("dirt").unwrap();
-        let range = || -ACROSS..=ACROSS;
-        for (x, z) in range().flat_map(|x| range().map(move |z| (x, z))) {
-            if !missing.contains(&(x, z)) {
-                let chunks = [ground, 0, 0, 0].map(Chunk::filled);
-                terrain.insert(HERE + IVec2::new(x, z), chunks.to_vec());
-            }
-        }
-        (terrain, catalog, numbers)
-    }
-
-    /// Where the player is: in the middle of a plot.
-    fn player() -> (Vec3, f32) {
-        let middle = (HERE.as_vec2() + 0.5) * PLOT_SIZE as f32;
-        (Vec3::new(middle.x, 33.0, middle.y), 0.4)
-    }
+    const YAW: f32 = 0.4;
 
     fn page(owners: &[(i32, i32, u32)], missing: &[(i32, i32)]) -> Page {
-        let (terrain, catalog, numbers) = world(missing);
-        let owners = owners.iter().map(|&(x, z, owner)| {
-            let land = if owner == 0 { Land::Own } else { Land::Other };
-            (HERE + IVec2::new(x, z), (owner, land))
-        });
-        let world = (&terrain, &catalog, &numbers);
-        let sample = LandPage::sample(player(), world, &owners.collect(), HERE, None, None);
-        Page::of(page::Page::Land(Box::new(sample)))
+        turned_page(YAW, owners, missing)
     }
 
-    const HERE: IVec2 = IVec2::new(20, 30);
+    fn turned_page(yaw: f32, owners: &[(i32, i32, u32)], missing: &[(i32, i32)]) -> Page {
+        let sample = LandPage::sample(HERE, None, None);
+        Page {
+            map: Sample::new(yaw, owners, missing).map,
+            ..Page::of(page::Page::Land(Box::new(sample)))
+        }
+    }
 
     fn land(page: &mut Page) -> &mut LandPage {
         match &mut page.page {
@@ -616,19 +375,17 @@ pub mod tests {
         }
     }
 
-    /// Clicks a plot of the map, counted from the one of the player.
-    pub fn click_plot(page: &mut Page, x: i32, z: i32) {
-        let texts = page.texts();
-        let find = |text: &str| texts.iter().find(|(shown, _)| shown == text).unwrap().1;
-        // The map is between the title and the legend, and as wide as it is high.
-        let (top, bottom) = (
-            find("Land").center().y + 22.0,
-            find("Yours").center().y - 16.0,
-        );
-        let north = find("N").left();
-        let center = pos2(north + 16.0 - (bottom - top) / 2.0, (top + bottom) / 2.0);
-        let plot = (bottom - top) / ACROSS as f32;
-        page.click_at(center + vec2(x as f32, z as f32) * plot);
+    /// Clicks so many blocks from the player.
+    fn click_place(page: &mut Page, yaw: f32, x: f32, z: f32) {
+        let shapes = page.shapes(Vec::new()).into_iter();
+        let shapes: Vec<Shape> = shapes.map(|clipped| clipped.shape).collect();
+        page.click_at(point(&shapes, yaw, glam::vec2(x, z)));
+    }
+
+    /// Clicks a plot of the map, counted from the one of the player, who looks this way.
+    pub fn click_plot(page: &mut Page, yaw: f32, x: i32, z: i32) {
+        let [x, z] = [x, z].map(|plots| (plots * PLOT_SIZE as i32) as f32);
+        click_place(page, yaw, x, z);
     }
 
     fn plot(x: i32, z: i32) -> PlotPos {
@@ -647,16 +404,16 @@ pub mod tests {
         // Only once.
         assert_eq!(land(&mut page).take_choice(), None);
 
-        click_plot(&mut page, -3, 2);
+        click_plot(&mut page, YAW, -2, 1);
         page.click("Claim");
         assert_eq!(
             land(&mut page).take_choice(),
-            Some(LandUse::Claim(plot(-3, 2)))
+            Some(LandUse::Claim(plot(-2, 1)))
         );
 
         // Nothing can be done with the land of someone else.
+        click_plot(&mut page, YAW, 0, -2);
         land(&mut page).owner = Some("Ben".to_owned());
-        click_plot(&mut page, 0, -2);
         assert!(page.has("Land of Ben"));
         assert!(!page.has("Claim") && !page.has("Give up"));
     }
@@ -676,7 +433,7 @@ pub mod tests {
 
         // The question is about one plot.
         page.click("Give up");
-        click_plot(&mut page, 1, 0);
+        click_plot(&mut page, YAW, 1, 0);
         assert!(page.has("Your land"));
         page.click("Give up");
         assert_eq!(land(&mut page).take_choice(), None);
@@ -689,95 +446,39 @@ pub mod tests {
     }
 
     #[test]
-    fn land_that_is_not_here_tells_nothing() {
-        let mut page = page(&[(2, 1, 7)], &[(2, 1)]);
-        let there = HERE + IVec2::new(2, 1);
-        let is_striped = |(plot, tile): &(IVec2, ColorImage)| {
-            let mut pixels = tile.pixels().iter();
-            (pixels.all(|pixel| [UNKNOWN, WORN].contains(pixel))).then_some(*plot)
-        };
-        let tiles = &land(&mut page).tiles;
-        assert_eq!(tiles.len(), (ACROSS * ACROSS) as usize);
-        assert_eq!(
-            tiles.iter().filter_map(is_striped).collect::<Vec<_>>(),
-            [there]
-        );
-        assert_eq!(land(&mut page).land(there), Land::Open);
-        click_plot(&mut page, 2, 1);
+    fn a_click_finds_the_plot_whichever_way_the_player_looks() {
+        for yaw in [0.0, 0.4, 1.6, 3.0, 4.5, -1.2] {
+            let mut page = turned_page(yaw, &[], &[]);
+            for (x, z) in [(2, 0), (0, -2), (-1, 2), (-2, -1), (1, 1)] {
+                click_plot(&mut page, yaw, x, z);
+                assert_eq!(land(&mut page).chosen, HERE + IVec2::new(x, z), "{yaw}");
+                // Near a corner of the plot, from its middle.
+                let near = |plots: i32| plots as f32 * 32.0 - 14.0;
+                click_place(&mut page, yaw, near(x + 1), near(z));
+                assert_eq!(land(&mut page).chosen, HERE + IVec2::new(x + 1, z), "{yaw}");
+            }
+        }
+    }
+
+    #[test]
+    fn land_that_is_not_explored_or_not_here_is_not_chosen() {
+        let mut page = page(&[(2, 1, 7), (3, 2, 7)], &[(2, 1)]);
+        click_plot(&mut page, YAW, 2, 1);
         assert_eq!(land(&mut page).chosen, HERE);
-    }
-
-    #[test]
-    fn the_map_shows_each_block_at_its_place_and_follows_changes() {
-        let (mut terrain, catalog, numbers) = world(&[]);
-        let owners = Owners::new();
-        let mut page = LandPage::at(player(), map_colors(&catalog, &numbers));
-        page.show_land(&terrain, &owners, usize::MAX);
-        let (_, flat) = page.tiles.pop().unwrap();
-        page.tiles.clear();
-
-        let there = HERE + IVec2::new(2, -1);
-        let other = numbers.number("bedrock").unwrap();
-        // The block and its shade, which is south of it.
-        let mut expected = Vec::new();
-        for (x, z) in [(3, 1), (25, 6)] {
-            let corner = there * SIZE;
-            let pos = BlockPos::new(corner.x + x, 32, corner.y + z).unwrap();
-            terrain.set_block(pos, other);
-            expected.extend([(x, z), (x, z + 1)]);
-
-            page.show_land(&terrain, &owners, usize::MAX);
-            let (plot, tile) = page.tiles.pop().unwrap();
-            assert_eq!(plot, there);
-            assert!(page.tiles.is_empty(), "the others are the same");
-            let pixels = tile.pixels().iter().zip(flat.pixels());
-            let changed = (0..).zip(pixels).filter(|(_, (new, old))| new != old);
-            let places: Vec<_> = changed
-                .map(|(index, _)| (index % SIZE, index / SIZE))
-                .collect();
-            assert_eq!(places, expected);
-        }
-    }
-
-    #[test]
-    fn the_arrow_points_where_the_player_looks() {
-        for yaw in [0.0, 0.4, 1.6, 3.0, -1.2] {
-            let mut page = page(&[], &[]);
-            land(&mut page).player.1 = yaw;
-            let screen = Rect::from_min_size(Pos2::ZERO, page.size);
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
-            let mut output = (page.context).run_ui(input, |ui| page.page.draw(ui, screen));
-            output.textures_delta.clear();
-            // Of all lines that close, only the one of the arrow has four corners.
-            let arrows = output.shapes.into_iter().filter_map(|clipped| {
-                let Shape::Path(path) = clipped.shape else {
-                    return None;
-                };
-                let is_line = path.closed && path.fill == Color32::TRANSPARENT;
-                <[Pos2; 4]>::try_from(path.points).ok().filter(|_| is_line)
-            });
-            let [corners] = arrows.collect::<Vec<_>>().try_into().unwrap();
-            let middle = corners
-                .iter()
-                .fold(Vec2::ZERO, |sum, at| sum + at.to_vec2())
-                / 4.0;
-            // The tip is the farthest from the others.
-            let away = corners.map(|at| at.to_vec2() - middle);
-            let tip = (away.into_iter())
-                .max_by(|one, other| one.length().total_cmp(&other.length()))
-                .unwrap()
-                .normalized();
-            let ahead = Camera::new(Vec3::ZERO, yaw, 0.0).direction();
-            assert!(tip.dot(vec2(ahead.x, ahead.z)) > 0.99, "{yaw}: {tip:?}");
-        }
+        // On the map, and not explored.
+        click_place(&mut page, YAW, 0.0, -115.0);
+        assert_eq!(land(&mut page).chosen, HERE);
+        // Beside the map.
+        click_place(&mut page, YAW, 0.0, -140.0);
+        assert_eq!(land(&mut page).chosen, HERE);
+        click_place(&mut page, YAW, 0.0, -90.0);
+        assert_eq!(land(&mut page).chosen, HERE + IVec2::new(0, -3));
     }
 
     #[test]
     fn the_page_fits_in_all_windows() {
-        for asks in [false, true] {
+        let refusal = (reason(game_proto::Refusal::PlotApart), 1.0);
+        for (asks, refusal) in [(false, None), (true, None), (false, Some(refusal))] {
             for (width, height) in [
                 (1280.0, 720.0),
                 (2560.0, 1440.0),
@@ -789,7 +490,7 @@ pub mod tests {
                 let mut page = page(&[(0, 0, 0)], &[]);
                 page.size = vec2(width, height);
                 land(&mut page).asks = asks;
-                land(&mut page).refusal = Some((reason(game_proto::Refusal::PlotApart), 1.0));
+                land(&mut page).refusal = refusal;
                 page.assert_nothing_overlaps();
             }
         }

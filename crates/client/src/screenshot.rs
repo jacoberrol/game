@@ -22,7 +22,7 @@ use game_draw::{
 };
 use game_proto::Refusal;
 use game_server::{ItemFiles, built_in_items};
-use glam::{IVec2, IVec3, Vec3, Vec3Swizzles, Vec4};
+use glam::{IVec2, IVec3, Vec2, Vec3, Vec3Swizzles, Vec4, vec2};
 use serde::Deserialize;
 
 use crate::app_icon;
@@ -32,6 +32,7 @@ use crate::hud::{self, Hud};
 use crate::icons::Icons;
 use crate::inventory::InventoryPage;
 use crate::land::{Land, LandPage, Owners};
+use crate::map::Map;
 use crate::menu::Menu;
 use crate::notices::Notices;
 use crate::overlay::{self, Contents, Name};
@@ -212,7 +213,10 @@ pub struct Options {
     #[arg(long, value_name = "PIXELS", requires = "screenshot", default_value_t = 1.0,
         value_parser = parse_scale)]
     scale: f32,
-    /// Show the page for land with made-up owners, where the chosen plot is this many plots from the start
+    /// Show the small map, with made-up owners and players
+    #[arg(long, requires = "screenshot")]
+    map: bool,
+    /// Show the large map in the same way, where the chosen plot is this many plots from the camera
     #[arg(
         long,
         value_name = "X,Z",
@@ -236,7 +240,7 @@ pub struct Options {
     motion: Option<Motion>,
 }
 
-/// Made-up land: how many plots from the start, and whose.
+/// Made-up land: how many plots from the one of the camera, and whose.
 const SAMPLE_LAND: [(IVec2, &str, Land); 6] = [
     (IVec2::new(1, 0), "Oliver", Land::Other),
     (IVec2::new(2, 0), "Player", Land::Own),
@@ -528,6 +532,7 @@ struct Studio {
     name: Option<&'static str>,
     hud: Option<Hud>,
     page: Option<Page>,
+    map: Map,
     /// Whose land the player just walked onto.
     sign: Option<String>,
     /// What the pointer does in the next picture.
@@ -645,9 +650,10 @@ impl Studio {
         let mut overlay = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
         let (mut hud, mut page) = (None, None);
         let mut sign = None;
-        if options.land.is_some() || options.entered {
+        let mut map = Map::new(None);
+        if options.map || options.land.is_some() || options.entered {
             let plot_of = |at: Vec3| (at.xz() / PLOT_SIZE as f32).floor().as_ivec2();
-            let start = plot_of(spawn);
+            let start = plot_of(camera.position);
             let owner = |plot: IVec2| {
                 let found = SAMPLE_LAND.iter().find(|(away, ..)| start + *away == plot);
                 found.map(|(_, owner, _)| *owner)
@@ -658,6 +664,17 @@ impl Studio {
                 (start + away, (number, land))
             });
             let sample = Owners::from(sample);
+            if options.map || options.land.is_some() {
+                map.start(&catalog, &numbers);
+                let here = camera.position.xz();
+                // The player came from the southwest.
+                for away in [vec2(-60.0, 90.0), vec2(-20.0, 40.0), Vec2::ZERO] {
+                    map.explore(here + away, Instant::now());
+                }
+                let others = [(30.0, 45.0), (-70.0, 12.0), (190.0, -160.0)];
+                let others = others.map(|(x, z)| here + vec2(x, z));
+                map.show(&terrain, &sample, camera.yaw, others.into(), usize::MAX);
+            }
             if options.entered {
                 sign = Some(match owner(plot_of(camera.position)) {
                     Some(owner) => format!("Land of {owner}"),
@@ -667,9 +684,6 @@ impl Studio {
             if let Some(&[x, z]) = options.land.as_deref() {
                 let chosen = start + IVec2::new(x, z);
                 page = Some(Page::Land(Box::new(LandPage::sample(
-                    (camera.position, camera.yaw),
-                    (&terrain, &catalog, &numbers),
-                    &sample,
                     chosen,
                     owner(chosen),
                     options.full.then(|| hud::reason(Refusal::PlotApart)),
@@ -734,6 +748,7 @@ impl Studio {
             overlay,
             hud,
             page,
+            map,
             events: Vec::new(),
             scale: options.scale,
             paper: Paper::new(&gpu),
@@ -839,6 +854,7 @@ impl Studio {
                 names: &names.collect::<Vec<_>>(),
                 hud: self.hud.as_ref(),
                 page: self.page.as_mut(),
+                map: &mut self.map,
                 sign: self.sign.as_deref().map(|text| (text, 1.0)),
             },
         );

@@ -70,7 +70,14 @@ click Join.
 
 Click the window to play. Look with the mouse, walk with W, A, S and D, and jump with space. Hold the
 left button to dig, and click the right one to place a block. The number keys choose the block. I opens
-the inventory, E the crafting menu, and Escape gives the mouse back. To end the game, close its window.
+the inventory, E the crafting menu, and Escape gives the mouse back. N switches the sound off and on. To
+end the game, close its window.
+
+The round map in the corner shows the land that you have explored, up to 100 blocks around where you
+have been. What is ahead of you is up, and N, E, S and W on its ring are the directions. The bright circles
+in the middle are you, and the blue ones are other players. Those on the edge are farther away. The
+letters in colored circles are deposits. M hides and shows the map. L makes it larger and gives you the
+mouse: click a plot to see whose it is, to claim it or to give it up. L again goes back.
 
 When you play alone, F starts and stops flying: space goes up, and Shift goes down. T goes on to the next
 sunrise, midday, sunset or midnight.

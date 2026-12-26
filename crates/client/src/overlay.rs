@@ -7,6 +7,7 @@ use glam::Vec3;
 
 use crate::hud::{self, Hud};
 use crate::land;
+use crate::map::Map;
 use crate::page::Page;
 use crate::session::Message;
 
@@ -57,6 +58,8 @@ pub struct Contents<'a> {
     pub hud: Option<&'a Hud>,
     /// Shown instead of what is needed for building.
     pub page: Option<&'a mut Page>,
+    /// For the page of land, or in the corner without a page.
+    pub map: &'a mut Map,
     /// Whose land the player just walked onto, and how strongly to show it, from 0 to 1. Only shown
     /// without a page.
     pub sign: Option<(&'a str, f32)>,
@@ -76,10 +79,15 @@ pub fn draw(
         let context = &ui.ctx().clone();
         draw_names(context, contents.camera, contents.names);
         if let Some(page) = &mut contents.page {
-            page.draw(ui, context.content_rect());
-        } else if let Some(hud) = contents.hud {
+            page.draw(ui, context.content_rect(), contents.map);
+        } else {
             let painter = context.layer_painter(egui::LayerId::background());
-            hud::draw(&painter, context.content_rect(), hud);
+            if !contents.map.is_hidden {
+                contents.map.draw_small(&painter, context.content_rect());
+            }
+            if let Some(hud) = contents.hud {
+                hud::draw(&painter, context.content_rect(), hud);
+            }
         }
         if let (None, Some((text, strength))) = (&contents.page, contents.sign) {
             let painter = context.layer_painter(egui::LayerId::background());

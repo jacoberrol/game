@@ -801,6 +801,7 @@ mod tests {
         Pong, Positions, ServerMessage, Welcome, server_message,
     };
     use game_server::{ClockOptions, Config, Logins, WorldFile, built_in_items};
+    use glam::Vec3Swizzles;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -813,6 +814,7 @@ mod tests {
     use crate::icons::Icons;
     use crate::land;
     use crate::login::Store;
+    use crate::map::Map;
     use crate::menu::Menu;
     use crate::menu::tests::Page;
     use crate::notices::Notice;
@@ -2189,6 +2191,7 @@ mod tests {
         camera: Camera,
         controls: Controls,
         page: Option<page::Page>,
+        map: Map,
         /// Whether the page of a storage opened and closed since the last look.
         changes: Vec<Change>,
     }
@@ -2198,13 +2201,17 @@ mod tests {
             let mut session = join(address, name);
             play_until(&mut session, "land", can_walk).await;
             Walk::settle(&mut session).await;
-            let icons = Icons::not_drawn(&session.game.as_ref().unwrap().catalog);
+            let game = session.game.as_ref().unwrap();
+            let icons = Icons::not_drawn(&game.catalog);
+            let mut map = Map::new(None);
+            map.start(&game.catalog, &game.numbers);
             Self {
                 session,
                 icons,
                 camera,
                 controls: Controls::default(),
                 page: None,
+                map,
                 changes: Vec::new(),
             }
         }
@@ -2235,6 +2242,9 @@ mod tests {
                 if change != Change::Nothing {
                     self.changes.push(change);
                 }
+                self.map.explore(game.place().0.xz(), now);
+                let (terrain, owners) = (&game.terrain, game.owners());
+                (self.map).show(terrain, owners, self.camera.yaw, Vec::new(), usize::MAX);
             }
             self.controls.choose(self.page.as_mut());
             let input = self.controls.input(&self.camera);
@@ -2310,29 +2320,34 @@ mod tests {
         let game = front.session.game_mut().unwrap();
         let bar = Bar::default();
         front.page = Some(page::Page::new(PageKeys::Land, game, &front.icons, &bar));
-        // The map is drawn over a few frames.
-        for _ in 0..20 {
-            front.step();
-        }
+        front.step();
         front
     }
 
     /// Uses the page for land as if it was drawn: chooses a plot, counted from the one of the
     /// player, or stays at the last one with 0, and then clicks the buttons.
     fn click(front: &mut Front, x: i32, buttons: &[&str]) {
-        let mut shown = Page::of(front.page.take().unwrap());
-        if x != 0 {
-            land::tests::click_plot(&mut shown, x, 0);
-        }
-        buttons.iter().for_each(|button| shown.click(button));
-        front.page = Some(shown.page);
+        let yaw = front.camera.yaw;
+        with_page(front, |shown| {
+            if x != 0 {
+                land::tests::click_plot(shown, yaw, x, 0);
+            }
+            buttons.iter().for_each(|button| shown.click(button));
+        });
     }
 
     fn shows(front: &mut Front, text: &str) -> bool {
+        with_page(front, |shown| shown.has(text))
+    }
+
+    /// Draws the open page with the map.
+    fn with_page<R>(front: &mut Front, act: impl FnOnce(&mut Page) -> R) -> R {
         let mut shown = Page::of(front.page.take().unwrap());
-        let has = shown.has(text);
+        std::mem::swap(&mut shown.map, &mut front.map);
+        let result = act(&mut shown);
+        std::mem::swap(&mut shown.map, &mut front.map);
         front.page = Some(shown.page);
-        has
+        result
     }
 
     #[tokio::test(flavor = "multi_thread")]

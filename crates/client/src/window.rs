@@ -9,7 +9,7 @@ use game_core::movement::{Flight, Input};
 use game_core::position::BlockPos;
 use game_draw::{Camera, Daylight, Highlight, Material, Scene};
 use game_proto::TurnDoor;
-use glam::Vec3;
+use glam::{Vec3, Vec3Swizzles};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{
@@ -25,6 +25,7 @@ use crate::canvas::{self, Canvas, Frame};
 use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::land::Sign;
+use crate::map::{Map, TILES};
 use crate::noise::Noise;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Change, Page, PageKeys};
@@ -55,10 +56,16 @@ fn is_small(screen: LogicalSize<f64>) -> bool {
 
 /// What the window shows first.
 pub enum First {
-    /// A game, and the file that keeps the bar.
-    Game(Box<Session>, Option<PathBuf>),
+    /// A game, and its files.
+    Game(Box<Session>, Files),
     /// The page to choose a server.
     Page(Box<StartPage>),
+}
+
+/// Files of the client for this player in this world. `None` for what is not kept.
+pub struct Files {
+    pub bar: Option<PathBuf>,
+    pub map: Option<PathBuf>,
 }
 
 /// Opens the window and runs the game until the window is closed. Players can fly only in a
@@ -116,9 +123,9 @@ impl App {
         // Empty until there is a world.
         let scene = Scene::new(&canvas.gpu, canvas.format());
         match first {
-            First::Game(session, bar) => {
+            First::Game(session, files) => {
                 let solo = self.solo.is_some();
-                self.game = Some(GameWindow::new(canvas, scene, *session, solo, bar));
+                self.game = Some(GameWindow::new(canvas, scene, *session, solo, files));
             }
             First::Page(page) => self.start = Some(StartWindow::new(canvas, scene, *page)?),
         }
@@ -130,20 +137,24 @@ impl App {
         if let Some(joined) = self.start.as_mut().and_then(StartWindow::advance)
             && let Some(StartWindow { canvas, scene, .. }) = self.start.take()
         {
-            let (session, materials, bar) = self.enter(joined);
+            let (session, materials, files) = self.enter(joined);
             let solo = self.solo.is_some();
-            let mut game = GameWindow::new(canvas, scene, session, solo, bar);
+            let mut game = GameWindow::new(canvas, scene, session, solo, files);
             game.start_world(&materials);
             self.game = Some(game);
         }
     }
 
     /// Keeps the player's own world, if it is one, until the window closes. Returns the rest: the
-    /// game, the colors of its blocks and the file that keeps the bar.
-    fn enter(&mut self, joined: Joined) -> (Session, Vec<Material>, Option<PathBuf>) {
+    /// game, the colors of its blocks and its files.
+    fn enter(&mut self, joined: Joined) -> (Session, Vec<Material>, Files) {
         self.solo = joined.solo;
-        let bar = bar::path(&joined.world, &joined.name);
-        (joined.session, joined.materials, bar)
+        let path = |folder| bar::path(folder, &joined.world, &joined.name);
+        let files = Files {
+            bar: path("bars"),
+            map: path("maps"),
+        };
+        (joined.session, joined.materials, files)
     }
 
     /// Saves the player's own world.
@@ -173,6 +184,9 @@ impl ApplicationHandler for App {
     /// Runs however the game is closed. After Command-Q on a Mac, it is the last thing that runs,
     /// because `run_app` does not return.
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(game) = &mut self.game {
+            game.map.explored.save();
+        }
         self.close_world();
     }
 
@@ -237,6 +251,7 @@ impl ApplicationHandler for App {
                         KeyUse::Open(keys) => game.open_page(keys),
                         KeyUse::ClosePage => game.close_page(),
                         KeyUse::FreeMouse => game.release_mouse(),
+                        KeyUse::Map => game.map.is_hidden = !game.map.is_hidden,
                         KeyUse::Sound => game.audio.toggle(),
                         KeyUse::Fly => game.controls.toggle_flight(game.solo),
                         KeyUse::SkipTime => {
@@ -288,6 +303,7 @@ struct GameWindow {
     audio: Audio,
     /// While it is open. Then the mouse is free.
     page: Option<Page>,
+    map: Map,
     sign: Sign,
     /// Of the items in the current game, once there is one.
     icons: Option<Icons>,
@@ -297,14 +313,8 @@ struct GameWindow {
 }
 
 impl GameWindow {
-    fn new(
-        canvas: Canvas,
-        scene: Scene,
-        session: Session,
-        solo: bool,
-        bar: Option<PathBuf>,
-    ) -> Self {
-        let (bar_file, bar) = BarFile::open(bar);
+    fn new(canvas: Canvas, scene: Scene, session: Session, solo: bool, files: Files) -> Self {
+        let (bar_file, bar) = BarFile::open(files.bar);
         Self {
             scene,
             session,
@@ -317,6 +327,7 @@ impl GameWindow {
             bar_file,
             audio: Audio::start(),
             page: None,
+            map: Map::new(files.map),
             sign: Sign::default(),
             icons: None,
             draw_at: None,
@@ -330,6 +341,7 @@ impl GameWindow {
         self.scene.start_world(&self.canvas.gpu, materials);
         self.sign = Sign::default();
         if let Some(game) = self.session.game_mut() {
+            self.map.start(&game.catalog, &game.numbers);
             let renderer = &mut self.canvas.egui_renderer;
             let icons = Icons::new(&self.canvas.gpu, &self.scene, renderer, &game.catalog);
             if let Some(old) = self.icons.replace(icons) {
@@ -484,6 +496,17 @@ impl GameWindow {
                 names.extend(Name::above(&player, name, &self.camera, &game.terrain));
                 players.push(player);
             }
+            self.map.explore(self.camera.position.xz(), now);
+            let is_shown = match self.page {
+                None => !self.map.is_hidden,
+                Some(Page::Land(_)) => true,
+                Some(_) => false,
+            };
+            if is_shown {
+                let others = players.iter().map(|player| player.head().xz()).collect();
+                let (terrain, owners) = (&game.terrain, game.owners());
+                (self.map).show(terrain, owners, self.camera.yaw, others, TILES);
+            }
             if let (false, Some(icons)) = (self.page.is_some(), &self.icons) {
                 let eye = self.camera.position.as_dvec3();
                 let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());
@@ -533,6 +556,7 @@ impl GameWindow {
                 names: &names,
                 hud: hud.as_ref(),
                 page: self.page.as_mut(),
+                map: &mut self.map,
                 sign: self.sign.shown(now),
             },
         );
@@ -555,6 +579,8 @@ enum KeyUse {
     Open(PageKeys),
     ClosePage,
     FreeMouse,
+    /// Hides or shows the small map.
+    Map,
     Sound,
     Fly,
     SkipTime,
@@ -572,6 +598,7 @@ fn use_of(key: KeyCode, pressed: bool, open: Option<PageKeys>, captured: bool) -
             _ if !pressed => KeyUse::Nothing,
             (KeyCode::Escape, _) => KeyUse::ClosePage,
             _ if page_of(key) == Some(open) => KeyUse::ClosePage,
+            (KeyCode::KeyM, PageKeys::Land) => KeyUse::ClosePage,
             (_, PageKeys::Inventory) => place_of(key).map_or(KeyUse::Nothing, KeyUse::Choose),
             _ => KeyUse::Nothing,
         };
@@ -580,7 +607,8 @@ fn use_of(key: KeyCode, pressed: bool, open: Option<PageKeys>, captured: bool) -
         // Letting go of the key that closed the page must not free the mouse again.
         _ if !pressed => KeyUse::Move,
         KeyCode::Escape => KeyUse::FreeMouse,
-        KeyCode::KeyM => KeyUse::Sound,
+        KeyCode::KeyM => KeyUse::Map,
+        KeyCode::KeyN => KeyUse::Sound,
         KeyCode::KeyF => KeyUse::Fly,
         KeyCode::KeyT => KeyUse::SkipTime,
         _ => (page_of(key).map(KeyUse::Open))
@@ -873,7 +901,7 @@ mod tests {
     fn keys_do_nothing_else_while_a_page_is_open() {
         use KeyCode::*;
         let all = [
-            Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit0, KeyT, KeyI, KeyL,
+            Escape, KeyE, KeyF, KeyM, KeyW, Space, Digit1, Digit0, KeyT, KeyI, KeyL, KeyN,
         ];
         let uses = |open: Option<PageKeys>, pressed| {
             let use_of = |key| use_of(key, pressed, open, open.is_none());
@@ -898,7 +926,7 @@ mod tests {
             ]
         );
         let land = uses(Some(PageKeys::Land), true);
-        assert_eq!(land, [closes(Escape), closes(KeyL)]);
+        assert_eq!(land, [closes(Escape), closes(KeyM), closes(KeyL)]);
         for open in [
             PageKeys::Typing,
             PageKeys::Inventory,
@@ -910,7 +938,8 @@ mod tests {
 
         let closed = uses(None, true);
         assert_eq!(closed[1], (KeyUse::Open(PageKeys::Other), KeyE));
-        assert_eq!(closed[3], (KeyUse::Sound, KeyM));
+        assert_eq!(closed[3], (KeyUse::Map, KeyM));
+        assert_eq!(closed[11], (KeyUse::Sound, KeyN));
         assert_eq!(closed[7], (KeyUse::Choose(9), Digit0));
         assert_eq!(closed[8], (KeyUse::SkipTime, KeyT));
         assert_eq!(closed[9], (KeyUse::Open(PageKeys::Inventory), KeyI));

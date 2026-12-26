@@ -77,7 +77,7 @@ impl Audio {
     }
 
     pub fn status(&self) -> Option<String> {
-        (!self.on).then(|| "Sound is off: press M".to_owned())
+        (!self.on).then(|| "Sound is off: press N".to_owned())
     }
 
     /// Plays these as heard from the camera.
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(batch.listener.right, camera().right());
 
         audio.toggle();
-        assert!(audio.status().unwrap().contains("press M"));
+        assert!(audio.status().unwrap().contains("press N"));
         play(&audio);
         assert!(batches.try_recv().is_err());
 

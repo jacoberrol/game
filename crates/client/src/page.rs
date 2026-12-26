@@ -17,6 +17,7 @@ use crate::hud::{CHOSEN, WORN, bold_width, paper};
 use crate::icons::Icons;
 use crate::inventory::{self, InventoryPage};
 use crate::land::{self, LandPage};
+use crate::map::Map;
 use crate::menu::{self, Menu};
 use crate::overlay::{INK, PAPER};
 use crate::session::{Game, Hands, StorageUse};
@@ -111,12 +112,13 @@ impl Page {
         }
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, screen: Rect) {
+    /// The page for land is drawn around the map.
+    pub fn draw(&mut self, ui: &mut Ui, screen: Rect, map: &mut Map) {
         match self {
             Self::Crafting(menu) => menu::draw(ui, screen, menu),
             Self::Inventory(page) => inventory::draw(ui, screen, page),
             Self::Storage(page) => storage::draw(ui, screen, page),
-            Self::Land(page) => land::draw(ui, screen, page),
+            Self::Land(page) => land::draw(ui, screen, page, map),
         }
     }
 

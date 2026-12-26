@@ -172,7 +172,7 @@ are worth competing for.
 - The blocks that others dig and place are heard from their direction up to 32 m away, and fade
   with distance. The steps, jumps and landings of others are not heard **(chosen by Jake)**.
 - You hear others break a block, but not each hit before that.
-- M switches the sound off and on.
+- N switches the sound off and on.
 
 ## Crafting
 
@@ -223,9 +223,25 @@ Adding an item or recipe should be a data change, as described in
 - A plot can be given up, for a claim by mistake. What stands there stays, also storages with what is
   in them, and is open to all. The home plot can only be given up last, and the next claim is then the
   new home. Giving up a plot in the middle can leave land in two parts.
-- A map around the player shows whose land is where, and that is where plots are claimed and given up.
+- Plots are claimed and given up on the [map](#map), which shows whose land is where.
   Walking onto land of another owner shows the name for a moment.
 - The numbers are in `data/plots.toml`.
+
+### Map
+
+- While playing, a small round map is in the upper right corner. It updates by itself, and where the
+  player looks is always up. N, E, S and W on its ring show the directions **(chosen by Jake)**.
+- It shows only land that the player has explored, which is all land within 100 blocks of where they
+  have been **(chosen by Jake)**. The rest is gray. The map reaches a little farther, 128 blocks.
+- The player is a bright icon of circles around each other with a soft pulse. Other players are quieter ones.
+  Those beyond the map are at its edge, in their direction, as far as the server sends them: 9 plots.
+- Deposits in explored land have a mark with the first letter of their name and their color.
+- Land of the player and of others is colored, but only where it is explored.
+- L frees the mouse and makes the map larger, with the borders of the plots and a legend. A click on an
+  explored plot shows whose it is, with a button to claim it or give it up. L, M or Escape goes back.
+- M hides and shows the small map. Land is explored meanwhile. Each game starts with the map shown.
+- Explored land is remembered on the player's computer, for each server and name and for the own world.
+- The numbers are in `data/map.toml`.
 
 ### Upkeep
 

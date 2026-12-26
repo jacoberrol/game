@@ -1,0 +1,6 @@
+# The map in the corner of the screen. Only the client uses these numbers. Distances are in blocks (1 m).
+
+# Land becomes explored, and stays so, when the player has been this near.
+explored_distance = 100
+# How far the map reaches in each direction. Farther, so that the edge of what is explored can be seen.
+reach = 128
