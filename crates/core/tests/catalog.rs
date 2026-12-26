@@ -483,6 +483,7 @@ fn a_mistake_tells_what_is_wrong_and_where() {
         ("colors = [\"#aa3322\" \"#bb4433\"]", list),
         ("inputs = { wood = 1 stone = 2 }", group),
         ("inputs = { stone: 4 }", group),
+        ("inputs = { stone = 4,coal 1 }", group),
         ("inputs = { stone brick = 4 }", group),
         ("inputs = { stone }", group),
         ("tool = { speed = \"[\", stone }", group),
@@ -516,7 +517,7 @@ fn a_file_with_a_wrong_ending_is_named() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wrong_ending");
     fs::create_dir_all(folder.join("items")).unwrap();
     fs::write(folder.join("published_ids.txt"), "").unwrap();
-    for name in [".DS_Store", "box.toml"] {
+    for name in [".DS_Store", "._box.toml", "box.toml"] {
         fs::write(folder.join("items").join(name), "").unwrap();
     }
     let wrong = folder.join("items/lamp.toml.txt");

@@ -17,12 +17,14 @@ pub fn read(data: &Path) -> Result<Vec<(String, String)>, String> {
     let mut files = Vec::new();
     for path in entries.flatten().map(|entry| entry.path()) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if let Some(id) = name.strip_suffix(".toml") {
-            files.push((id.to_owned(), read(&path)?));
-        // Those of the system, such as `.DS_Store`, are hidden.
-        } else if !name.starts_with('.') {
-            return Err(format!("the name of data/items/{name} must end with .toml"));
+        // Hidden files are from the system or an editor, such as `.DS_Store` and `.#coal.toml`.
+        if name.starts_with('.') {
+            continue;
         }
+        let Some(id) = name.strip_suffix(".toml") else {
+            return Err(format!("the name of data/items/{name} must end with .toml"));
+        };
+        files.push((id.to_owned(), read(&path)?));
     }
     files.sort_by_cached_key(|(id, _)| {
         let place = list.lines().position(|line| line == id);

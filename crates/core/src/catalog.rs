@@ -571,8 +571,12 @@ fn unreadable(error: &toml::de::Error, text: &str) -> Option<(Option<usize>, Str
     let line = text[line_start..].lines().next().unwrap_or_default();
     let value = before[line_start..].rfind('=');
     let value = value.map_or("", |equals| line[equals + 1..].trim_start());
-    let value = value.split([' ', '}', ']']).next().unwrap_or_default();
-    let value = value.trim_end_matches(',');
+    let end = value.char_indices().find(|&(at, char)| match char {
+        // `0,04` is one wrong number, but `4,coal` is a number and what comes next.
+        ',' => !value[at + 1..].starts_with(|next: char| next.is_ascii_digit()),
+        _ => " }]".contains(char),
+    });
+    let value = end.map_or(value, |(end, _)| &value[..end]);
     let is_number = value.starts_with(|char: char| char.is_ascii_digit() || "+-.".contains(char));
 
     let (start, problem) = if text.starts_with("{\\rtf") {
