@@ -349,6 +349,8 @@ mod tests {
         assert_eq!(game.simulation.plots, Plots::default());
         assert_eq!(ann.plots, Plots::default());
 
+        // Players may stand on the land that they claim.
+        stand(&mut game, &ann, on_plot(x + 2));
         assert_eq!(run(&mut game, &mut ann, claim(x + 2, z)), None);
         for (action, why) in [
             (claim(x + 2, z), Refusal::PlotTaken),
