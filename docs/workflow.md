@@ -111,3 +111,7 @@ Do not commit the logs or this output.
 
 `./check.sh` prints how long each check took. They run at the same time, so the slowest one
 decides. Only the tests wait until they are built, and then run in groups beside each other.
+
+CI runs it as two parts on two machines, `./check.sh programs` and `./check.sh rest`, and the
+required check `ci` passes only if both do. A new check goes to the part that takes less time.
+CI builds our own crates from scratch each time, so its cache holds only the dependencies.

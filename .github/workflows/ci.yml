@@ -13,24 +13,48 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  ci:
-    # Required status check on main. Keep the name stable.
-    name: ci
+  check:
+    name: check ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      # So that one run shows every problem.
+      fail-fast: false
+      matrix:
+        # All parts of check.sh.
+        part: [programs, rest]
+    env:
+      # Our own crates are always built from scratch here, and nobody uses a debugger.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: check-${{ matrix.part }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: check-${{ matrix.part }}-
       # For the sound of the client, and for the tests of the server scripts.
       - run: sudo apt-get update && sudo apt-get install --yes libasound2-dev sqlite3
-      - run: ./check.sh
+      - run: ./check.sh ${{ matrix.part }}
+      # Our own crates would only make the cache slower to load.
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace && cargo clean --workspace --target-dir target/lint
+
+  ci:
+    # Required status check on main. Keep the name stable.
+    name: ci
+    needs: check
+    # Also after a failure, because GitHub takes a skipped check for a good one.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.check.result }}" = success
 
   server:
     # Not a required check. It runs beside the other one, so that it slows nothing down.
