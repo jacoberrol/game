@@ -254,6 +254,7 @@ pub fn build(
         style: Style::Full,
         mesh: Mesh::default(),
     };
+    builder.find_hanging();
     // A little less detail is hard to see, so that goes first.
     let less = detail.min(1);
     for (style, detail) in [
@@ -293,6 +294,9 @@ pub enum Cell {
     Air,
     /// The number of its look, and the shape from there.
     Block(u16, Shape, Turn),
+    /// A block of which only what [hangs](Slope::is_hanging) from the one above is left, with the
+    /// number of its look. It is drawn with that one, and otherwise the place looks empty.
+    Hanging(u16),
 }
 
 pub struct Builder<'a> {
@@ -306,6 +310,22 @@ pub struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    /// Marks each [`Cell::Hanging`], as far away as slopes and rounded edges look.
+    fn find_hanging(&mut self) {
+        let range = || -2..SIZE + 2;
+        let places = (range())
+            .flat_map(|y| range().flat_map(move |z| range().map(move |x| IVec3::new(x, y, z))));
+        let hanging: Vec<_> = places
+            .filter_map(|pos| match self.cell(pos) {
+                Cell::Block(look, ..) if self.is_hanging(pos) => Some((pos, look)),
+                _ => None,
+            })
+            .collect();
+        for (pos, look) in hanging {
+            self.cells[Self::index(pos)] = Cell::Hanging(look);
+        }
+    }
+
     /// Builds the whole chunk, or gives up if it takes more than `limit` bytes.
     fn add_blocks(&mut self, limit: usize) -> Option<Vec<Mesh>> {
         self.mesh = Mesh::default();
@@ -343,8 +363,17 @@ impl Builder<'_> {
     }
 
     pub fn cell(&self, pos: IVec3) -> Cell {
+        self.cells[Self::index(pos)]
+    }
+
+    fn index(pos: IVec3) -> usize {
         let pos = pos + REACH;
-        self.cells[((pos.y * PADDED_SIZE + pos.z) * PADDED_SIZE + pos.x) as usize]
+        ((pos.y * PADDED_SIZE + pos.z) * PADDED_SIZE + pos.x) as usize
+    }
+
+    /// Whether nothing of a block of its own is here.
+    pub fn is_empty(&self, pos: IVec3) -> bool {
+        matches!(self.cell(pos), Cell::Air | Cell::Hanging(_))
     }
 
     pub fn has_shape(&self, pos: IVec3, shape: Shape) -> bool {
@@ -441,7 +470,7 @@ impl Builder<'_> {
         for (side, (u, v)) in CUBE.into_iter().enumerate() {
             self.add_side(pos, self.look_of_side(pos, look, u.cross(v)), side);
         }
-        if self.detail > 0 && self.style == Style::Full && self.cell(pos + IVec3::Y) == Cell::Air {
+        if self.detail > 0 && self.style == Style::Full && self.is_empty(pos + IVec3::Y) {
             self.add_flora(pos, look);
         }
     }
@@ -1163,10 +1192,67 @@ mod tests {
             let has_post = random(pos.with_y(0), 1) < 0.3;
             match pos.y - pos.x.min(4 - pos.x) {
                 2 if random(pos, 2) < 0.8 => TILE,
+                // Tiles below others, on posts and in the air.
+                0..2 if seed % 2 == 1 && random(pos, 3) < 0.4 => TILE,
                 ..2 if has_post => LOG,
                 _ => AIR,
             }
         });
+    }
+
+    /// Roofs that players build have tiles below others, some of them or all.
+    #[test]
+    fn a_roof_looks_the_same_with_tiles_below_it() {
+        let mut below = 0;
+        for seed in 0..90_u32 {
+            let random = |pos, salt| hash(pos, 100 * seed + salt);
+            // Around the corner of the chunk, so that blocks in the next ones count as well.
+            let start = IVec3::splat([-3, 10, SIZE - 4][(seed / 3 % 3) as usize]);
+            let level = |at: IVec3| {
+                let [x, z] = [at.x, at.z].map(|along| along.min(6 - along));
+                match seed % 3 {
+                    0 => x,
+                    1 => x.min(z),
+                    _ => x.max(z),
+                }
+            };
+            let block = |at: IVec3| {
+                let post = random(at.with_y(0), 1) < 0.1;
+                match at.y - level(at) - 2 {
+                    _ if at.min_element() < 0 || at.max_element() > 6 => AIR,
+                    0 => TILE,
+                    ..=-2 if post => LOG,
+                    _ => AIR,
+                }
+            };
+            let with_tiles = |at: IVec3| {
+                let is_whole = |at: IVec3| {
+                    let sides = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
+                    sides.iter().all(|side| level(at + side) == level(at))
+                };
+                let is_below = block(at + IVec3::Y) == TILE
+                    && [at, at - IVec3::Y].map(block) == [AIR; 2]
+                    && !is_whole(at);
+                let part = [0.2, 0.5, 1.0][(seed / 9 % 3) as usize];
+                if is_below && random(at, 2) < part {
+                    TILE
+                } else {
+                    block(at)
+                }
+            };
+            let looks = looks();
+            let detail = (seed % 4).min(2) as u8;
+            let bare = build(&looks, IVec3::ZERO, detail, |pos| Some(block(pos - start)));
+            let full = build(&looks, IVec3::ZERO, detail, |pos| {
+                Some(with_tiles(pos - start))
+            });
+            assert!(!bare.is_empty() && bare == full, "seed {seed}");
+            below += (0..343)
+                .map(|i| IVec3::new(i % 7, i / 7 % 7, i / 49))
+                .filter(|at| with_tiles(*at) != block(*at))
+                .count();
+        }
+        assert!(below > 1000, "{below}");
     }
 
     /// Also those that are cut to a shape with an inner corner.

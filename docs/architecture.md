@@ -453,6 +453,8 @@ cargo play --server <url>                          # join from then on
 - The shape of a slope follows only from the blocks up to 2 away, so it is neither saved nor sent.
   It also has a part in the empty place below, which is still air for everything but movement and
   looks.
+  A block there that could form slopes itself gets the shape of just that part. The mesh and the
+  light treat its place as empty then, so a roof is the same with and without such blocks.
   `slope.rs` in `crates/core` works it out, for movement and for what players point at on both
   sides, and `slopes.rs` in `crates/draw` draws the same shape with sharp edges. Players are boxes that
   stand on the highest place under them. On a slope, people are drawn a little lower, so that

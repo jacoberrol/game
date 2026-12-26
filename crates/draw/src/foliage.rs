@@ -140,11 +140,12 @@ impl Builder<'_> {
             for z in -AROUND..=AROUND {
                 for x in -AROUND..=AROUND {
                     let there = pos + IVec3::new(x, y, z);
-                    if let Cell::Block(_, shape @ (Shape::Clump | Shape::Cube), _) =
-                        self.cell(there)
-                    {
-                        around.push((there.as_vec3() + 0.5, shape == Shape::Clump));
-                    }
+                    let is_leaves = match self.cell(there) {
+                        Cell::Block(_, Shape::Clump, _) => true,
+                        Cell::Block(_, Shape::Cube, _) | Cell::Hanging(_) => false,
+                        _ => continue,
+                    };
+                    around.push((there.as_vec3() + 0.5, is_leaves));
                 }
             }
         }
@@ -172,7 +173,7 @@ impl Builder<'_> {
         let beside = (sides.iter()).flat_map(|side| [pos + side, pos + side - IVec3::Y]);
         let count = beside.map(|there| match self.cell(there) {
             Cell::Block(_, Shape::Clump, _) => 1,
-            Cell::Block(_, Shape::Cube, _) => -3,
+            Cell::Block(_, Shape::Cube, _) | Cell::Hanging(_) => -3,
             _ => 0,
         });
         count.sum::<i32>() > 0
