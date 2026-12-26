@@ -1,5 +1,15 @@
 // `a`, `b`: two colors of bark. `c`: the wood at the ends.
 
+// Along a branch, whose bark goes with it. `around` is from 0 to 1.
+fn branch(input: VertexOutput, pixel: f32) -> Paint {
+    var place: Place;
+    place.a = color_of(input, 0);
+    place.b = color_of(input, 1);
+    place.p = vec2f(input.place.x * 1.5, dot(input.world, vec3f(0.8, 0.5, 0.8)));
+    place.pixel = pixel;
+    return log(place);
+}
+
 fn log(place: Place) -> Paint {
     let a = place.a;
     let b = place.b;

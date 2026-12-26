@@ -99,6 +99,7 @@ fn block_look(look: &Look) -> BlockLook {
             Some(Pattern::Ladder) => Shape::Ladder,
             _ => Shape::Cube,
         },
+        is_wood: look.pattern == Some(Pattern::Log),
         rounding: look.rounding,
         lumps: look.lumps.as_ref().map_or(0, |lumps| lumps.count as u8),
         tufts: look.tufts,

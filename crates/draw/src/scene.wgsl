@@ -226,6 +226,11 @@ fn seen_color(input: VertexOutput) -> vec4f {
         strokes = 1.0 - shine;
     } else if materials[input.look].pattern.x == LEAVES {
         return vec4f(leaves_color(input, paint, normal, pixel), 1.0);
+    } else if materials[input.look].pattern.x == LOG && paint == 0u {
+        let bark = branch(input, pixel);
+        let ink = bark.ink * (1.0 - smoothstep(0.02, 0.07, pixel));
+        color = vec4f(mix(bark.color, INK, ink * 0.85), 1.0);
+        strokes = 1.0;
     } else {
         color = vec4f(small_color(input, paint, normal), 1.0);
         if side == SPROUT {

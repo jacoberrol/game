@@ -11,7 +11,7 @@ const STEPS_PER_TRY: u64 = STEPS_PER_MINUTE;
 const TRIES_PER_STEP: usize = 5;
 
 impl Simulation {
-    /// Remembers the tree if a player just dug the last `block` of its wood at `pos`.
+    /// Remembers the tree if a player just dug the last `block` of its trunk at `pos`.
     pub(super) fn cut_tree(&mut self, pos: BlockPos, block: u16) {
         let generator = &self.world.generator;
         if block != generator.trunk() {
@@ -20,10 +20,10 @@ impl Simulation {
         let Some(tree) = generator.forest_tree(pos) else {
             return;
         };
-        let mut logs = tree.logs().peekable();
-        let lowest = *logs.peek().expect("every tree has a trunk");
-        if logs.all(|pos| self.world.block(pos) != Some(block)) {
-            let wait = u64::from(generator.regrow_minutes()) * STEPS_PER_MINUTE;
+        let mut trunk = tree.trunk().iter();
+        if trunk.all(|&pos| self.world.block(pos) != Some(block)) {
+            let lowest = tree.trunk()[0];
+            let wait = u64::from(generator.regrow_minutes(&tree)) * STEPS_PER_MINUTE;
             self.cut_trees.insert(lowest, self.steps + wait);
             self.unsaved_trees.add(lowest);
         }
@@ -82,10 +82,12 @@ impl Simulation {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
     use std::path::Path;
 
+    use game_core::block::BlockState;
     use game_core::catalog::AIR;
-    use game_core::worldgen::Forest;
+    use game_core::worldgen::{Forest, Tree};
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use rusqlite::Connection;
     use tempfile::TempDir;
@@ -96,9 +98,13 @@ mod tests {
 
     const WAIT: u64 = 20 * STEPS_PER_MINUTE;
 
-    /// The trunk of a tree in a forest, from the bottom up. All of the tree is in one column, so it
-    /// is loaded at once.
-    fn trunk(game: &Game) -> Vec<BlockPos> {
+    /// How many blocks the trunk of a tree of each size has. That of an old one is four times as thick.
+    const SMALL: RangeInclusive<usize> = 1..=6;
+    const MIDDLE: RangeInclusive<usize> = 7..=11;
+    const OLD: RangeInclusive<usize> = 48..=80;
+
+    /// The trunk of a tree in a forest. All of the tree is in one column, so it is loaded at once.
+    fn trunk(game: &Game, size: RangeInclusive<usize>) -> Vec<BlockPos> {
         let generator = &game.simulation.world.generator;
         let plots = generator.forests().iter().flat_map(Forest::plots);
         // So far from the edge that all land in view is in the world.
@@ -115,7 +121,8 @@ mod tests {
             (0..WORLD_HEIGHT).filter_map(move |y| BlockPos::new(x as i32, y as i32, z as i32))
         });
         let mut trees = places.filter_map(|pos| generator.forest_tree(pos));
-        trees.next().unwrap().logs().collect()
+        let is_right = |tree: &Tree| size.contains(&tree.trunk().len());
+        trees.find(is_right).unwrap().trunk().to_vec()
     }
 
     fn stand_on(game: &mut Game, client: &Client, pos: BlockPos) {
@@ -125,10 +132,17 @@ mod tests {
         player.body.velocity = [0.0; 3];
     }
 
-    /// Joins and goes to a tree. Returns its trunk and the blocks around it.
     fn join_at_tree(game: &mut Game) -> (Client, Vec<BlockPos>, Vec<(BlockPos, u16)>) {
+        join_at(game, SMALL)
+    }
+
+    /// Joins and goes to a tree. Returns its trunk and the blocks around it.
+    fn join_at(
+        game: &mut Game,
+        size: RangeInclusive<usize>,
+    ) -> (Client, Vec<BlockPos>, Vec<(BlockPos, u16)>) {
         let mut client = game.join("Ann");
-        let trunk = trunk(game);
+        let trunk = trunk(game, size);
         stand_on(game, &client, beside(trunk[0], 0, 20, 0));
         game.load(&mut client);
         let around = blocks_around(game, trunk[0]);
@@ -138,7 +152,7 @@ mod tests {
     fn blocks_around(game: &Game, first: BlockPos) -> Vec<(BlockPos, u16)> {
         let room = TREE_ROOM as i32;
         let sides = (-room..=room).flat_map(|z| (-room..=room).map(move |x| (x, z)));
-        let places = sides.flat_map(|(x, z)| (-1..10).map(move |y| beside(first, x, y, z)));
+        let places = sides.flat_map(|(x, z)| (-1..24).map(move |y| beside(first, x, y, z)));
         places.map(|pos| (pos, game.block(pos))).collect()
     }
 
@@ -172,7 +186,10 @@ mod tests {
         // Two leaves are gone too, where every tree has some.
         let top = trunk[trunk.len() - 1];
         for leaf in [beside(top, 1, 0, 0), beside(top, 0, 0, -1)] {
-            assert_eq!(game.block(leaf), game.number("leaves"));
+            assert_eq!(
+                BlockState::of(game.block(leaf)).number,
+                game.number("leaves")
+            );
             game.simulation.change_block(leaf, AIR);
         }
         cut(&mut game, &mut client, &trunk);
@@ -191,6 +208,64 @@ mod tests {
     }
 
     #[test]
+    fn an_old_tree_grows_back_with_its_branches() {
+        let mut game = Game::start();
+        let (mut client, trunk, around) = join_at(&mut game, OLD);
+        let log = game.number("log");
+        let generator = &game.simulation.world.generator;
+        let tree = generator.forest_tree(trunk[0]).unwrap();
+        let without_trunk = |pos| {
+            Some(if trunk.contains(&pos) {
+                AIR
+            } else {
+                game.block(pos)
+            })
+        };
+        let blocks = generator.regrow(&tree, without_trunk).unwrap();
+        let branches = blocks.iter().filter(|(_, block)| {
+            let state = BlockState::of(*block);
+            state.open && state.number == log
+        });
+        let branches: Vec<_> = branches.map(|(pos, _)| *pos).collect();
+        assert!(branches.len() > 8, "{}", branches.len());
+        // Only the trunk has to be gone, so players can leave what is high up.
+        for &pos in branches.iter().step_by(2) {
+            game.simulation.change_block(pos, AIR);
+        }
+        cut(&mut game, &mut client, &trunk);
+
+        wait_for(&mut game, trunk[0]);
+
+        assert!(blocks_around(&game, trunk[0]) == around);
+        client.read();
+        game.assert_knows_everything(&mut client);
+    }
+
+    #[test]
+    fn a_larger_tree_takes_longer() {
+        for (size, minutes) in [(SMALL, 20), (MIDDLE, 45), (OLD, 120)] {
+            let mut game = Game::start();
+            let (mut client, trunk, _) = join_at(&mut game, size);
+            cut(&mut game, &mut client, &trunk);
+            let wait = game.simulation.cut_trees[&trunk[0]] - game.simulation.steps;
+            assert_eq!(wait, minutes * STEPS_PER_MINUTE);
+        }
+    }
+
+    #[test]
+    fn a_tree_that_was_cut_before_keeps_the_time_it_has() {
+        let mut game = Game::start();
+        let (mut client, trunk, around) = join_at(&mut game, OLD);
+        cut(&mut game, &mut client, &trunk);
+        // As it was saved when all trees took 20 minutes.
+        let due = game.simulation.steps + WAIT;
+        game.simulation.cut_trees.insert(trunk[0], due);
+        wait_for(&mut game, trunk[0]);
+        assert_eq!(game.simulation.steps, due);
+        assert!(blocks_around(&game, trunk[0]) == around);
+    }
+
+    #[test]
     fn only_trees_of_forests_grow_back() {
         let mut game = Game::start();
         let mut client = game.join("Ann");
@@ -204,7 +279,7 @@ mod tests {
         assert!(game.simulation.cut_trees.is_empty());
 
         // Other blocks where the trunk of a tree was, and above and below it.
-        let trunk = trunk(&game);
+        let trunk = trunk(&game, SMALL);
         stand_on(&mut game, &client, beside(trunk[0], 0, 20, 0));
         game.load(&mut client);
         for &pos in &trunk {
@@ -305,10 +380,10 @@ mod tests {
         }
         assert!(trees.len() > 80);
         for tree in &trees {
-            for log in tree.logs() {
+            for &log in tree.trunk() {
                 game.simulation.change_block(log, AIR);
             }
-            let lowest = tree.logs().next().unwrap();
+            let lowest = tree.trunk()[0];
             game.simulation.cut_trees.insert(lowest, 0);
             game.simulation.unsaved_trees.add(lowest);
         }
@@ -327,8 +402,8 @@ mod tests {
         assert!(
             trees
                 .iter()
-                .flat_map(|tree| tree.logs())
-                .all(|pos| game.block(pos) == log)
+                .flat_map(|tree| tree.trunk())
+                .all(|&pos| game.block(pos) == log)
         );
     }
 
@@ -355,7 +430,7 @@ mod tests {
         };
         assert!(!run(&mut game));
 
-        let tree = trunk(&game)[0];
+        let tree = trunk(&game, SMALL)[0];
         game.simulation.cut_trees.insert(tree, u64::MAX);
         assert!(run(&mut game));
         assert!(run(&mut game));

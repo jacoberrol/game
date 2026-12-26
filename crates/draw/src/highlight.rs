@@ -71,7 +71,7 @@ impl Highlight {
         let lift = match shape {
             Some(Shape::Cube | Shape::Pane) => 0.0,
             // Only a frame and handles stick out, and what is behind them stays behind.
-            Some(Shape::Door | Shape::Ladder) => 0.12,
+            Some(Shape::Door | Shape::Ladder | Shape::Branch) => 0.12,
             _ => 0.6,
         };
         let slope = terrain.slope(pos);

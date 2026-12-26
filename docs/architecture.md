@@ -310,15 +310,15 @@ Catalog changes take effect when the server restarts. To see an item while chang
   only the client sets it, for the server it runs itself. On a shared server, such an input walks.
 - The server checks every action: reach, speed, inventory, and whose land it is.
 - Machines and upkeep run on a slow timer, not every tick.
-- **A cut tree of a forest is remembered when a player digs the last of its wood,** with the
-  step when it is due. So trees that never stood in land saved by an older version do not appear
+- **A cut tree of a forest is remembered when a player digs the last of its trunk,** with the
+  step when it is due, which depends on its size. So trees that never stood in land saved by an older version do not appear
   there by themselves. One can still grow if a player places wood exactly where its trunk would
   stand and digs it again, and if there is room. The simulation counts its steps from when the world
   was made, which is the time that the server ran.
 - A due tree waits until all of its land is loaded, and grows before new land goes out to players. What
   it needs, and whether something was built there, follows from comparing the land with what
   the generator makes there (`WorldGenerator::regrow`). At most 5 trees try in one step, because each
-  takes about 0.1 ms.
+  takes about 0.3 ms.
 
 ## Saving
 
@@ -550,6 +550,13 @@ cargo play --server <url>                          # join from then on
   sides, and `slopes.rs` in `crates/draw` draws the same shape with sharp edges. Players are boxes that
   stand on the highest place under them. On a slope, people are drawn a little lower, so that
   their feet touch it.
+- **Generated trees say more about their blocks than those that players place** (`BlockState::of_tree`).
+  A log of a branch has the way that it grows, and is drawn as round wood by `branches.rs` in
+  `crates/draw`. Each block draws its part from the blocks around it, and the branch gets thinner
+  towards its end. For all but its looks, it is a whole log. Leaves have the color of their tree,
+  because a large tree reaches farther than the mesh of a chunk looks. Other leaves, such as those in
+  land from before this, take their color from the nearest trunk.
+- Two trees never share wood. A branch ends where the trunk of another tree that is as high is nearer.
 - Leaves that touch are drawn as one mass. The outer sides of their blocks bend towards a smooth
   shape, which depends only on the blocks up to 3 away and the place in the world. A few single
   leaves stick out, and the outline is pushed back so that it mostly shows around the whole.
