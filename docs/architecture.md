@@ -290,9 +290,10 @@ Catalog changes take effect when the server restarts. To see an item while chang
 - The server checks every action: reach, speed, inventory, and whose land it is.
 - Machines and upkeep run on a slow timer, not every tick.
 - **A cut tree of a forest is remembered when a player digs the last of its wood,** with the
-  step when it is due. So a tree that never stood in land saved by an older version does not appear
-  there. The simulation counts its steps from when the world was made, which is the time that
-  the server ran.
+  step when it is due. So trees that never stood in land saved by an older version do not appear
+  there by themselves. One can still grow if a player places wood exactly where its trunk would
+  stand and digs it again, and if there is room. The simulation counts its steps from when the world
+  was made, which is the time that the server ran.
 - A due tree waits until all of its land is loaded, and grows before new land goes out to players. What
   it needs, and whether something was built there, follows from comparing the land with what
   the generator makes there (`WorldGenerator::regrow`). At most 5 trees try in one step, because each
