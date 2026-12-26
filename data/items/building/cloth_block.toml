@@ -4,7 +4,7 @@ block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "cloth"
-colors = ["#7697b0", "#f4e6cb", "#c4685a"]
+colors = ["denim", "eggshell", "coral_dark"]
 rounding = 0.2
 
 [[recipe]]

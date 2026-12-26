@@ -53,7 +53,7 @@ block.dig = { seconds = 0.5 }
 
 [block.look]
 pattern = "lamp"
-colors = ["#54484c", "#ffd37a", "#f0a04c"]
+colors = ["soot", "gold_light", "apricot"]
 rounding = 0.1
 
 [[recipe]]
@@ -66,8 +66,10 @@ inputs = { ore = 1, coal = 1 }
 - **A file can also be a family,** as `data/items/terrain/deposits.toml` is: lines that its items
   share, and then each item in `[item.<id>]`. The lines of an item win, one by one also inside of
   groups such as `block.look`. Only `gives` is replaced as a whole. Names and recipes cannot be shared.
-- **Only `crates/core/src/catalog/source.rs` knows folders and families.** `whole_items` turns the
-  files into one text for each item, with its category and with what the file left out. The catalog,
+- **Colors have names,** which are in `data/colors.toml`. A code such as `"#a5aeb0"` works too.
+- **Only `crates/core/src/catalog/source.rs` knows folders, families and names of colors.**
+  `whole_items` turns the files into one text for each item, with its category, with codes for its
+  colors and with what the file left out. The catalog,
   the server and the protocol see only these. Mistakes are looked for before that, while each value
   still knows its place in the file.
 - **Behaviors are building blocks.** An item combines behaviors that exist in code, such as
@@ -98,7 +100,7 @@ inputs = { ore = 1, coal = 1 }
     `tiles` point to an open edge, where the roof goes down. The panes of a `lamp` stay bright in
     the dark, but only `light` lights what is around it. A `chest` has its lock at the
     front. A `door` is at the front of its block, and a `ladder` at the back.
-  - `colors`: up to 3. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
+  - `colors`: up to 3, by name. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
   - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
   - `lumps`: how many stick out of each side, and their color, as for coal and ore.
   - `tufts` and `flowers`: the part of the blocks that have one on top.

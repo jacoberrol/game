@@ -4,5 +4,5 @@ block.dig = { seconds = 0.5 }
 
 [block.look]
 pattern = "dirt"
-colors = ["#c9966a", "#d6aa80", "#a87650"]
+colors = ["caramel", "caramel_light", "caramel_dark"]
 rounding = 0.09

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue, Deserializer};
 
-use super::{Catalog, CatalogError};
+use super::{Catalog, CatalogError, Colors};
 
 const SHARED_RECIPE: &str =
     "items cannot share a recipe. Write it below its item, like [[item.slate_block.recipe]]";
@@ -20,18 +20,23 @@ pub struct ItemSource<'a> {
     pub(super) text: &'a str,
     pub(super) category: String,
     pub(super) table: Spanned<DeTable<'a>>,
+    /// A color with an unknown name.
+    pub(super) mistake: Option<CatalogError>,
 }
 
 /// The ID and the text of each item in the files, in the order of the list of IDs, and then those
-/// that are not in it. Each text has everything about one item, so nobody else needs to know about
-/// folders, families and what a file can leave out.
+/// that are not in it. `colors` is the text of `data/colors.toml`. Each text has everything about one
+/// item, so nobody else needs to know about folders, families, names of colors and what a file can
+/// leave out.
 pub fn whole_items(
     files: &[(impl AsRef<str>, impl AsRef<str>)],
+    colors: &str,
     list: &str,
 ) -> Result<Vec<(String, String)>, CatalogError> {
+    let colors = Colors::parse(colors)?;
     let mut sources = Vec::new();
     for (file, text) in files {
-        sources.extend(ItemSource::read(file.as_ref(), text.as_ref())?);
+        sources.extend(ItemSource::read(file.as_ref(), text.as_ref(), &colors)?);
     }
     sources.sort_by_cached_key(|source| {
         let place = list.lines().position(|line| line == source.id);
@@ -44,7 +49,7 @@ pub fn whole_items(
 
 impl<'a> ItemSource<'a> {
     /// All items in the file with this name, such as `building/glass`, and this text.
-    pub fn read(file: &'a str, text: &'a str) -> Result<Vec<Self>, CatalogError> {
+    pub fn read(file: &'a str, text: &'a str, colors: &Colors) -> Result<Vec<Self>, CatalogError> {
         let (category, name) = file.split_once('/').unwrap_or_default();
         let mistake = |start, problem| Err(CatalogError::new(name, file, text, start, problem));
         let mut shared = DeTable::parse(text)
@@ -116,12 +121,17 @@ impl<'a> ItemSource<'a> {
                 return mistake(Some(key.span().start), problem);
             }
             fill_in(table.get_mut(), &id);
+            let named = colors.replace_names(table.get_mut());
+            let mistake = named
+                .err()
+                .map(|(start, problem)| CatalogError::new(&id, file, text, Some(start), problem));
             sources.push(Self {
                 id,
                 file,
                 text,
                 category: category.to_owned(),
                 table,
+                mistake,
             });
         }
         Ok(sources)
@@ -144,6 +154,7 @@ impl<'a> ItemSource<'a> {
             text,
             category: category.unwrap_or_default().to_owned(),
             table,
+            mistake: None,
         })
     }
 

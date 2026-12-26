@@ -1,0 +1,71 @@
+# The colors of all items. A name says how the color looks, not which item has it, and fits any item.
+# Shades of one color are the name alone, _light and _dark.
+
+# Browns
+caramel_light = "#d6aa80"
+caramel = "#c9966a"
+caramel_dark = "#a87650"
+toffee_light = "#c99463"
+toffee = "#b47d50"
+cinnamon_light = "#bd7d50"
+cinnamon = "#a5653f"
+cocoa_light = "#b1866a"
+cocoa = "#9a6e52"
+cookie_light = "#cfa470"
+cookie = "#b98a5a"
+hazelnut = "#a87148"
+
+# Pale wood
+honey_light = "#e8c491"
+honey = "#dcae74"
+wheat = "#ecc98f"
+sand = "#e6c897"
+
+# Yellow and orange
+gold_light = "#ffd37a"
+gold = "#e6b95c"
+mango = "#eebb73"
+apricot = "#f0a04c"
+amber = "#e59a45"
+
+# Reds
+terracotta_light = "#dc8a62"
+terracotta = "#c96f4e"
+terracotta_dark = "#a4543f"
+coral = "#e7866f"
+coral_dark = "#c4685a"
+
+# Greens
+pear_light = "#bfc877"
+pear = "#a8b864"
+moss_light = "#9dba6a"
+moss = "#6f9e63"
+pine = "#4d7d64"
+
+# Blues
+ice = "#bcdcd8"
+denim = "#7697b0"
+
+# Whites
+milk = "#fffaf0"
+cream = "#fbf3e1"
+vanilla = "#fbeed0"
+eggshell = "#f4e6cb"
+
+# Grays
+pebble_light = "#bac1bf"
+pebble = "#a5aeb0"
+pebble_dark = "#7f8b92"
+mushroom_light = "#d9d1c0"
+mushroom = "#c8bfae"
+mushroom_dark = "#938b82"
+silver = "#bdbcb6"
+steel = "#87898f"
+slate = "#62646e"
+
+# Darks
+blackberry_light = "#5d566a"
+blackberry = "#4b4657"
+blackberry_dark = "#37333f"
+charcoal = "#4a4a58"
+soot = "#54484c"

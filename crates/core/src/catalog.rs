@@ -1,5 +1,6 @@
 //! The items and recipes that exist in the game, read from the text of the files in `data/items/`.
 
+mod colors;
 mod source;
 
 use std::collections::{BTreeMap, HashMap};
@@ -12,10 +13,12 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue, Deserializer};
 
 use crate::block::MAX_ITEM_NUMBER;
+pub use colors::Colors;
 pub use source::{ItemSource, whole_items};
 
 /// The name and the text of each file in `data/items/`, built in.
 const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/items.rs"));
+const COLORS: &str = include_str!("../../../data/colors.toml");
 const PUBLISHED_IDS: &str = include_str!("../../../data/published_ids.txt");
 
 /// The [`built_in_items`], which must have no mistakes.
@@ -24,7 +27,7 @@ pub static ITEMS: LazyLock<Vec<(String, String)>> =
 
 /// The [whole items](whole_items) in `data/items/`, in the order of `data/published_ids.txt`.
 pub fn built_in_items() -> Result<Vec<(String, String)>, CatalogError> {
-    whole_items(FILES, PUBLISHED_IDS)
+    whole_items(FILES, COLORS, PUBLISHED_IDS)
 }
 
 /// One kind of thing in the game. An item with a `block` behavior can exist in the world.
@@ -350,6 +353,9 @@ impl Catalog {
             index: HashMap::new(),
         };
         for source in sources {
+            if let Some(mistake) = &source.mistake {
+                return Err(mistake.clone());
+            }
             let ItemSource { id, file, text, .. } = source;
             let mut item = Item::deserialize(Deserializer::from(source.table.clone()))
                 .map_err(|error| CatalogError::explained(id, file, text, &error))?;
@@ -499,7 +505,7 @@ const NO_CUBE: &str =
     "slopes cannot have one of these patterns: leaves, plant, glass, door, ladder";
 
 /// A mistake in the file of an item, explained for people who do not program.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogError {
     /// The ID of the item, or the name of the file if it is about the whole file.
     pub item: String,

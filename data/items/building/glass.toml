@@ -4,7 +4,7 @@ block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "glass"
-colors = ["#bcdcd8", "#fffaf0"]
+colors = ["ice", "milk"]
 rounding = 0.03
 
 [[recipe]]

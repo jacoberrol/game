@@ -2,26 +2,26 @@ material = "earth"
 
 [block.look]
 pattern = "dirt"
-colors = ["#c9966a", "#d6aa80", "#a87650"]
+colors = ["caramel", "caramel_light", "caramel_dark"]
 rounding = 0.09
 lumps.count = 4
 
 [item.wood_deposit]
 name = "Wood deposit"
-block.look.lumps.color = "#dcae74"
+block.look.lumps.color = "honey"
 
 [item.stone_deposit]
 name = "Stone deposit"
-block.look.lumps.color = "#d9d1c0"
+block.look.lumps.color = "mushroom_light"
 
 [item.ore_deposit]
 name = "Ore deposit"
-block.look.lumps.color = "#e59a45"
+block.look.lumps.color = "amber"
 
 [item.fiber_deposit]
 name = "Fiber deposit"
-block.look.lumps.color = "#fbeed0"
+block.look.lumps.color = "vanilla"
 
 [item.coal_deposit]
 name = "Coal deposit"
-block.look.lumps.color = "#4a4a58"
+block.look.lumps.color = "charcoal"
