@@ -15,9 +15,9 @@ use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-use crate::body::{self, Corner};
+use crate::body::Corner;
 use crate::camera::Camera;
-use crate::figure::{Figure, Placed};
+use crate::figure::{Figure, Placed, Shape};
 use crate::glow::{self, BRICK, Brick, INDEX_HEIGHT, INDEX_WIDTH, PADDED_BRICK, Slots};
 use crate::highlight::{self, Highlight};
 use crate::light::{
@@ -26,7 +26,6 @@ use crate::light::{
 };
 use crate::looks::Material;
 use crate::mesh::{Mesh, Vertex};
-use crate::people::Look;
 use crate::region::Region;
 use crate::shaders::Source;
 use crate::terrain::{self, ChunkMesh, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
@@ -323,7 +322,7 @@ impl Pipelines {
     }
 }
 
-/// The triangles of one person.
+/// The triangles of one person, or of all animals that look the same.
 struct Body {
     corners: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -331,8 +330,8 @@ struct Body {
 }
 
 impl Body {
-    fn new(device: &wgpu::Device, look: &Look, detail: f32) -> Self {
-        let (corners, indices) = body::mesh(look, detail);
+    fn new(device: &wgpu::Device, shape: Shape, detail: f32) -> Self {
+        let (corners, indices) = shape.mesh(detail);
         let buffer = |contents: &[u8], usage| {
             device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("player"),
@@ -509,7 +508,7 @@ pub struct Scene {
     players: Pipelines,
     figure_layout: wgpu::BindGroupLayout,
     /// The simpler and the finer shape of everyone in the last frame.
-    bodies: HashMap<Look, [Body; 2]>,
+    bodies: HashMap<Shape, [Body; 2]>,
     sky: wgpu::RenderPipeline,
     highlight: wgpu::RenderPipeline,
     /// Set to show which block the player looks at.
@@ -920,10 +919,10 @@ impl Scene {
         );
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
         self.bodies
-            .retain(|look, _| players.iter().any(|player| player.look == *look));
+            .retain(|shape, _| players.iter().any(|player| player.shape == *shape));
         for player in players {
-            (self.bodies.entry(player.look)).or_insert_with(|| {
-                [SIMPLE, 1.0].map(|detail| Body::new(device, &player.look, detail))
+            (self.bodies.entry(player.shape)).or_insert_with(|| {
+                [SIMPLE, 1.0].map(|detail| Body::new(device, player.shape, detail))
             });
         }
         let players = (!players.is_empty()).then(|| {
@@ -936,7 +935,7 @@ impl Scene {
             People {
                 figures: players,
                 bodies: (players.iter())
-                    .map(|player| &self.bodies[&player.look])
+                    .map(|player| &self.bodies[&player.shape])
                     .collect(),
                 group: create_group(device, &self.figure_layout, &[buffer.as_entire_binding()]),
             }

@@ -56,6 +56,8 @@ pub enum Pattern {
     Tweed,
     Collar,
     Locs,
+    Wool,
+    Shorn,
 }
 
 #[derive(Clone, Copy)]
@@ -96,7 +98,7 @@ pub fn only(bone: Bone) -> Weights {
     between(bone, bone, 0.0)
 }
 
-fn between(from: Bone, to: Bone, part: f32) -> Weights {
+pub fn between(from: Bone, to: Bone, part: f32) -> Weights {
     [(from, 1.0 - part), (to, part), (to, 0.0)]
 }
 
@@ -175,7 +177,7 @@ fn smooth_ring(rings: &[Ring], at: f32) -> Ring {
     })
 }
 
-/// Collects the triangles of a person, counter-clockwise seen from outside.
+/// Collects the triangles of a person or an animal, counter-clockwise seen from outside.
 pub struct Builder {
     corners: Vec<Corner>,
     indices: Vec<u16>,
@@ -184,6 +186,18 @@ pub struct Builder {
 }
 
 impl Builder {
+    pub fn new(detail: f32) -> Self {
+        Self {
+            corners: Vec::new(),
+            indices: Vec::new(),
+            detail,
+        }
+    }
+
+    pub fn finish(self) -> (Vec<Corner>, Vec<u16>) {
+        (self.corners, self.indices)
+    }
+
     /// Adds a closed surface. `at` gives a place and where its pattern is, for how far along
     /// it is and how far around. It must be one point at each end.
     pub fn surface(
@@ -316,11 +330,7 @@ fn corner(position: Vec3, normal: Vec3, place: Vec3, paint: &Paint, weights: &We
 
 /// The triangles of a person. `detail` is 1 up close and less far away.
 pub fn mesh(look: &Look, detail: f32) -> (Vec<Corner>, Vec<u16>) {
-    let mut builder = Builder {
-        corners: Vec::new(),
-        indices: Vec::new(),
-        detail,
-    };
+    let mut builder = Builder::new(detail);
     add_head(&mut builder, look);
     hair::add(&mut builder, look);
     add_legs(&mut builder, look);
@@ -330,7 +340,7 @@ pub fn mesh(look: &Look, detail: f32) -> (Vec<Corner>, Vec<u16>) {
         // Hats are part of the hair, because they press it down.
         _ => {}
     }
-    (builder.corners, builder.indices)
+    builder.finish()
 }
 
 /// The surface of the head for a direction from its middle.
@@ -386,7 +396,7 @@ fn add_head(builder: &mut Builder, look: &Look) {
     }
 }
 
-fn mirror(rings: &[Ring], side: f32) -> Vec<Ring> {
+pub fn mirror(rings: &[Ring], side: f32) -> Vec<Ring> {
     let mirror = |&[x, y, z, wide, front, back]: &Ring| [x * side, y, z, wide, front, back];
     rings.iter().map(mirror).collect()
 }

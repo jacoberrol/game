@@ -412,7 +412,7 @@ fn smooth(x: f32) -> f32 {
 }
 
 /// Moves a joint from its place on the standing body to `to`, and turns around it.
-fn joint(from: Vec3, to: Vec3, turn: Quat) -> Affine3A {
+pub fn joint(from: Vec3, to: Vec3, turn: Quat) -> Affine3A {
     Affine3A::from_rotation_translation(turn, to - turn * from)
 }
 

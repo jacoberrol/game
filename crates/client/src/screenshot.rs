@@ -17,8 +17,8 @@ use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT};
 use game_draw::{
-    Camera, Daylight, Figure, Gpu, Highlight, Model, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
-    chunk_positions, columns_in_view,
+    Animal, Bearing, Camera, Daylight, Figure, Gpu, Highlight, Model, PEOPLE, Scene, Terrain,
+    VIEW_DISTANCE, Walk, chunk_positions, columns_in_view,
 };
 use game_proto::Refusal;
 use game_server::{ItemFiles, built_in_items};
@@ -260,6 +260,10 @@ enum Group {
     Walking,
     /// A few people in the landscape
     Landscape,
+    /// A sheep with its wool and a shorn one, beside a person
+    Sheep,
+    /// A herd of sheep in a meadow
+    Herd,
 }
 
 /// What happened before the page to choose a server is shown.
@@ -607,6 +611,15 @@ impl Studio {
                 (camera.yaw, camera.pitch) = (2.2, -0.13);
                 people_in_landscape(on_ground, &camera)
             }
+            Some(Group::Sheep) => {
+                // Nearer to the meadow that is in front of the camera.
+                let ahead = camera.direction().with_y(0.0).normalize();
+                let at = camera.position + ahead * 14.3;
+                camera.position = on_ground(at.x, at.z) + Vec3::Y * 1.4;
+                camera.pitch = -0.10;
+                sheep(on_ground, &camera)
+            }
+            Some(Group::Herd) => herd(on_ground, &camera),
             Some(group) => line_up(&camera, group == Group::Walking),
             None if options.close || options.doors || options.roofs => Vec::new(),
             None => {
@@ -1007,6 +1020,71 @@ fn people_in_landscape(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) ->
     (people.into_iter().zip(NAMES))
         .map(|(person, name)| place(person, name))
         .collect()
+}
+
+/// A sheep with its wool and a shorn one on both sides of a person, in front of the camera.
+fn sheep(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
+    let ahead = camera.direction().with_y(0.0).normalize();
+    let place = |away: f32, right: f32| {
+        let at = camera.position + ahead * away + camera.right() * right;
+        on_ground(at.x, at.z)
+    };
+    let look = PEOPLE.look_of(NAMES[0]);
+    let mut figures = vec![Figure::new(
+        look,
+        place(3.2, 0.0),
+        camera.yaw + 2.9,
+        &Walk::default(),
+    )];
+    for (shorn, right, turn) in [(false, -1.2, -2.2), (true, 1.2, 2.2)] {
+        let bearing = Bearing {
+            size: 1.0,
+            turn: 0.0,
+            grazing: 0.0,
+            phase: 0.0,
+            pace: 0.0,
+        };
+        let feet = place(3.0, right);
+        figures.push(Figure::animal(
+            Animal { shorn },
+            feet,
+            camera.yaw + turn,
+            &bearing,
+        ));
+    }
+    figures
+}
+
+/// Six sheep about 20 blocks in front of the camera. Two are shorn, and some graze or walk.
+fn herd(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
+    // How far ahead of the camera and to its right, where they look, whether they are shorn, how
+    // far the head is down, and how large the steps are.
+    let sheep = [
+        (18.5, -3.2, 1.3, false, 1.0, 0.0),
+        (20.5, -0.8, -1.8, false, 0.0, 0.0),
+        (18.8, 1.2, 1.9, true, 0.0, 1.0),
+        (21.5, 3.4, -1.2, false, 1.0, 0.0),
+        (16.4, 3.3, -1.0, true, 1.0, 0.0),
+        (19.4, 5.2, -2.3, false, 0.0, 1.0),
+    ];
+    let ahead = camera.direction().with_y(0.0).normalize();
+    let place = |(index, (away, right, turn, shorn, grazing, pace)): (
+        u8,
+        (f32, f32, f32, bool, f32, f32),
+    )| {
+        let at = camera.position + ahead * away + camera.right() * right;
+        let other = (f32::from(index) * 0.37).fract();
+        let bearing = Bearing {
+            size: 0.94 + 0.1 * other,
+            turn: other * 1.6 - 0.8,
+            grazing,
+            phase: other,
+            pace,
+        };
+        let feet = on_ground(at.x, at.z);
+        Figure::animal(Animal { shorn }, feet, camera.yaw + turn, &bearing)
+    };
+    (0..).zip(sheep).map(place).collect()
 }
 
 /// Where the camera is and which blocks are placed by hand, from a file like

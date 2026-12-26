@@ -1,4 +1,4 @@
-// Draws players.
+// Draws players and animals.
 
 // `Placed` in `figure.rs`. The bones are rows of matrices.
 struct Figure {
@@ -122,6 +122,8 @@ const SLEEVE = 13u;
 const TWEED = 14u;
 const COLLAR = 15u;
 const LOCS = 16u;
+const WOOL = 17u;
+const SHORN = 18u;
 
 // The color of the paint, and how much ink is on it.
 fn paint(input: VertexOutput, pixel: f32) -> vec4f {
@@ -265,6 +267,21 @@ fn paint(input: VertexOutput, pixel: f32) -> vec4f {
             let wound = abs(fract((p.y + p.x * 0.5) / 0.034) - 0.5) * 0.034;
             let mark = line(wound, 0.0010, pixel) * smoothstep(0.92, 0.75, p.z);
             return vec4f(color * inside, max(0.85 * groove, 0.5 * mark));
+        }
+        case WOOL: {
+            // Curls: arcs that hang down, here and there.
+            let at = p.xy / 0.105;
+            let random = hash22(floor(at) + 11.0);
+            let to = fract(at) - 0.38 - 0.24 * random;
+            let arc = abs(length(to) - 0.27) * 0.105;
+            let is_down = smoothstep(-0.05, 0.05, to.x * sign(p.x) + to.y * (random.y - 0.5));
+            return vec4f(color, 0.8 * line(arc, 0.0032, pixel) * is_down * step(0.40, random.x));
+        }
+        case SHORN: {
+            // Rows that the shears left.
+            let row = (fract(p.y / 0.055 + 0.15 * sin(p.x * 9.0)) - 0.5) * 0.055;
+            let drawn = smoothstep(0.45, 0.60, noise(vec2f(p.x * 16.0, floor(p.y / 0.055) * 3.7)));
+            return vec4f(color, 0.45 * line(row, 0.0022, pixel) * drawn);
         }
         case SLEEVE: {
             // Folds inside the elbow, and the seam of the cuff.
