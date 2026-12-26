@@ -3,6 +3,7 @@
 //! Network tasks reach it only through queues, and it never waits for them.
 
 mod blocks;
+mod claims;
 mod crafting;
 mod joining;
 mod player;
@@ -19,7 +20,8 @@ use game_core::building::{self, BlockRules, Target};
 use game_core::catalog::{Catalog, ItemNumbers};
 use game_core::inventory::Inventory;
 use game_core::movement::{self, Space, Spaces};
-use game_core::position::BlockPos;
+use game_core::plots::{self, Plots};
+use game_core::position::{BlockPos, PlotPos};
 use game_core::slope;
 use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
@@ -41,6 +43,7 @@ use crate::{Config, encode, log};
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
 const BUILDING: &str = include_str!("../../../data/building.toml");
+const PLOTS: &str = include_str!("../../../data/plots.toml");
 
 const STEP: Duration = Duration::from_millis(1000 / TICKS_PER_SECOND as u64);
 /// Positions go out 10 times a second.
@@ -143,6 +146,13 @@ struct Simulation {
     storages: HashMap<BlockPos, Inventory>,
     /// The storage blocks whose contents differ from the file.
     unsaved_storages: Unsaved<BlockPos>,
+    /// What land belongs to whom.
+    plots: Plots,
+    /// The owners whose estates differ from the file.
+    unsaved_estates: Unsaved<String>,
+    plot_settings: plots::Settings,
+    /// Where new players start.
+    spawn_plot: PlotPos,
     /// `None` if the world has no file.
     saver: Option<Saver>,
     /// The first step that may write again.
@@ -158,7 +168,7 @@ impl Simulation {
     ///
     /// If the catalog or another file in `data/`, which is built in, is invalid.
     fn new(config: Config, joins: Receiver<Join>) -> Self {
-        let (items, seed, numbers, known, storages, readers, saver) = match config.world {
+        let (items, seed, numbers, known, storages, plots, readers, saver) = match config.world {
             Some(file) => {
                 let saver = Saver::start(file.writer);
                 (
@@ -167,6 +177,7 @@ impl Simulation {
                     Some(file.numbers),
                     file.players,
                     file.storages,
+                    file.plots,
                     file.readers,
                     Some(saver),
                 )
@@ -174,7 +185,8 @@ impl Simulation {
             None => {
                 let (known, storages) = (HashMap::new(), HashMap::new());
                 let (seed, items) = (config.seed, config.items);
-                (items, seed, None, known, storages, Vec::new(), None)
+                let plots = Plots::default();
+                (items, seed, None, known, storages, plots, Vec::new(), None)
             }
         };
         let catalog = Catalog::parse(&items).expect("the catalog is valid");
@@ -240,6 +252,10 @@ impl Simulation {
             unsaved_players: Unsaved::default(),
             storages,
             unsaved_storages: Unsaved::default(),
+            plots,
+            unsaved_estates: Unsaved::default(),
+            plot_settings: plots::Settings::parse(PLOTS).expect("the plot settings are valid"),
+            spawn_plot: block.plot(),
             saver,
             next_save: 0,
             player_list: Frame::Binary(Bytes::new()),
@@ -267,6 +283,7 @@ impl Simulation {
         }
 
         for index in 0..self.players.len() {
+            self.allow_players(index);
             self.run_inputs(index);
         }
         self.close_storages();
@@ -372,6 +389,8 @@ impl Simulation {
             Some(Action::MoveItems(items)) => self.move_items(index, items),
             Some(Action::CloseStorage(_)) => self.players[index].open_storage = None,
             Some(Action::TurnDoor(door)) => self.turn_door(index, door),
+            Some(Action::ClaimPlot(plot)) => self.claim_plot(index, plot),
+            Some(Action::GiveUpPlot(plot)) => self.give_up_plot(index, plot),
             None => {}
         }
     }
@@ -399,6 +418,7 @@ impl Simulation {
             return;
         }
         self.players[index].send_refused();
+        self.players[index].send_estates(&self.plots);
         self.players[index].send_changed_blocks();
         if self.players[index].needs_inventory {
             let inventory = self.inventory_message(&self.players[index].inventory);

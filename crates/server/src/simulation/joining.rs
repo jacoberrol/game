@@ -79,7 +79,7 @@ impl Simulation {
             if let Some(account) = join.account {
                 log(format!("{} joined with account {account}", join.name));
             }
-            self.players.push(Player::new(
+            let mut player = Player::new(
                 id,
                 join.name,
                 state,
@@ -87,7 +87,9 @@ impl Simulation {
                 join.outbound,
                 replace,
                 self.everything.clone(),
-            ));
+            );
+            player.new_estates = self.plots.owners().map(str::to_owned).collect();
+            self.players.push(player);
             any = true;
         }
         any

@@ -421,6 +421,9 @@ async fn pass_on_messages(
         };
         let delivered = match next {
             Some(Message::Input(input)) => requests.send(PlayerRequest::Input(input)).await.is_ok(),
+            Some(Message::AllowPlayer(player)) => {
+                requests.send(PlayerRequest::Allow(player)).await.is_ok()
+            }
             Some(Message::Ping(ping)) => {
                 let pong = encode(server_message::Message::Pong(Pong { id: ping.id }));
                 outbound.send(pong).await.is_ok()

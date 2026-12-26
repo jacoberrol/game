@@ -10,6 +10,7 @@ use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
 use game_core::inventory::Inventory;
 use game_core::movement::{self, Input, Settings, Spaces};
+use game_core::plots::Plots;
 use game_core::position::BlockPos;
 use game_draw::{Figure, Material, PEOPLE, Terrain, VIEW_DISTANCE, is_in_air, on_slope};
 use game_proto::input::Action;
@@ -79,6 +80,10 @@ pub struct Game {
     closing: bool,
     others: Players,
     names: HashMap<u32, String>,
+    /// The player's own ID.
+    id: u32,
+    /// What land belongs to whom.
+    plots: Plots,
     outbound: UnboundedSender<client_message::Message>,
     /// How far off the prediction was at each update, in blocks.
     #[cfg(test)]
@@ -320,6 +325,8 @@ impl Game {
             closing: false,
             others: Players::default(),
             names: HashMap::new(),
+            id: joined.id,
+            plots: Plots::default(),
             outbound: joined.outbound,
             #[cfg(test)]
             corrections: Vec::new(),
@@ -376,6 +383,11 @@ impl Game {
                     digging.refusal = Some(reason);
                 }
             }
+            Event::Estates(estates) => {
+                for (owner, estate) in estates {
+                    self.plots.set(owner, estate);
+                }
+            }
             // Handled by the session.
             Event::Positions(_) | Event::Joined(_) | Event::Disconnected { .. } => {}
         }
@@ -413,6 +425,12 @@ impl Game {
                 self.notices.refused(reason, now);
             }
         }
+    }
+
+    /// Whether the land allows the player to change this block. The server decides it again.
+    fn may_change(&self, block: BlockPos) -> bool {
+        let name = self.names.get(&self.id);
+        name.is_none_or(|name| self.plots.may_change(name, block))
     }
 
     /// The item of a storage block and its limit, or `None` if there is no storage.
@@ -518,7 +536,9 @@ impl Game {
                 block,
                 first,
                 refusal: None,
-            }));
+            }))
+            // The server says why nothing happens.
+            .filter(|digging| self.may_change(digging.block));
         Some(Action::Dig(position(block)))
     }
 
@@ -656,8 +676,8 @@ mod tests {
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use game_draw::Camera;
     use game_proto::{
-        BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, ItemFile, PlayerList, Pong,
-        Positions, ServerMessage, Welcome, server_message,
+        AllowPlayer, BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, ItemFile, PlayerList,
+        Pong, Positions, ServerMessage, Welcome, server_message,
     };
     use game_server::{ClockOptions, Config, Logins, WorldFile, built_in_items};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1966,6 +1986,58 @@ mod tests {
         assert_eq!(game.terrain.block(ground), kind);
         assert_eq!(game.inventory.total(), settings.carry_limit());
         drop(session);
+        stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn land_of_someone_else_is_not_dug_until_they_allow_it() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("test.world");
+        drop(WorldFile::open(&world, None).unwrap());
+        // Ann owns everything in the middle of the world.
+        let file = rusqlite::Connection::open(&world).unwrap();
+        for (x, z) in (28..36).flat_map(|x| (28..36).map(move |z| (x, z))) {
+            let sql = "INSERT INTO plots VALUES (?, ?, 'Ann', ?)";
+            file.execute(sql, (x, z, (x, z) == (28, 28))).unwrap();
+        }
+        file.close().unwrap();
+        let (address, stop) = start_saving_server(&world).await;
+        let (mut ann, mut ben) = (join(address, "Ann"), join(address, "Ben"));
+        for session in [&mut ann, &mut ben] {
+            play_until(session, "land", can_walk).await;
+            Walk::settle(session).await;
+        }
+
+        let down = Input {
+            pitch: -1.5,
+            ..Input::default()
+        };
+        let dig = Hands {
+            dig: true,
+            ..Hands::default()
+        };
+        let not_yours = [Notice::Refused(Refusal::NotYourLand)];
+        ben.game_mut().unwrap().take_noises();
+        let told = |session: &Session| notices(session, Instant::now()) == not_yours;
+        hold(&mut ben, down, dig, told).await;
+        // Neither the ring nor the sounds pretend that it works.
+        let end = Instant::now() + Duration::from_millis(300);
+        hold(&mut ben, down, dig, |session| {
+            assert_eq!(session.digging(Instant::now()), None);
+            Instant::now() > end
+        })
+        .await;
+        assert_eq!(ben.game_mut().unwrap().take_noises(), []);
+
+        let allow = AllowPlayer {
+            name: "Ben".to_owned(),
+            allowed: true,
+        };
+        let allow = client_message::Message::AllowPlayer(allow);
+        ann.game.as_ref().unwrap().outbound.send(allow).unwrap();
+        let has_dug = |session: &Session| session.game.as_ref().unwrap().inventory.total() > 0;
+        hold(&mut ben, down, dig, has_dug).await;
+        drop((ann, ben));
         stop().await;
     }
 

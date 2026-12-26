@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use game_core::chunk::Chunk;
 use game_core::inventory::Inventory;
-use game_core::position::BlockPos;
+use game_core::plots::{Estate, Plots};
+use game_core::position::{BlockPos, PlotPos};
 use game_proto::input::Action;
 use game_proto::server_message::Message;
 use game_proto::{
-    ChangedBlock, ChunkColumn, ColumnPosition, Craft, Input, MAX_CHANGED_BLOCKS, MoveItems, Place,
-    Positions, Refusal, ServerMessage, StorageClosed, StorageContents, TurnDoor, Vector,
+    ChangedBlock, ChunkColumn, ColumnPosition, Craft, Input, MAX_CHANGED_BLOCKS, MAX_ESTATES,
+    MoveItems, Place, Positions, Refusal, ServerMessage, StorageClosed, StorageContents, TurnDoor,
+    Vector,
 };
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
@@ -77,6 +79,8 @@ pub struct Client {
     pub lost_storages: u32,
     /// Why the last action was refused, until a test takes it.
     pub refusal: Option<Refusal>,
+    /// What the client knows about the land of everyone.
+    pub plots: Plots,
 }
 
 impl Game {
@@ -113,6 +117,7 @@ impl Game {
             simulation.world.unsaved.iter().next().is_none()
                 && simulation.unsaved_players.iter().next().is_none()
                 && simulation.unsaved_storages.iter().next().is_none()
+                && simulation.unsaved_estates.iter().next().is_none()
         });
     }
 
@@ -169,6 +174,7 @@ impl Game {
             storage: None,
             lost_storages: 0,
             refusal: None,
+            plots: Plots::default(),
         }
     }
 
@@ -257,8 +263,20 @@ impl Client {
                     self.lost_storages += 1;
                 }
                 Message::Refused(refused) => {
-                    assert!((1..=self.last_number).contains(&refused.input));
+                    assert!(refused.input <= self.last_number);
                     self.refusal = Some(refused.reason());
+                }
+                Message::Estates(message) => {
+                    assert!((1..=MAX_ESTATES).contains(&message.estates.len()));
+                    for estate in message.estates {
+                        let plots = estate.plots.iter();
+                        let plots = plots.map(|plot| PlotPos::new(plot.x, plot.z).unwrap());
+                        let known = Estate {
+                            plots: plots.collect(),
+                            allowed: estate.allowed.into_iter().collect(),
+                        };
+                        self.plots.set(estate.owner, known);
+                    }
                 }
                 other => panic!("unexpected {other:?}"),
             }
@@ -433,6 +451,7 @@ impl Game {
         self.simulation.step();
         client.read();
         assert_eq!(self.named(&client.inventory), self.carried(client));
+        assert_eq!(client.plots, self.simulation.plots);
         // Without one, the client can still show the one it closed itself.
         if let Some(pos) = self.player(client).open_storage {
             let (known, contents) = client.storage.as_ref().unwrap();

@@ -1,14 +1,16 @@
 //! One player on the server: what they do and have, and what they were already told.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use game_core::inventory::Inventory;
 use game_core::movement;
-use game_core::position::BlockPos;
+use game_core::plots::Plots;
+use game_core::position::{BlockPos, PlotPos};
 use game_proto::input::Action;
 use game_proto::{
-    ChangedBlock, ChangedBlocks, ColumnPosition, DropColumns, Flight, Input, MAX_CHANGED_BLOCKS,
-    Refusal, Refused, StorageClosed, server_message,
+    AllowPlayer, ChangedBlock, ChangedBlocks, ColumnPosition, DropColumns, Estate, Estates, Flight,
+    Input, MAX_CHANGED_BLOCKS, MAX_ESTATES, PlotPosition, Refusal, Refused, StorageClosed,
+    server_message,
 };
 use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -33,6 +35,7 @@ pub(super) const REQUEST_QUEUE: usize = 64;
 /// What a joined player asks the simulation for.
 pub enum PlayerRequest {
     Input(Input),
+    Allow(AllowPlayer),
     /// The content of a pong of the WebSocket.
     Pong(Bytes),
 }
@@ -55,6 +58,8 @@ pub(super) struct Player {
     requests: mpsc::Receiver<PlayerRequest>,
     /// Inputs that have not run yet, oldest first.
     pub(super) waiting: VecDeque<Input>,
+    /// Whom the player allowed or removed since the last step.
+    pub(super) allowing: Vec<AllowPlayer>,
     /// How many inputs may run now. It grows by one each step, so that nobody moves faster
     /// than real time.
     pub(super) allowance: u32,
@@ -86,6 +91,8 @@ pub(super) struct Player {
     /// Why the last action was refused, if the player was not told yet. Only one waits, so that
     /// nobody can fill their queue with these.
     refused: Option<Refused>,
+    /// The owners of estates of which the player does not know the newest state.
+    pub(super) new_estates: BTreeSet<String>,
 }
 
 pub(super) struct Digging {
@@ -123,6 +130,7 @@ impl Player {
             digging: None,
             requests,
             waiting: VecDeque::new(),
+            allowing: Vec::new(),
             allowance: 0,
             behind: 0,
             last_input: 0,
@@ -139,6 +147,7 @@ impl Player {
             needs_storage: false,
             lost_storage: None,
             refused: None,
+            new_estates: BTreeSet::new(),
         }
     }
 
@@ -166,6 +175,7 @@ impl Player {
         for _ in 0..REQUEST_QUEUE {
             match self.requests.try_recv() {
                 Ok(PlayerRequest::Input(input)) => self.waiting.push_back(input),
+                Ok(PlayerRequest::Allow(player)) => self.allowing.push(player),
                 Ok(PlayerRequest::Pong(content)) => self.pace.pong(&content, step),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => return false,
@@ -225,6 +235,7 @@ impl Player {
             + usize::from(self.needs_storage && self.open_storage.is_some())
             + usize::from(self.lost_storage.is_some())
             + usize::from(self.refused.is_some())
+            + self.new_estates.len().div_ceil(MAX_ESTATES)
     }
 
     /// Sends the blocks that changed, as far as the queue has room.
@@ -276,6 +287,34 @@ impl Player {
             let message = server_message::Message::Refused(refused);
             if self.outbound.try_send(encode(message)).is_ok() {
                 self.refused = None;
+            }
+        }
+    }
+
+    /// Sends the estates that changed, as far as the queue has room.
+    pub(super) fn send_estates(&mut self, plots: &Plots) {
+        while !self.new_estates.is_empty() {
+            let owners = self.new_estates.iter().take(MAX_ESTATES);
+            let estates = owners.map(|owner| {
+                let estate = plots.estate(owner).cloned().unwrap_or_default();
+                let plot = |plot: PlotPos| PlotPosition {
+                    x: plot.x() as i32,
+                    z: plot.z() as i32,
+                };
+                Estate {
+                    owner: owner.clone(),
+                    plots: estate.plots.into_iter().map(plot).collect(),
+                    allowed: estate.allowed.into_iter().collect(),
+                }
+            });
+            let estates: Vec<_> = estates.collect();
+            let sent = estates.len();
+            let message = server_message::Message::Estates(Estates { estates });
+            if self.outbound.try_send(encode(message)).is_err() {
+                return;
+            }
+            for _ in 0..sent {
+                self.new_estates.pop_first();
             }
         }
     }

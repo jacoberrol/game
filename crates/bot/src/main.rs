@@ -1,6 +1,7 @@
 //! Headless client that walks around or builds, and measures round-trip delay and bandwidth.
 
 mod build;
+mod claim;
 mod walk;
 
 use std::collections::{HashSet, VecDeque};
@@ -14,8 +15,8 @@ use futures_util::{SinkExt, StreamExt};
 use game_core::address::is_this_computer;
 use game_core::position::BlockPos;
 use game_proto::{
-    ClientMessage, Hello, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Ping, ServerMessage, Welcome,
-    client_message, server_message,
+    AllowPlayer, ClientMessage, Hello, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Ping,
+    ServerMessage, Welcome, client_message, server_message,
 };
 use prost::Message as _;
 use tokio::net::TcpStream;
@@ -26,6 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::build::Builder;
+use crate::claim::Claimer;
 use crate::walk::Walker;
 
 /// Time between inputs. The server runs 20 steps a second.
@@ -57,6 +59,12 @@ struct Args {
     /// Dig and place blocks around the start instead of walking
     #[arg(long)]
     build: bool,
+    /// Claim the plots that the bot comes to
+    #[arg(long)]
+    claim: bool,
+    /// Allow this player to change what the bot claims
+    #[arg(long, value_name = "NAME", requires = "claim")]
+    allow: Option<String>,
     /// Read an invite code for each bot from the input, one on each line
     #[arg(long)]
     invite: bool,
@@ -163,11 +171,13 @@ async fn run_bot(args: Arc<Args>, number: u32, invite_code: String) -> Option<(R
             return None;
         }
     };
+    let mut claimer = (args.claim).then(|| Claimer::new(name.clone()));
     let result = play(
         &args,
         connection,
         &mut walker,
         builder.as_mut(),
+        claimer.as_mut(),
         &mut report,
     )
     .await;
@@ -278,6 +288,7 @@ async fn play(
     mut connection: Connection,
     walker: &mut Walker,
     mut builder: Option<&mut Builder>,
+    mut claimer: Option<&mut Claimer>,
     report: &mut Report,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     use server_message::Message;
@@ -293,6 +304,14 @@ async fn play(
     steps.set_missed_tick_behavior(MissedTickBehavior::Burst);
     let mut last_land = start;
     let mut columns = HashSet::new();
+    if let Some(name) = args.allow.clone() {
+        let allow = AllowPlayer {
+            name,
+            allowed: true,
+        };
+        let allow = client_message::Message::AllowPlayer(allow);
+        send(&mut connection, allow, report).await?;
+    }
 
     while next_ping.is_some() || !waiting.is_empty() {
         let deadline = waiting.front().map(|(_, sent)| *sent + args.pong_timeout);
@@ -311,6 +330,9 @@ async fn play(
                     walker.update(&positions);
                     if let Some(builder) = &mut builder {
                         builder.update(&positions);
+                    }
+                    if let Some(claimer) = &mut claimer {
+                        claimer.update(&positions);
                     }
                 }
                 Message::ChunkColumn(column) => {
@@ -348,7 +370,13 @@ async fn play(
                 Message::Inventory(inventory) => if let Some(builder) = &mut builder {
                     builder.carry(inventory);
                 },
-                Message::PlayerList(_) | Message::Refused(_) => {}
+                Message::Estates(estates) => if let Some(claimer) = &claimer {
+                    claimer.estates(&estates);
+                },
+                Message::Refused(refused) => if let Some(claimer) = &claimer {
+                    claimer.refused(&refused);
+                },
+                Message::PlayerList(_) => {}
                 Message::Welcome(_) => return Err("welcomed twice".into()),
                 Message::StorageContents(_)
                 | Message::StorageClosed(_) => return Err("an answer without a request".into()),
@@ -383,6 +411,11 @@ async fn play(
                     && report.walking.is_some()
                 {
                     builder.act(&mut input);
+                }
+                if let Some(claimer) = &mut claimer
+                    && report.walking.is_some()
+                {
+                    claimer.act(&mut input);
                 }
                 let input = client_message::Message::Input(input);
                 send(&mut connection, input, report).await?;

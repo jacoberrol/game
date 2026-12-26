@@ -122,6 +122,21 @@ async fn reports_round_trips_with_the_real_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_bot_claims_land_and_prints_the_answers() {
+    let (listener, url) = listen().await;
+    tokio::spawn(game_server::serve(listener, Config::default()));
+
+    // It gets no further than the land around the start in this time, and nobody else was here.
+    let output = run_bot(&url, &["--duration", "6", "--claim", "--allow", "nobody"]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    for answer in ["REFUSAL_UNKNOWN_PLAYER", "REFUSAL_PLOT_NEAR_SPAWN"] {
+        assert!(stdout.contains(answer), "{stdout}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn fails_when_a_pong_is_missing() {
     let url = start_silent_server(None).await;
 

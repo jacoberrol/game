@@ -18,13 +18,13 @@ impl Simulation {
         let Some(Target { block: pos, .. }) = self.target(player) else {
             return;
         };
+        if block_pos(block) != Some(pos) || !self.may_change(index, pos) {
+            return;
+        }
         let block_there = self.world.block(pos);
         let Some(dig) = block_there.and_then(|block| self.rules.dig(block)) else {
             return;
         };
-        if block_pos(block) != Some(pos) {
-            return;
-        }
         let steps = match digging {
             Some(digging) if digging.block == pos => digging.steps + 1,
             _ => 1,
@@ -52,9 +52,10 @@ impl Simulation {
         let (Some(place), Some(side)) = (target.in_front(), target.side) else {
             return;
         };
-        if position.and_then(block_pos) != Some(place) {
+        if position.and_then(block_pos) != Some(place) || !self.may_change(index, place) {
             return;
         }
+        let player = &self.players[index];
         let Ok(block) = u16::try_from(item) else {
             return;
         };
@@ -94,6 +95,10 @@ impl Simulation {
         let Some(pos) = target.filter(|&pos| position.and_then(block_pos) == Some(pos)) else {
             return;
         };
+        // All blocks of a door are above each other, so they are in the same plot.
+        if !self.may_change(index, pos) {
+            return;
+        }
         let (players, block_at) = (self.positions(), |pos| self.world.block(pos));
         let parts = (self.rules).turn_door(&self.movement, pos, open, &players, block_at);
         let Some(parts) = parts else {
