@@ -7,9 +7,9 @@ use game_core::catalog::{Catalog, Recipe};
 use game_core::inventory::{Inventory, InventoryError};
 use game_proto::Craft;
 
-use crate::hud::{self, Slot, paper};
-use crate::icons::Icons;
-use crate::page::{
+use crate::screens::hud::{self, Slot, paper};
+use crate::screens::icons::Icons;
+use crate::screens::page::{
     Groups, MISSING, PALE_INK, Style, amount, draw_fold, draw_groups, draw_header, draw_page,
     group, plain, press, scroll, strong, total_text, width, write,
 };
@@ -360,8 +360,8 @@ pub mod tests {
     use game_core::catalog::ITEMS;
 
     use super::*;
-    use crate::map::Map;
-    use crate::page::{self, is_typing, thousands};
+    use crate::screens::map::Map;
+    use crate::screens::page::{self, is_typing, thousands};
 
     /// A page without a window.
     pub struct Page {

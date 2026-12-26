@@ -39,6 +39,27 @@ docs/                these documents, and a guide to make an item for people who
 - Everything else that a player sees or does goes in `client`: it talks to the server, decides
   what is shown, and draws the pages, the bar and the names over the picture with `egui`.
 
+The files in `crates/client/src` are sorted by what they are for:
+
+- `game` is what the client knows about the game: the session, prediction, players, the bar, explored
+  land and what there is to hear. It uses no screens, keys, `egui`, `winit` or `wgpu`. `Terrain` is
+  in `draw`, so that the land is stored only once.
+- `screens` is everything drawn over the world: the pages, the map, the bar and texts. It knows no
+  network and no window. The page to choose a server joins through `Session`.
+- `control` is the keys and the mouse. `control/keys.rs` says what each key does, and `Controls` remembers
+  what is held, pressed and chosen until the next tick.
+- Next to them is what connects these or fits none: `window.rs` runs the game and passes everything
+  on, `network.rs` talks to the server, `sound.rs` and `audio.rs` make and play sounds, and
+  `screenshot.rs` and `preview.rs` draw without a game.
+
+Only tests cross these lines. Those of the session also use pages, to play as a player does.
+
+A choice travels from a screen to the server like this: a page keeps what was clicked.
+After each frame, the window calls `Controls::choose`, and `Page::choose` puts it into `Hands`. The next
+tick gives these `Hands` to `Session::tick`, which makes them an action of the input with the next number.
+`network.rs` sends it. Only the answer of the server changes the game, and the page shows it when it
+follows the game.
+
 ## Items and recipes
 
 New items and recipes must be easy to add. The code never names a specific item; it reads
@@ -117,7 +138,7 @@ inputs = { ore = 1, coal = 1 }
   or `leaves`. An item without one sounds like `earth`. How a material sounds is in code, in
   `crates/client/src/sound.rs`.
 - **The server sends the catalog when a player joins.** New items therefore appear without a
-  client update, also in an existing world. A test in `crates/client/src/session.rs` does this.
+  client update, also in an existing world. A test in `crates/client/src/game/session.rs` does this.
   The crafting menu, market and workshops are all built from the catalog.
 - **IDs are permanent.** Items have text IDs. Each world saves its own mapping from text ID
   to the compact number stored in chunks, so adding or reordering items never corrupts a
@@ -376,7 +397,7 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
   positions move the player once: in the test by up to 1.4 blocks with a round trip of 100 ms and
   2.1 with 300 ms, and further over a deep hole. The view does not jump but gets there within
   0.1 s. Only a correction of more than 4 blocks jumps. The test is in
-  `crates/client/src/prediction/tests/busy_builder.rs`.
+  `crates/client/src/game/prediction/tests/busy_builder.rs`.
 - An inventory is always sent as a whole, after each change.
 - An input can dig, place, craft, turn a door, or open, use or close a storage. `TurnDoor` says
   whether the door should be open afterwards, so that two players who press at the same time
@@ -427,7 +448,7 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 - With 100 ms of delay, jitter and 5 Mbit/s, a player among 19 others who walk and build got
   positions at least every 0.13 s, and no prediction was wrong. At 256 kbit/s, land took 45 s to
   arrive, and until then positions came at least every 0.6 s and were 0.7 s old. The tests are in
-  `crates/client/src/session/tests/slow_line.rs`.
+  `crates/client/src/game/session/tests/slow_line.rs`.
 
 **Why not gRPC:** VMs on exe.dev have no public IP, and traffic arrives through an HTTPS
 proxy. That proxy forwards HTTP/1.1 only, and gRPC needs HTTP/2. A WebSocket through the
@@ -610,7 +631,7 @@ cargo play --server <url>                          # join from then on
   what it shows and a `draw` function made of these parts, and add it to `Page`. The compiler then
   lists the places in `page.rs` where the page has to follow the game or hand over a choice. If a
   key opens the page, add a `PageKeys`, use it in `Page::new`, and give it its key in `page_of` in
-  `window.rs`. A choice for the server is a field of `Hands`.
+  `control/keys.rs`. A choice for the server is a field of `Hands`.
 - `notices.rs` compares each inventory with the one before to tell what was picked up. The same
   item adds up in one message until 2 seconds after the last. What the player crafts or takes out of a
   storage is not told. What the server refuses is told in the same place, by `reason` in `hud.rs`, and

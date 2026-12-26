@@ -163,7 +163,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::tests::MOVEMENT;
+    use crate::game::world::tests::MOVEMENT;
 
     mod busy_builder;
 

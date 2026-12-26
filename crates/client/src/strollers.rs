@@ -341,7 +341,7 @@ mod tests {
     use game_draw::PEOPLE;
 
     use super::*;
-    use crate::world::tests::MOVEMENT;
+    use crate::game::world::tests::MOVEMENT;
 
     const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
     /// Blocks a second.

@@ -13,8 +13,8 @@ use game_draw::{
 use game_server::built_in_items;
 use glam::Vec3;
 
+use crate::game::world::World;
 use crate::screenshot::{CLOCK, MOVEMENT, SEED, WORLDGEN};
-use crate::world::World;
 
 /// Time to make new land in one frame. More could make the frame late.
 pub const WORK_TIME: Duration = Duration::from_millis(4);

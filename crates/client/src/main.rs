@@ -3,41 +3,25 @@
 // Otherwise, a double click would open a terminal too.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod address;
 mod app_icon;
 mod audio;
 mod backdrop;
-mod bar;
 mod canvas;
-mod explored;
-mod hud;
-mod icons;
-mod inventory;
-mod land;
+mod control;
+mod game;
 mod limiter;
 mod login;
-mod map;
-mod menu;
 mod network;
-mod noise;
-mod notices;
-mod overlay;
-mod page;
-mod players;
-mod prediction;
 mod preview;
+mod screens;
 mod screenshot;
-mod server_clock;
-mod session;
 mod solo;
 mod sound;
-mod start_page;
 mod start_window;
-mod storage;
 mod strollers;
 mod tell;
-mod time_skip;
 mod window;
-mod world;
 
 use std::error::Error;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -48,10 +32,11 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use game_server::ClockOptions;
 
+use crate::game::bar;
+use crate::game::session::Session;
 use crate::login::Login;
-use crate::session::Session;
+use crate::screens::start_page::StartPage;
 use crate::solo::Solo;
-use crate::start_page::StartPage;
 use crate::window::{Files, First};
 
 /// The name of players who did not choose one.
@@ -67,7 +52,7 @@ struct Args {
         long,
         value_name = "URL",
         overrides_with = "server",
-        value_parser = network::check_url
+        value_parser = address::check_url
     )]
     server: Option<String>,
     /// Play alone in a world of your own, without a server

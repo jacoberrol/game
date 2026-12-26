@@ -45,8 +45,8 @@ pub mod tests {
     use game_core::catalog::ITEMS;
     use game_proto::ItemFile;
 
-    pub const MOVEMENT: &str = include_str!("../../../data/movement.toml");
-    pub const BUILDING: &str = include_str!("../../../data/building.toml");
+    pub const MOVEMENT: &str = include_str!("../../../../data/movement.toml");
+    pub const BUILDING: &str = include_str!("../../../../data/building.toml");
 
     /// All items, as the server sends them.
     pub fn item_files() -> Vec<ItemFile> {

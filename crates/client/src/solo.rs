@@ -23,7 +23,7 @@ impl Solo {
     /// Starts the world in the file `world`, or without one, a new world that is not saved. With
     /// `everything`, players have every item without limit, and a [`Session`] has to know it.
     ///
-    /// [`Session`]: crate::session::Session
+    /// [`Session`]: crate::game::session::Session
     pub fn start(
         world: Option<&Path>,
         seed: Option<u64>,

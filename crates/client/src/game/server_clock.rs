@@ -44,7 +44,7 @@ mod tests {
 
     use super::*;
 
-    const SETTINGS: &str = include_str!("../../../data/clock.toml");
+    const SETTINGS: &str = include_str!("../../../../data/clock.toml");
     const START: f64 = 1_800_000_000.0;
 
     /// The clock of a server `seconds` after the start.

@@ -9,8 +9,8 @@ use winit::event::WindowEvent;
 
 use crate::backdrop::{Backdrop, WORK_TIME};
 use crate::canvas::{Canvas, Frame};
-use crate::overlay;
-use crate::start_page::{Joined, ROOM, StartPage};
+use crate::screens::overlay;
+use crate::screens::start_page::{Joined, ROOM, StartPage};
 use crate::window::UPLOAD_LIMIT;
 
 /// How often to look for an answer of the server, and to try again to draw a hidden window.

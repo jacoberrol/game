@@ -7,14 +7,14 @@ use game_core::inventory::Inventory;
 use game_core::position::BlockPos;
 use game_proto::MoveItems;
 
-use crate::hud::{self, Slot};
-use crate::icons::Icons;
-use crate::overlay::INK;
-use crate::page::{
+use crate::game::session::position;
+use crate::screens::hud::{self, Slot};
+use crate::screens::icons::Icons;
+use crate::screens::overlay::INK;
+use crate::screens::page::{
     MISSING, PALE_INK, amount, draw_fold, draw_page, plain, press, scroll, strong, thousands,
     total_text, width, write,
 };
-use crate::session::position;
 
 /// Sizes in points.
 const ROW: f32 = 50.0;
@@ -318,8 +318,8 @@ pub mod tests {
     use game_core::catalog::ITEMS;
 
     use super::*;
-    use crate::menu::tests::Page;
-    use crate::page;
+    use crate::screens::menu::tests::Page;
+    use crate::screens::page;
 
     /// Clicks a button of an item: on the left or upper side, which puts it in, or on the other.
     pub fn click(page: &mut Page, put_in: bool, item: &str, button: &str) {

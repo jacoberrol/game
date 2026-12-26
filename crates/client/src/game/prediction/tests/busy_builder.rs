@@ -9,8 +9,8 @@ use game_core::building::{self, BlockRules};
 use game_core::catalog::{AIR, Catalog, ITEMS, ItemNumbers};
 
 use super::*;
-use crate::world::World;
-use crate::world::tests::BUILDING;
+use crate::game::world::World;
+use crate::game::world::tests::BUILDING;
 
 /// Milliseconds between two steps of the server. Positions go out in every other one.
 const STEP: u64 = TICK.as_millis() as u64;

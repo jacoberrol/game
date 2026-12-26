@@ -14,8 +14,8 @@ use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundS
 use kira::track::MainTrackBuilder;
 use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, Tween};
 
+use crate::game::noise::Noise;
 use crate::limiter::Limiter;
-use crate::noise::Noise;
 use crate::sound::{RATE, Sound};
 
 /// How many of each sound are made, so that it differs from one time to the next.
@@ -292,8 +292,8 @@ mod tests {
     use kira::backend::Renderer;
 
     use super::*;
+    use crate::game::noise::tests::walk_over_hills;
     use crate::limiter::{HIGHEST, START};
-    use crate::noise::tests::walk_over_hills;
     use crate::sound::tests::{Levels, levels};
 
     const HIT: Sound = Sound::Hit(Material::Stone);
