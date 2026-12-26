@@ -1,7 +1,7 @@
 //! Draws a fixed scene to PNG files without a window: the terrain around spawn with a sample
 //! player, a small house from close up, or a group of people. A series of files shows what flickers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT};
 use game_draw::{
     Camera, Daylight, Figure, Gpu, Highlight, Model, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
-    chunk_positions, columns_in_view,
+    chunk_positions, columns_in_view, looks,
 };
 use game_proto::Refusal;
 use game_server::{ItemFiles, built_in_items};
@@ -36,7 +36,7 @@ use crate::screens::hud::{self, Hud};
 use crate::screens::icons::Icons;
 use crate::screens::inventory::InventoryPage;
 use crate::screens::land::LandPage;
-use crate::screens::map::Map;
+use crate::screens::map::{Map, ZOOMS};
 use crate::screens::menu::Menu;
 use crate::screens::overlay::{self, Contents, Name};
 use crate::screens::page::{self, Page};
@@ -227,6 +227,11 @@ pub struct Options {
         allow_negative_numbers = true
     )]
     land: Option<Vec<i32>>,
+    /// Zoom the large map out so many times, where 3 shows the whole world. The land of a few made-up
+    /// walks is explored
+    #[arg(long, value_name = "TIMES", requires = "land",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(ZOOMS)))]
+    zoom: Option<u32>,
     /// Show whose land the camera is on, as on entering it
     #[arg(long, requires = "screenshot")]
     entered: bool,
@@ -249,6 +254,44 @@ const SAMPLE_LAND: [(IVec2, &str, Land); 6] = [
     (IVec2::new(4, 1), "Oliver", Land::Other),
     (IVec2::new(4, 0), "Merlin", Land::Other),
     (IVec2::new(4, -1), "Merlin", Land::Other),
+];
+
+/// Made-up walks through places, counted in blocks from the start. The first was before the game
+/// remembered how land looks.
+const WALKS: [&[[f32; 2]]; 5] = [
+    &[
+        [0.0, 0.0],
+        [-260.0, 330.0],
+        [-190.0, 640.0],
+        [-420.0, 830.0],
+    ],
+    &[
+        [0.0, 0.0],
+        [240.0, -130.0],
+        [330.0, -420.0],
+        [640.0, -560.0],
+        [890.0, -380.0],
+    ],
+    &[
+        [330.0, -420.0],
+        [290.0, -770.0],
+        [-110.0, -830.0],
+        [-300.0, -560.0],
+        [0.0, 0.0],
+    ],
+    &[
+        [0.0, 0.0],
+        [310.0, 190.0],
+        [560.0, 170.0],
+        [700.0, 420.0],
+        [430.0, 600.0],
+    ],
+    &[
+        [0.0, 0.0],
+        [-330.0, -90.0],
+        [-640.0, 60.0],
+        [-800.0, -190.0],
+    ],
 ];
 
 /// Which people to draw, and what they do.
@@ -667,6 +710,11 @@ impl Studio {
             let sample = Owners::from(sample);
             if options.map || options.land.is_some() {
                 map.start(&catalog, &numbers);
+                if options.zoom.is_some() {
+                    let mut land = Terrain::new(looks(&catalog, &numbers, &world.spaces).0, 0.0);
+                    walk_far(&mut map, &mut land, &generator, &sample);
+                    map.explored.enter(spawn.xz());
+                }
                 let here = camera.position.xz();
                 // The player came from the southwest.
                 for away in [vec2(-60.0, 90.0), vec2(-20.0, 40.0), Vec2::ZERO] {
@@ -684,11 +732,10 @@ impl Studio {
             }
             if let Some(&[x, z]) = options.land.as_deref() {
                 let chosen = start + IVec2::new(x, z);
-                page = Some(Page::Land(Box::new(LandPage::sample(
-                    chosen,
-                    owner(chosen),
-                    options.full.then(|| hud::reason(Refusal::PlotApart)),
-                ))));
+                let refusal = options.full.then(|| hud::reason(Refusal::PlotApart));
+                let mut land = LandPage::sample(chosen, owner(chosen), refusal);
+                land.zoom = options.zoom.unwrap_or(0);
+                page = Some(Page::Land(Box::new(land)));
             }
         }
         if let Some(progress) = options.building {
@@ -860,6 +907,36 @@ impl Studio {
             },
         );
         paper.finish(gpu, encoder)
+    }
+}
+
+/// Explores the land of the made-up walks, which are never quite straight.
+fn walk_far(map: &mut Map, land: &mut Terrain, generator: &WorldGenerator, owners: &Owners) {
+    let start = generator.spawn();
+    let start = vec2(start.x() as f32, start.z() as f32);
+    let mut columns = HashSet::new();
+    for (number, places) in WALKS.iter().enumerate() {
+        for ends in places.windows(2) {
+            let [from, to] = [0, 1].map(|end| start + Vec2::from(ends[end]));
+            let along = to - from;
+            let steps = (along.length() / 16.0).ceil();
+            for step in 0..=steps as u32 {
+                let part = step as f32 / steps;
+                let aside = 28.0 * (part * 9.0).sin() + 17.0 * (part * 23.0).sin();
+                let here = from + part * along + aside * along.normalize().perp();
+                map.explore(here, Instant::now());
+                if number == 0 {
+                    continue;
+                }
+                for column in columns_in_view(here.extend(0.0).xzy(), 150.0) {
+                    if columns.insert(column) {
+                        let chunks = chunk_positions(column).map(|pos| generator.chunk(pos));
+                        land.insert(column, chunks.collect());
+                    }
+                }
+                map.show(land, owners, 0.0, Vec::new(), usize::MAX);
+            }
+        }
     }
 }
 

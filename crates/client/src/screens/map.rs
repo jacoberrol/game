@@ -1,7 +1,8 @@
 //! The round map in the corner, with the land that the player has explored, deposits and players. It
-//! turns, so that the player always looks up.
+//! turns, so that the player always looks up. Zoomed out, the map is a square of up to the whole world
+//! with north at the top.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -9,17 +10,17 @@ use std::time::Instant;
 
 use egui::epaint::Vertex;
 use egui::{
-    Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions,
-    Vec2, pos2, vec2,
+    Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, Vec2, pos2, vec2,
 };
-use game_core::PLOT_SIZE;
 use game_core::block::BlockState;
 use game_core::catalog::{Catalog, Color, ItemNumbers, Pattern};
+use game_core::{PLOT_SIZE, WORLD_SIZE};
 use game_draw::{Terrain, colored_look};
 use glam::IVec2;
 use serde::Deserialize;
 
-use crate::game::explored::{CELL, Explored};
+use crate::game::explored::{self, CELL, Deposits, Explored, IN_PLOT, Look};
 use crate::game::session::{Land, Owners};
 use crate::screens::overlay::{INK, PAPER};
 use crate::screens::page::{strong, width, write};
@@ -43,19 +44,36 @@ const ACROSS: i32 = 11;
 /// How many plots to draw in one frame. The others follow.
 pub const TILES: usize = 2;
 
+/// How often the map can be zoomed out. Each time it shows twice as much along each side, and at last
+/// the whole world.
+pub const ZOOMS: u32 = 3;
+const WORLD: f32 = WORLD_SIZE as f32;
+/// If more plots than this have changed, the whole map of the world is drawn again, which is faster.
+const MOST_PARTS: usize = 256;
+/// How round the corners of the square map are.
+const CORNER: f32 = 14.0;
+
 const UNEXPLORED: Color32 = Color32::from_rgb(176, 173, 170);
+/// Explored land that the player has not seen since the look of land is kept.
+const PLAIN: Color32 = Color32::from_rgb(222, 208, 170);
 /// The size of the small map, if the window has room for it.
 const SMALL: f32 = 224.0;
 const MARGIN: f32 = 16.0;
+/// To find out what a map shows, which does not depend on its place or size.
+const ANYWHERE: Rect = Rect::from_min_max(Pos2::ZERO, pos2(SMALL, SMALL));
 
 /// For other players, and for north.
 const OTHER: Color32 = Color32::from_rgb(84, 116, 146);
 const NORTH: Color32 = Color32::from_rgb(196, 62, 40);
+/// For the player.
+const BRIGHT: Color32 = Color32::from_rgb(255, 74, 44);
 /// For the other directions.
 const SIDES: Color32 = Color32::from_rgb(112, 84, 80);
 
 /// How a deposit is shown.
 pub struct Mark {
+    /// Of the item.
+    id: String,
     pub name: String,
     letter: String,
     color: Color32,
@@ -88,11 +106,17 @@ pub struct Map {
     marks: Vec<Option<Mark>>,
     /// What is where in the picture.
     tiles: Vec<Option<Tile>>,
-    /// Parts of the picture that are not on the graphics card yet.
+    /// Parts of the picture that are not on the graphics card yet, at most one for each place.
     new: Vec<(IVec2, ColorImage)>,
     picture: Option<TextureHandle>,
-    /// The middle of each deposit, by plot, also where nothing is explored.
-    deposits: HashMap<IVec2, Vec<(u16, glam::Vec2)>>,
+    /// The deposits of the plots in the picture, also where nothing is explored.
+    deposits: HashMap<IVec2, Deposits>,
+    /// Who owned what in the last frame.
+    owners: Owners,
+    /// The whole world with one pixel for each cell, once the player has zoomed out.
+    world: Option<TextureHandle>,
+    /// Plots that have changed since they were drawn into that.
+    stale: HashSet<IVec2>,
     /// Where the player is, or `None` before there is a game.
     here: Option<glam::Vec2>,
     yaw: f32,
@@ -106,14 +130,32 @@ struct View {
     radius: f32,
     /// How wide the ring of paper around it is, with the letters.
     rim: f32,
-    here: glam::Vec2,
+    /// The place in the middle.
+    middle: glam::Vec2,
+    /// How many blocks it shows in each direction.
+    reach: f32,
     yaw: f32,
+    /// Otherwise it is a square, whose sides are twice the radius.
+    is_round: bool,
 }
 
 impl View {
     /// Points for each block.
     fn scale(&self) -> f32 {
-        self.radius / SETTINGS.reach
+        self.radius / self.reach
+    }
+
+    /// How far away the edge is that goes through a point, which is given from the middle.
+    fn distance(&self, away: Vec2) -> f32 {
+        if self.is_round {
+            away.length()
+        } else {
+            away.abs().max_elem()
+        }
+    }
+
+    fn square(&self) -> Rect {
+        Rect::from_center_size(self.center, Vec2::splat(2.0 * self.radius))
     }
 
     /// From blocks to points. Where the player looks is up.
@@ -123,7 +165,7 @@ impl View {
     }
 
     fn on_screen(&self, place: glam::Vec2) -> Pos2 {
-        self.center + self.turn(place - self.here)
+        self.center + self.turn(place - self.middle)
     }
 
     /// The place in the world that is shown here, unless this is not on the map.
@@ -131,12 +173,17 @@ impl View {
         let away = (at - self.center) / self.scale();
         let (sin, cos) = self.yaw.sin_cos();
         let turned = glam::vec2(away.x * cos - away.y * sin, away.y * cos + away.x * sin);
-        (at.distance(self.center) <= self.radius).then(|| self.here + turned)
+        (self.distance(at - self.center) <= self.radius).then(|| self.middle + turned)
     }
 
     /// Draws the part of a line between two places that is on the map.
     fn line(&self, painter: &Painter, ends: [glam::Vec2; 2], stroke: Stroke) {
         let [from, to] = ends.map(|end| self.on_screen(end) - self.center);
+        if !self.is_round {
+            let ends = [from, to].map(|end| self.center + end);
+            (painter.with_clip_rect(self.square())).line_segment(ends, stroke);
+            return;
+        }
         let along = to - from;
         // Where the line crosses the edge.
         let length = along.length_sq();
@@ -159,6 +206,28 @@ fn mix(from: Color32, to: Color32, part: f32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// The plot itself, and those to the north, east, south and west.
+const SIDES_OF_PLOT: [IVec2; 5] = [IVec2::ZERO, IVec2::NEG_Y, IVec2::X, IVec2::Y, IVec2::NEG_X];
+
+/// Colors a part of a plot like its owner, and stronger along the sides where the next plot belongs to
+/// another one. `at` is the place in the plot, which is so many parts wide, and `border` is counted
+/// in the same way.
+fn tint(
+    color: Color32,
+    owners: &[Option<(u32, Land)>; 5],
+    at: IVec2,
+    wide: i32,
+    border: i32,
+) -> Color32 {
+    let Some((owner, land)) = owners[0] else {
+        return color;
+    };
+    let away = [at.y, wide - 1 - at.x, wide - 1 - at.y, at.x];
+    let is_border = (away.iter().zip(&owners[1..]))
+        .any(|(away, next)| *away < border && next.map(|(next, _)| next) != Some(owner));
+    mix(color, land.color(), if is_border { 1.0 } else { 0.45 })
+}
+
 /// The place of a plot in the picture, counted in plots.
 fn slot(plot: IVec2) -> IVec2 {
     plot.rem_euclid(IVec2::splat(ACROSS))
@@ -175,6 +244,9 @@ impl Map {
             new: Vec::new(),
             picture: None,
             deposits: HashMap::new(),
+            owners: Owners::new(),
+            world: None,
+            stale: HashSet::new(),
             here: None,
             yaw: 0.0,
             others: Vec::new(),
@@ -197,6 +269,7 @@ impl Map {
                 let lumps = look.lumps.as_ref().map(|lumps| lumps.color);
                 let Color([r, g, b]) = lumps.unwrap_or(look.colors[0]);
                 Mark {
+                    id: item.id.clone(),
                     name: item.name.clone(),
                     letter: item.name.chars().take(1).collect(),
                     color: Color32::from_rgb(r, g, b),
@@ -216,7 +289,7 @@ impl Map {
     }
 
     /// Follows what the map shows, and draws at most `limit` plots that are new or changed, the
-    /// nearest first.
+    /// nearest first. Also remembers how they look, so it is needed while the map is hidden too.
     pub fn show(
         &mut self,
         terrain: &Terrain,
@@ -226,6 +299,14 @@ impl Map {
         limit: usize,
     ) {
         (self.yaw, self.others) = (yaw, others);
+        if self.owners != *owners {
+            let both = self.owners.keys().chain(owners.keys());
+            let changed = both.filter(|plot| self.owners.get(plot) != owners.get(plot));
+            // The borders of the plots around them can be others too.
+            self.stale
+                .extend(changed.flat_map(|plot| SIDES_OF_PLOT.map(|side| *plot + side)));
+            self.owners.clone_from(owners);
+        }
         let Some(here) = self.here else { return };
         let middle = (here / SIZE as f32).floor().as_ivec2();
         let near = |plot: IVec2| (plot - middle).abs().max_element() <= ACROSS / 2;
@@ -234,11 +315,10 @@ impl Map {
         let mut outdated = Vec::new();
         for index in 0..ACROSS * ACROSS {
             let plot = middle - ACROSS / 2 + IVec2::new(index % ACROSS, index / ACROSS);
-            let sides = [IVec2::ZERO, IVec2::NEG_Y, IVec2::X, IVec2::Y, IVec2::NEG_X];
             let state = State {
                 change: terrain.last_change(plot),
                 explored: self.count_explored(plot),
-                owners: sides.map(|side| owners.get(&(plot + side)).copied()),
+                owners: self.owners_around(plot),
             };
             let tile = self.tiles[Self::index(plot)].as_ref();
             let tile = tile.filter(|tile| tile.plot == plot);
@@ -263,7 +343,9 @@ impl Map {
                     self.deposits
                         .insert(plot, self.find_deposits(terrain, plot));
                 }
-                self.new.push((plot, self.tile(terrain, plot, &state)));
+                let (tile, looks) = self.tile(terrain, plot, &state);
+                self.add_new(plot, tile);
+                self.explored.see(plot, &looks, &self.deposits[&plot]);
                 Some(state)
             } else if is_other {
                 None
@@ -272,10 +354,21 @@ impl Map {
             };
             if is_blank || state.is_none() {
                 let blank = ColorImage::filled([SIZE as usize; 2], UNEXPLORED);
-                self.new.push((plot, blank));
+                self.add_new(plot, blank);
             }
+            self.stale.insert(plot);
             self.tiles[Self::index(plot)] = Some(Tile { plot, state });
         }
+    }
+
+    /// Draws a plot into the picture the next time that it is shown.
+    fn add_new(&mut self, plot: IVec2, tile: ColorImage) {
+        self.new.retain(|(other, _)| slot(*other) != slot(plot));
+        self.new.push((plot, tile));
+    }
+
+    fn owners_around(&self, plot: IVec2) -> [Option<(u32, Land)>; 5] {
+        SIDES_OF_PLOT.map(|side| self.owners.get(&(plot + side)).copied())
     }
 
     fn index(plot: IVec2) -> usize {
@@ -304,8 +397,14 @@ impl Map {
         (2.0 * egui::lerp(north..=south, part.y) - 1.0).clamp(0.0, 1.0)
     }
 
-    /// One pixel for each block, with light and shade at steps. The light comes from the north.
-    fn tile(&self, terrain: &Terrain, plot: IVec2, state: &State) -> ColorImage {
+    /// One pixel for each block, with light and shade at steps. The light comes from the north. And the
+    /// look of each explored cell, without its owner.
+    fn tile(
+        &self,
+        terrain: &Terrain,
+        plot: IVec2,
+        state: &State,
+    ) -> (ColorImage, Vec<Option<Look>>) {
         let top = |place: IVec2| {
             (terrain.blocks_below_sky(place)).find_map(|(y, block)| {
                 let number = BlockState::of(block).number;
@@ -314,6 +413,8 @@ impl Map {
         };
         let size = SIZE as usize;
         let mut pixels = vec![UNEXPLORED; size * size];
+        // The sum of the colors, and of how many.
+        let mut cells = vec![([0; 3], 0); (IN_PLOT * IN_PLOT) as usize];
         for x in 0..SIZE {
             let mut north = top(plot * SIZE + IVec2::new(x, -1));
             for z in 0..SIZE {
@@ -323,8 +424,8 @@ impl Map {
                     .zip(north)
                     .map_or(0, |((here, _), (north, _))| here - north);
                 north = here;
-                let strength = self.strength(place);
-                let Some((_, Color(color))) = here.filter(|_| strength > 0.0) else {
+                let Some((_, Color(color))) = here.filter(|_| self.explored.has_place(place))
+                else {
                     continue;
                 };
                 let light = match step.signum() {
@@ -332,24 +433,46 @@ impl Map {
                     1 => 1.1,
                     _ => 1.0,
                 };
-                let [r, g, b] = color.map(|part| (f32::from(part) * light).min(255.0) as u8);
-                let mut color = Color32::from_rgb(r, g, b);
-                if let Some((owner, land)) = state.owners[0] {
-                    // From the sides where the next plot is not of the same owner.
-                    let away = [z, SIZE - 1 - x, SIZE - 1 - z, x];
-                    let is_border = (away.iter().zip(&state.owners[1..]))
-                        .any(|(away, next)| *away < 2 && next.map(|(next, _)| next) != Some(owner));
-                    color = mix(color, land.color(), if is_border { 1.0 } else { 0.45 });
-                }
+                let lit = |light: f32| color.map(|part| (f32::from(part) * light).min(255.0) as u8);
+                let (sum, count) = &mut cells[(z / CELL * IN_PLOT + x / CELL) as usize];
+                // Most of a hill has no step, so those that it has must show more from far away.
+                let far = lit(1.0 + 2.5 * (light - 1.0));
+                *sum = [0, 1, 2].map(|part| sum[part] + u32::from(far[part]));
+                *count += 1;
+                let [r, g, b] = lit(light);
+                let at = IVec2::new(x, z);
+                let color = tint(Color32::from_rgb(r, g, b), &state.owners, at, SIZE, 2);
                 let index = (z * SIZE + x) as usize;
-                pixels[index] = mix(UNEXPLORED, color, strength);
+                pixels[index] = mix(UNEXPLORED, color, self.strength(place));
             }
         }
-        ColorImage::new([size; 2], pixels)
+        let look = |(sum, count): ([u32; 3], u32)| {
+            (count > 0).then(|| sum.map(|part| (part / count) as u8))
+        };
+        let looks = cells.into_iter().map(look).collect();
+        (ColorImage::new([size; 2], pixels), looks)
+    }
+
+    /// The colors of a plot on the map of the world.
+    fn plot_in_world(&self, plot: IVec2) -> Vec<Color32> {
+        let owners = self.owners_around(plot);
+        let cells = 0..IN_PLOT * IN_PLOT;
+        cells
+            .map(|index| {
+                let at = IVec2::new(index % IN_PLOT, index / IN_PLOT);
+                let cell = plot * IN_PLOT + at;
+                if !self.explored.has(cell) {
+                    return UNEXPLORED;
+                }
+                let look = (self.explored.look(cell))
+                    .map_or(PLAIN, |[r, g, b]| Color32::from_rgb(r, g, b));
+                tint(look, &owners, at, IN_PLOT, 1)
+            })
+            .collect()
     }
 
     /// The deposits of a plot. Each lies in one plot, and has the size of several blocks.
-    fn find_deposits(&self, terrain: &Terrain, plot: IVec2) -> Vec<(u16, glam::Vec2)> {
+    fn find_deposits(&self, terrain: &Terrain, plot: IVec2) -> Deposits {
         let mut found: HashMap<u16, (glam::Vec2, f32)> = HashMap::new();
         for (x, z) in (0..SIZE).flat_map(|x| (0..SIZE).map(move |z| (x, z))) {
             let place = plot * SIZE + IVec2::new(x, z);
@@ -362,9 +485,9 @@ impl Map {
                 (*sum, *count) = (*sum + place.as_vec2() + 0.5, *count + 1.0);
             }
         }
-        let middle = |(number, (sum, count))| (number, sum / count);
-        let mut deposits: Vec<_> = found.into_iter().map(middle).collect();
-        deposits.sort_by_key(|(number, _)| *number);
+        let middle = |(number, (sum, count))| Some((self.mark(number)?.id.clone(), sum / count));
+        let mut deposits: Vec<_> = found.into_iter().filter_map(middle).collect();
+        deposits.sort_by(|(one, _), (other, _)| one.cmp(other));
         deposits
     }
 
@@ -372,52 +495,81 @@ impl Map {
         self.marks.get(usize::from(number))?.as_ref()
     }
 
-    /// The marks of deposits in explored land that is on the map, and where they are.
-    fn deposits(&self) -> impl Iterator<Item = (&Mark, glam::Vec2)> {
-        let here = self.here.unwrap_or_default();
-        let shown = move |at: &glam::Vec2| {
-            at.distance(here) < SETTINGS.reach && self.explored.has_place(at.floor().as_ivec2())
-        };
-        let all = self.deposits.values().flatten();
-        all.filter(move |(_, at)| shown(at))
-            .filter_map(|(number, at)| Some((self.mark(*number)?, *at)))
+    /// The marks of deposits found in the land that this map shows, and where they are.
+    fn deposits(&self, view: View) -> impl Iterator<Item = (&Mark, glam::Vec2)> {
+        let shown = move |at: glam::Vec2| view.distance(view.turn(at - view.middle)) < view.radius;
+        let all = self.explored.deposits();
+        all.filter(move |(_, at)| shown(*at))
+            .filter_map(|(id, at)| {
+                let mut marks = self.marks.iter().flatten();
+                Some((marks.find(|mark| mark.id == *id)?, *at))
+            })
+    }
+
+    /// Where new players start, if this map shows that. The round one never does.
+    fn start_in(&self, view: &View) -> Option<glam::Vec2> {
+        let start = self.explored.start().filter(|_| !view.is_round)?;
+        (view.distance(view.turn(start - view.middle)) < view.radius).then_some(start)
+    }
+
+    pub fn shows_start(&self, zoom: u32) -> bool {
+        (self.view(ANYWHERE, zoom)).is_some_and(|view| self.start_in(&view).is_some())
     }
 
     /// Each kind of deposit that is on the map, once.
-    pub fn kinds(&self) -> Vec<&Mark> {
-        let mut marks: Vec<_> = self.deposits().map(|(mark, _)| mark).collect();
+    pub fn kinds(&self, zoom: u32) -> Vec<&Mark> {
+        let view = self.view(ANYWHERE, zoom);
+        let marks = view.into_iter().flat_map(|view| self.deposits(view));
+        let mut marks: Vec<_> = marks.map(|(mark, _)| mark).collect();
         marks.sort_by_key(|mark| &mark.name);
         marks.dedup_by_key(|mark| &mark.name);
         marks
     }
 
-    /// Whose land it is, as far as the map shows it.
+    /// Whose land it is.
     pub fn land(&self, plot: IVec2) -> Land {
+        (self.owners.get(&plot)).map_or(Land::Open, |(_, land)| *land)
+    }
+
+    /// Whether a plot is so near that the player can claim it or give it up.
+    pub fn is_near(&self, plot: IVec2) -> bool {
         let tile = self.tiles.get(Self::index(plot)).and_then(Option::as_ref);
-        let state = tile
-            .filter(|tile| tile.plot == plot)
-            .and_then(|it| it.state);
-        let owner = state.and_then(|state| state.owners[0]);
-        owner.map_or(Land::Open, |(_, land)| land)
+        tile.is_some_and(|tile| {
+            tile.plot == plot && tile.state.is_some_and(|state| state.change.is_some())
+        })
     }
 
-    /// The plot that is shown at a point of a map with this place, if that is explored and here.
-    pub fn plot_at(&self, map: Rect, at: Pos2) -> Option<IVec2> {
-        let place = self.view(map)?.in_world(at)?.floor().as_ivec2();
+    /// The plot that is shown at a point of a map with this place, if that is explored. Not zoomed out,
+    /// it also has to be here.
+    pub fn plot_at(&self, map: Rect, zoom: u32, at: Pos2) -> Option<IVec2> {
+        let place = self.view(map, zoom)?.in_world(at)?.floor().as_ivec2();
         let plot = place.div_euclid(IVec2::splat(SIZE));
-        let tile = self.tiles.get(Self::index(plot))?.as_ref()?;
-        let is_here = tile.plot == plot && tile.state?.change.is_some();
-        (is_here && self.explored.has_place(place)).then_some(plot)
+        let is_shown = zoom > 0 || self.is_near(plot);
+        (is_shown && self.explored.has_place(place)).then_some(plot)
     }
 
-    fn view(&self, map: Rect) -> Option<View> {
+    /// `zoom` is how often the map is zoomed out.
+    fn view(&self, map: Rect, zoom: u32) -> Option<View> {
         let rim = (0.072 * map.width()).clamp(11.0, 22.0);
+        let here = self.here?;
+        let is_round = zoom == 0;
+        let reach = if is_round {
+            SETTINGS.reach
+        } else {
+            WORLD / 2.0 / 2_f32.powi(ZOOMS as i32 - zoom as i32)
+        };
         Some(View {
             center: map.center(),
             radius: map.width() / 2.0 - rim,
             rim,
-            here: self.here?,
-            yaw: self.yaw,
+            middle: if is_round {
+                here
+            } else {
+                here.clamp(glam::Vec2::splat(reach), glam::Vec2::splat(WORLD - reach))
+            },
+            reach,
+            yaw: if is_round { self.yaw } else { 0.0 },
+            is_round,
         })
     }
 
@@ -432,39 +584,72 @@ impl Map {
     /// Draws the map into a corner, unless it is hidden.
     pub fn draw_small(&mut self, painter: &Painter, screen: Rect) {
         if let Some(map) = self.small_place(screen) {
-            self.draw(painter, map, None);
+            self.draw(painter, map, 0, None);
         }
     }
 
     /// Draws the map into a square. With a chosen plot, the borders of all plots are shown.
-    pub fn draw(&mut self, painter: &Painter, map: Rect, chosen: Option<IVec2>) {
-        let Some(view) = self.view(map) else { return };
+    pub fn draw(&mut self, painter: &Painter, map: Rect, zoom: u32, chosen: Option<IVec2>) {
+        let (Some(view), Some(here)) = (self.view(map, zoom), self.here) else {
+            return;
+        };
         let View {
             center,
             radius,
             rim,
             ..
         } = view;
-        let shadow = center + vec2(0.0, 4.0);
-        painter.circle_filled(shadow, radius + rim + 1.0, INK.gamma_multiply(0.35));
-        painter.circle_filled(center, radius + rim, PAPER);
-        self.draw_picture(painter, &view);
+        let shadow = vec2(0.0, 4.0);
+        if view.is_round {
+            painter.circle_filled(
+                center + shadow,
+                radius + rim + 1.0,
+                INK.gamma_multiply(0.35),
+            );
+            painter.circle_filled(center, radius + rim, PAPER);
+            self.draw_picture(painter, &view);
+        } else {
+            let shadow = map.translate(shadow).expand(1.0);
+            painter.rect_filled(shadow, CORNER + 1.0, INK.gamma_multiply(0.35));
+            painter.rect_filled(map, CORNER, PAPER);
+            self.draw_world(painter, &view);
+        }
 
         if let Some(chosen) = chosen {
             draw_plots(painter, &view, chosen);
         }
         // Words and marks stay easy to read on a small map.
-        let scale = (radius / 97.0).clamp(0.8, 1.35);
+        let scale = if view.is_round {
+            (radius / 97.0).clamp(0.8, 1.35)
+        } else {
+            (radius / 250.0).clamp(0.8, 1.1)
+        };
         // Always in the same order, so that marks over each other do not change places.
-        let mut deposits: Vec<_> = self.deposits().collect();
+        let mut deposits: Vec<_> = self.deposits(view).collect();
         deposits.sort_by(|(_, one), (_, other)| {
             (one.x.total_cmp(&other.x)).then(one.y.total_cmp(&other.y))
         });
+        let mut drawn: Vec<(&Mark, Pos2)> = Vec::new();
+        let apart = if view.is_round { 0.0 } else { 16.0 * scale };
         for (mark, at) in deposits {
-            let at = view.on_screen(at);
-            if at.distance(center) < radius - 6.0 * scale {
-                mark.draw(painter, at, scale);
+            let mut at = view.on_screen(at);
+            let covers = |at: Pos2, there: Pos2| at.distance(there) < apart;
+            // One mark is enough for several of the same kind that would cover each other.
+            let is_same = |(other, there): &(&Mark, _)| other.id == mark.id && covers(at, *there);
+            if view.distance(at - center) >= radius - 6.0 * scale || drawn.iter().any(is_same) {
+                continue;
             }
+            // One of another kind moves aside.
+            for (_, there) in &drawn {
+                if covers(at, *there) {
+                    at = *there + apart * (at - *there).normalized();
+                }
+            }
+            mark.draw(painter, at, scale);
+            drawn.push((mark, at));
+        }
+        if let Some(start) = self.start_in(&view) {
+            draw_start(painter, view.on_screen(start), scale);
         }
         draw_directions(painter, &view);
 
@@ -472,10 +657,58 @@ impl Map {
             let away = view.on_screen(*other) - center;
             // Whoever is farther away is at the edge.
             let most = radius - 6.0 * scale;
-            let away = away * (most / away.length()).min(1.0);
+            let away = away * (most / view.distance(away)).min(1.0);
             draw_other(painter, center + away, scale);
         }
-        draw_player(painter, center, scale);
+        let at = view.on_screen(here);
+        if !view.is_round {
+            draw_look(painter, at, scale, self.yaw);
+        }
+        draw_player(painter, at, scale);
+    }
+
+    /// Draws the map of the world. Only plots that changed are drawn into the picture again.
+    fn draw_world(&mut self, painter: &Painter, view: &View) {
+        let options = TextureOptions::LINEAR;
+        let plots = WORLD_SIZE as i32 / SIZE;
+        let mut stale = std::mem::take(&mut self.stale);
+        stale.retain(|plot| plot.min_element() >= 0 && plot.max_element() < plots);
+        let mut world = self.world.take().filter(|_| stale.len() <= MOST_PARTS);
+        if let Some(world) = &mut world {
+            for plot in stale {
+                let at = plot * IN_PLOT;
+                let part = ColorImage::new([IN_PLOT as usize; 2], self.plot_in_world(plot));
+                world.set_partial([at.x as usize, at.y as usize], part, options);
+            }
+        }
+        let world = world.unwrap_or_else(|| {
+            let side = explored::ACROSS as usize;
+            let mut all = ColorImage::filled([side; 2], UNEXPLORED);
+            for index in 0..plots * plots {
+                let plot = IVec2::new(index % plots, index / plots);
+                let first = ((plot.y * explored::ACROSS + plot.x) * IN_PLOT) as usize;
+                let part = self.plot_in_world(plot);
+                for (row, colors) in part
+                    .as_chunks::<{ IN_PLOT as usize }>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let start = first + row * side;
+                    all.pixels_mut()[start..start + colors.len()].copy_from_slice(colors);
+                }
+            }
+            painter.ctx().load_texture("world", all, options)
+        });
+        let corners = [-view.reach, view.reach].map(|away| (view.middle + away) / WORLD);
+        let [from, to] = corners.map(|at| pos2(at.x, at.y));
+        painter.image(
+            world.id(),
+            view.square(),
+            Rect::from_min_max(from, to),
+            Color32::WHITE,
+        );
+        self.world = Some(world);
     }
 
     /// Draws the land. The graphics card turns it.
@@ -493,7 +726,7 @@ impl Map {
         let mut mesh = Mesh::with_texture(picture.id());
         // The picture goes around, so any whole number can be taken off.
         let size = (ACROSS * SIZE) as f32;
-        let origin = (view.here / size).floor();
+        let origin = (view.middle / size).floor();
         let mut add = |pos: Pos2, place: glam::Vec2| {
             let uv = place / size - origin;
             mesh.vertices.push(Vertex {
@@ -502,11 +735,11 @@ impl Map {
                 color: Color32::WHITE,
             });
         };
-        add(view.center, view.here);
+        add(view.center, view.middle);
         for corner in 0..CORNERS {
             let direction = Vec2::angled(TAU * corner as f32 / CORNERS as f32);
             let at = view.center + 0.999 * view.radius * direction;
-            add(at, view.in_world(at).unwrap_or(view.here));
+            add(at, view.in_world(at).unwrap_or(view.middle));
         }
         for corner in 0..CORNERS {
             mesh.add_triangle(0, corner + 1, (corner + 1) % CORNERS + 1);
@@ -533,42 +766,71 @@ impl Mark {
 
 fn draw_plots(painter: &Painter, view: &View, chosen: IVec2) {
     let size = SIZE as f32;
-    let middle = (view.here / size).floor();
-    let reach = (SETTINGS.reach / size).ceil();
+    let middle = (view.middle / size).floor();
+    // More lines would hide the land.
+    let wide = size * view.scale();
+    let reach = if wide < 24.0 { 0.0 } else { view.reach };
+    let lines = (reach / size).ceil() as i32;
     let stroke = Stroke::new(1.0, INK.gamma_multiply(0.3));
-    for line in -reach as i32..=reach as i32 + 1 {
+    for line in -lines..=lines + 1 {
         let at = (middle + line as f32) * size;
-        let ends = [-SETTINGS.reach, SETTINGS.reach];
-        let from_north = ends.map(|end| glam::vec2(at.x, view.here.y + end));
+        let ends = [-reach, reach];
+        let from_north = ends.map(|end| glam::vec2(at.x, view.middle.y + end));
         view.line(painter, from_north, stroke);
-        let from_west = ends.map(|end| glam::vec2(view.here.x + end, at.y));
+        let from_west = ends.map(|end| glam::vec2(view.middle.x + end, at.y));
         view.line(painter, from_west, stroke);
     }
     let corners =
         [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(x, z)| (chosen + IVec2::new(x, z)).as_vec2() * size);
     for (width, color) in [(5.6, INK), (2.6, PAPER)] {
+        // A small plot must still be seen inside.
+        let width = width * (wide / 24.0).clamp(0.7, 1.0);
         for (index, corner) in corners.into_iter().enumerate() {
             let ends = [corner, corners[(index + 1) % 4]];
             view.line(painter, ends, Stroke::new(width, color));
             // Without a gap where two lines meet.
             let at = view.on_screen(corner);
-            if at.distance(view.center) < view.radius {
+            if view.distance(at - view.center) < view.radius {
                 painter.circle_filled(at, width / 2.0, color);
             }
         }
     }
 }
 
+/// An arrow behind the circles of the player, for a map where they do not always look up.
+fn draw_look(painter: &Painter, at: Pos2, scale: f32, yaw: f32) {
+    let ahead = vec2(yaw.sin(), -yaw.cos());
+    let side = ahead.rot90();
+    let corners = [(23.0, 0.0), (6.0, 9.0), (6.0, -9.0)]
+        .map(|(out, aside)| at + scale * (out * ahead + aside * side));
+    let line = Stroke::new(1.6, INK);
+    painter.add(Shape::convex_polygon(corners.into(), BRIGHT, line));
+}
+
+/// A flag where new players start.
+pub fn draw_start(painter: &Painter, at: Pos2, scale: f32) {
+    let point = |x: f32, y: f32| at + scale * vec2(x, y);
+    for (width, color) in [(4.6, INK), (1.8, PAPER)] {
+        let ends = [point(-4.0, -9.0), point(-4.0, 8.0)];
+        painter.line_segment(ends, Stroke::new(width * scale, color));
+    }
+    let flag = [point(-2.6, -9.0), point(9.0, -4.8), point(-2.6, -0.6)];
+    painter.add(Shape::convex_polygon(
+        flag.into(),
+        NORTH,
+        Stroke::new(1.5, INK),
+    ));
+}
+
 /// Bright circles around each other. They pulse once a second.
 fn draw_player(painter: &Painter, at: Pos2, scale: f32) {
     let time = painter.ctx().input(|input| input.time);
     let pulse = (0.5 + 0.5 * (time * std::f64::consts::TAU).cos()) as f32;
-    let bright = Color32::from_rgb(255, 74, 44);
     let glow = Color32::from_rgb(255, 214, 64);
     let around = (10.0 + 3.0 * pulse) * scale;
     painter.circle_filled(at, around, glow.gamma_multiply(0.25 + 0.45 * pulse));
     painter.circle(at, 8.0 * scale, Color32::WHITE, Stroke::new(1.6, INK));
-    let middle = mix(bright, glow, 0.35 * pulse);
+    let middle = mix(BRIGHT, glow, 0.35 * pulse);
     painter.circle_stroke(at, 5.6 * scale, Stroke::new(1.8 * scale, middle));
     painter.circle_filled(at, 2.8 * scale, middle);
 }
@@ -581,7 +843,8 @@ fn draw_other(painter: &Painter, at: Pos2, scale: f32) {
 }
 
 /// The four directions, painted on the ring, which turns with the land: a colored part of the ring
-/// with a letter, whose top points away from the middle of the map.
+/// with a letter, whose top points away from the middle of the map. On the square map, which does not
+/// turn, all letters are upright.
 fn draw_directions(painter: &Painter, view: &View) {
     let (inner, outer) = (view.radius, view.radius + view.rim);
     let middle = (inner + outer) / 2.0;
@@ -594,6 +857,17 @@ fn draw_directions(painter: &Painter, view: &View) {
     ];
     for (direction, letter, color) in directions {
         let out = view.turn(direction).normalized();
+        if !view.is_round {
+            let along = size * vec2(out.y.abs(), out.x.abs());
+            let ends = [
+                view.center + inner * out - along,
+                view.center + outer * out + along,
+            ];
+            let band = Rect::from_two_pos(ends[0], ends[1]);
+            painter.rect(band, 0.0, color, Stroke::new(1.4, INK), StrokeKind::Middle);
+            draw_letter(painter, letter, band.center(), Vec2::X, size);
+            continue;
+        }
         let half = 0.95 * size / middle;
         let across = |part: f32| {
             let (sin, cos) = (part * half).sin_cos();
@@ -617,24 +891,41 @@ fn draw_directions(painter: &Painter, view: &View) {
             painter.line_segment(across(end), Stroke::new(1.4, INK));
         }
         // Clockwise around the map, which is to the right for a letter.
-        let right = -out.rot90();
-        let place = |at: Pos2| view.center + middle * out + size * (at.x * right - at.y * out);
-        match letter {
-            Letter::Bars(bars) => {
-                for bar in bars {
-                    let corners = bar.map(place).to_vec();
-                    painter.add(Shape::convex_polygon(corners, PAPER, Stroke::NONE));
-                }
-            }
-            Letter::Line(points) => {
-                let points = points.into_iter().map(place).collect();
-                painter.add(Shape::line(points, Stroke::new(THICK * size, PAPER)));
-            }
-        }
+        draw_letter(
+            painter,
+            letter,
+            view.center + middle * out,
+            -out.rot90(),
+            size,
+        );
     }
     // Over the edges of the land and of the colored parts. A line starts at its radius and goes outwards.
-    for (radius, thick) in [(inner, 2.0), (outer, 2.4)] {
-        painter.circle_stroke(view.center, radius - thick / 2.0, Stroke::new(thick, INK));
+    for (radius, thick, corner) in [(inner, 2.0, 0.0), (outer, 2.4, CORNER)] {
+        let stroke = Stroke::new(thick, INK);
+        if view.is_round {
+            painter.circle_stroke(view.center, radius - thick / 2.0, stroke);
+        } else {
+            let edge = Rect::from_center_size(view.center, Vec2::splat(2.0 * radius));
+            painter.rect_stroke(edge, corner, stroke, StrokeKind::Middle);
+        }
+    }
+}
+
+/// `middle` is where the letter is, and `right` is that direction as seen by who reads it.
+fn draw_letter(painter: &Painter, letter: Letter, middle: Pos2, right: Vec2, size: f32) {
+    let down = vec2(-right.y, right.x);
+    let place = |at: Pos2| middle + size * (at.x * right + at.y * down);
+    match letter {
+        Letter::Bars(bars) => {
+            for bar in bars {
+                let corners = bar.map(place).to_vec();
+                painter.add(Shape::convex_polygon(corners, PAPER, Stroke::NONE));
+            }
+        }
+        Letter::Line(points) => {
+            let points = points.into_iter().map(place).collect();
+            painter.add(Shape::line(points, Stroke::new(THICK * size, PAPER)));
+        }
     }
 }
 
@@ -786,6 +1077,17 @@ pub mod tests {
         fn show(&mut self, yaw: f32, limit: usize) {
             let others = std::mem::take(&mut self.map.others);
             (self.map).show(&self.terrain, &self.owners, yaw, others, limit);
+        }
+
+        /// How many deposits a map shows.
+        fn found(&self, zoom: u32) -> usize {
+            let view = self.map.view(ANYWHERE, zoom).unwrap();
+            self.map.deposits(view).count()
+        }
+
+        /// The color of a cell on the map of the world.
+        fn far_color(&self, plot: IVec2, x: i32, z: i32) -> Color32 {
+            self.map.plot_in_world(plot)[(z * IN_PLOT + x) as usize]
         }
 
         /// The color of a place in the picture, after all that was drawn so far.
@@ -977,16 +1279,16 @@ pub mod tests {
         assert_ne!(sample.color((HERE + IVec2::X * 3) * SIZE + 9), plain);
 
         assert_eq!(letters(&small(&mut sample.map)), ["C", "F", "O"]);
-        let names: Vec<_> = sample.map.kinds().iter().map(|mark| &mark.name).collect();
+        let names: Vec<_> = sample.map.kinds(0).iter().map(|mark| &mark.name).collect();
         assert_eq!(names, ["Coal deposit", "Fiber deposit", "Ore deposit"]);
-        assert_eq!(sample.map.deposits().count(), 3);
+        assert_eq!(sample.found(0), 3);
 
         // A deposit is found from the distance, and stays on the map.
         let north = middle - glam::vec2(0.0, 40.0);
         sample.map.explore(north, Instant::now());
         sample.map.explore(middle, Instant::now());
         sample.show(0.0, usize::MAX);
-        assert_eq!(sample.map.deposits().count(), 4);
+        assert_eq!(sample.found(0), 4);
     }
 
     #[test]
@@ -1031,6 +1333,82 @@ pub mod tests {
     }
 
     #[test]
+    fn the_map_of_the_world_shows_land_as_it_was_seen_last_and_owners_as_they_are_now() {
+        let mut sample = Sample::new(0.0, &[], &[(-1, 0)]);
+        let grass = sample.far_color(HERE, 3, 3);
+        assert!(![UNEXPLORED, PLAIN].contains(&grass));
+        // Explored, but its blocks never came.
+        assert_eq!(sample.far_color(HERE - IVec2::X, 3, 3), PLAIN);
+        assert_eq!(sample.far_color(HERE + 4, 3, 3), UNEXPLORED);
+
+        // Far away, everything stays as it was, and a deposit is still known.
+        let far = HERE + IVec2::new(25, 0);
+        sample.map.explore(middle_of(far), Instant::now());
+        for x in -ACROSS..=ACROSS {
+            for z in -ACROSS..=ACROSS {
+                sample.terrain.remove(HERE + IVec2::new(x, z));
+            }
+        }
+        sample.show(0.0, usize::MAX);
+        assert_eq!(sample.far_color(HERE, 3, 3), grass);
+        assert_eq!((sample.found(0), sample.found(ZOOMS)), (0, 3));
+        assert!(!sample.map.is_near(HERE));
+
+        // A claim there shows at once, also on the next plot, whose border goes away.
+        sample.owners.insert(HERE, (7, Land::Other));
+        sample.map.stale.clear();
+        sample.show(0.0, usize::MAX);
+        let border = Land::Other.color();
+        assert!(sample.map.stale.contains(&HERE));
+        assert_eq!(sample.map.land(HERE), Land::Other);
+        assert_eq!(sample.far_color(HERE, 7, 3), border);
+        assert!(![grass, border].contains(&sample.far_color(HERE, 3, 3)));
+        sample.owners.insert(HERE + IVec2::X, (7, Land::Other));
+        sample.map.stale.clear();
+        sample.show(0.0, usize::MAX);
+        assert!(sample.map.stale.contains(&HERE));
+        assert_ne!(sample.far_color(HERE, 7, 3), border);
+        // Land that is not explored tells nothing about its owner.
+        sample.owners.insert(HERE + 4, (7, Land::Other));
+        sample.show(0.0, usize::MAX);
+        assert_eq!(sample.far_color(HERE + 4, 3, 3), UNEXPLORED);
+    }
+
+    #[test]
+    fn the_square_map_has_north_up_and_never_goes_beyond_the_world() {
+        let map = Rect::from_min_size(pos2(100.0, 50.0), Vec2::splat(600.0));
+        for here in [HERE, IVec2::new(1, 62)] {
+            let mut sample = Sample::new(2.0, &[], &[]);
+            sample.map.explore(middle_of(here), Instant::now());
+            for zoom in 1..=ZOOMS {
+                let view = sample.map.view(map, zoom).unwrap();
+                let inside = view.square().shrink(0.01);
+                let corner = |at| view.in_world(at).unwrap();
+                let (first, last) = (corner(inside.min), corner(inside.max));
+                assert!(first.min_element() >= 0.0 && last.max_element() <= WORLD);
+                let wide = WORLD / 2_f32.powi((ZOOMS - zoom) as i32);
+                assert!((last - first - wide).abs().max_element() < 0.2);
+                let at = view.on_screen(middle_of(here));
+                assert!(inside.contains(at));
+                let found = sample.map.plot_at(map, zoom, at);
+                assert_eq!(found, Some(here), "{zoom}");
+                assert_eq!(sample.map.plot_at(map, zoom, map.min), None);
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_hidden_map_has_to_draw_does_not_pile_up() {
+        let mut sample = Sample::new(0.0, &[], &[]);
+        for step in 0..40 {
+            let here = middle_of(HERE) + glam::vec2(9.0 * step as f32, 0.0);
+            sample.map.explore(here, Instant::now());
+            sample.show(0.0, usize::MAX);
+        }
+        assert!(sample.map.new.len() <= (ACROSS * ACROSS) as usize);
+    }
+
+    #[test]
     fn walking_draws_a_little_in_each_frame_and_never_shows_other_land() {
         let mut sample = Sample::new(0.0, &[(0, 0, 0)], &[]);
         // So far that every plot of the picture is another one, all of them known.
@@ -1056,7 +1434,8 @@ pub mod tests {
                 .flatten()
                 .all(|it| it.state.is_some())
         );
+        assert!(sample.map.is_near(HERE + 5));
         sample.map.start(&sample.catalog, &sample.numbers);
-        assert!(sample.map.kinds().is_empty());
+        assert!(!sample.map.is_near(HERE + 5));
     }
 }
