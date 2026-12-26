@@ -72,17 +72,21 @@ Players gather by hand anywhere. Machines work only where their resource is:
 Wood has no deposits, because it comes from trees that grow back, and stone has none either
 **(chosen by Jake)**. Herds of animals will replace the fiber deposits.
 
-Ore, coal, fiber and forests are clustered by region, and each quarter of the world lacks one of
-them. So no single area has everything and players have reasons to trade.
+Ore, coal and fiber are clustered by region, forests are spread, and each quarter of the world lacks
+one of the four. So no single area has everything and players have reasons to trade. Only the forest
+near the start can also be in the quarter that has no others.
 
 These places matter because plain land will not be scarce. The world has 4,096 plots, and 20
-players with 30 plots each would use only 600. Start with 12 deposits of each kind and 12 forests,
+players with 30 plots each would use only 600. Start with 12 deposits of each kind and 30 forests,
 so good ones are worth competing for.
 
 ### Forests
 
-- A forest is 2 x 2 plots with an uneven edge, and lined up with them, so each of its plots has a
-  real part of it: about 32 trees, where other land has about 4. Players can walk between the trees.
+- **One forest is 100 to 200 blocks from the start in every world,** and the others are spread over
+  three quarters of it. From most places there, the next one is at most about 250 blocks away.
+- Most forests are as large as 2 x 2 plots, and every sixth as 3 x 3. They are long rather than round,
+  with bays, and do not follow the plots. Where a forest covers a whole plot, that plot has about 40
+  trees, where other land has about 4. Players can walk between the trees.
 - **Trees have three sizes.** Small ones have a trunk of 4 to 6 blocks and no branches. Middle ones
   have 7 to 11, and a few branches. Old ones have 12 to 18, in a trunk that is 2 x 2 blocks thick, and
   long branches on all sides from low on. Every branch carries leaves of its own. About half of the

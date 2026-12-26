@@ -113,7 +113,7 @@ fn chunks_do_not_depend_on_generation_order() {
 fn fixed_seed_gives_the_expected_world() {
     let generator = generator(42);
     let deposits = generator.deposits().iter().map(|deposit| deposit.plot());
-    let forests = generator.forests().iter().flat_map(Forest::plots);
+    let forests = generator.forests().iter().flat_map(plots_of);
     let resource_chunks = (deposits.chain(forests))
         .map(|plot| ChunkPos::new(plot.x() as i32, 1, plot.z() as i32).unwrap());
     // FNV-1a over the compact form of all chunks.
@@ -124,7 +124,7 @@ fn fixed_seed_gives_the_expected_world() {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 9_689_522_844_650_973_137);
+    assert_eq!(checksum, 17_048_307_063_347_947_621);
 }
 
 #[test]
@@ -239,13 +239,27 @@ fn the_lowest_layer_is_a_block_of_its_own() {
     }
 }
 
+/// Every plot that a forest is on.
+fn plots_of(forest: &Forest) -> Vec<PlotPos> {
+    let [x, z] = forest.middle();
+    let around = |at: u32| (at - forest.reach()) / 32..=(at + forest.reach()) / 32;
+    let plots = around(z).flat_map(|z| around(x).map(move |x| (x, z)));
+    let is_on = |&(x, z): &(u32, u32)| {
+        (0..32 * 32).any(|i| forest.covers(x * 32 + i % 32, z * 32 + i / 32))
+    };
+    let plots = plots.filter(is_on);
+    plots
+        .map(|(x, z)| PlotPos::new(x as i32, z as i32).unwrap())
+        .collect()
+}
+
 /// Every plot of the first forest, or some land with only single trees.
 fn plots_with_trees(world: &World, in_forest: bool) -> Vec<PlotPos> {
     let forests = world.generator.forests();
     if in_forest {
-        return forests[0].plots().collect();
+        return plots_of(&forests[0]);
     }
-    let of_forests: HashSet<_> = forests.iter().flat_map(Forest::plots).collect();
+    let of_forests: HashSet<_> = forests.iter().flat_map(plots_of).collect();
     let plots = (0..64).map(|i| PlotPos::new(8 + i % 8, 8 + i / 8).unwrap());
     plots.filter(|plot| !of_forests.contains(plot)).collect()
 }
@@ -381,31 +395,98 @@ fn no_quarter_of_the_world_is_rich_in_every_resource() {
                 }
             }
         }
-        for forest in generator.forests() {
-            assert_eq!(forest.plots().count(), 4);
-            let first = forest.plots().next().unwrap();
-            let quadrant = first.x() / 32 + first.z() / 32 * 2;
-            *counts.entry(("forest", quadrant)).or_default() += 1;
-            for plot in forest.plots() {
-                assert!(plots.insert(plot), "seed {seed}: two resources in {plot:?}");
-                assert_eq!(plot.x() / 32 + plot.z() / 32 * 2, quadrant);
-                let away =
-                    |plot: u32, at: u32| at.abs_diff(at.clamp(plot * 32, plot * 32 + 31)).pow(2);
-                assert!(away(plot.x(), spawn.x()) + away(plot.z(), spawn.z()) >= 64 * 64);
+        for (i, forest) in generator.forests().iter().enumerate() {
+            let ([x, z], reach) = (forest.middle(), forest.reach());
+            let quadrant = x / 1024 + z / 1024 * 2;
+            // The one near spawn can be anywhere.
+            if i > 0 {
+                *counts.entry(("forest", quadrant)).or_default() += 1;
+                for (x, z) in [(x - reach, z - reach), (x + reach, z + reach)] {
+                    assert_eq!(x / 1024 + z / 1024 * 2, quadrant, "seed {seed}");
+                }
+            }
+            let distance = f64::from(x.abs_diff(spawn.x())).hypot(z.abs_diff(spawn.z()).into());
+            assert!(distance >= f64::from(64 + reach), "seed {seed}: {distance}");
+            for deposit in generator.deposits() {
+                let [x, z] = [deposit.plot().x(), deposit.plot().z()].map(|plot| plot * 32);
+                let mut columns = (0..32 * 32).map(|i| (x + i % 32, z + i / 32));
+                let hidden = columns.find(|&(x, z)| deposit.covers(x, z) && forest.covers(x, z));
+                assert!(hidden.is_none(), "seed {seed}: a deposit in a forest");
             }
         }
         let count = |id, quadrant| counts.get(&(id, quadrant)).copied().unwrap_or(0);
         let resources = || DEPOSITS.into_iter().chain(["forest"]);
-        for id in resources() {
+        for id in DEPOSITS {
             let total: u32 = (0..4).map(|quadrant| count(id, quadrant)).sum();
             assert_eq!(total, 12, "seed {seed}: {id}");
         }
+        let empty = (0..4).filter(|&quadrant| count("forest", quadrant) == 0);
+        assert_eq!(empty.count(), 1, "seed {seed}: quarters without a forest");
         for quadrant in 0..4 {
             assert!(
                 resources().any(|id| count(id, quadrant) == 0),
                 "seed {seed}: quadrant {quadrant} has everything"
             );
         }
+    }
+}
+
+#[test]
+fn a_forest_is_near_spawn_and_others_are_never_far() {
+    for seed in 0..100 {
+        let generator = generator(seed);
+        let forests = generator.forests();
+        assert_eq!(forests.len(), 30, "seed {seed}");
+        let middles: Vec<_> = forests.iter().map(Forest::middle).collect();
+        let distance = |[x, z]: [u32; 2], [other_x, other_z]: [u32; 2]| {
+            f64::from(x.abs_diff(other_x)).hypot(f64::from(z.abs_diff(other_z)))
+        };
+
+        let spawn = [generator.spawn().x(), generator.spawn().z()];
+        let is_near = |&middle: &[u32; 2]| (100.0..=200.0).contains(&distance(spawn, middle));
+        assert!(middles.iter().any(is_near), "seed {seed}");
+
+        for (i, &middle) in middles.iter().enumerate() {
+            let mut others = middles[..i].iter();
+            let apart = others.all(|&other| distance(middle, other) > 128.0);
+            assert!(apart, "seed {seed}: two forests at {middle:?}");
+        }
+
+        // Places all over the quarters with forests.
+        let quarter = |[x, z]: [u32; 2]| (x / 1024, z / 1024);
+        let with_forests: HashSet<_> = middles[1..].iter().copied().map(quarter).collect();
+        let places = (0..32 * 32).map(|i| [i % 32 * 64 + 32, i / 32 * 64 + 32]);
+        let places: Vec<_> = (places.filter(|&at| with_forests.contains(&quarter(at)))).collect();
+        let is_near = |&&at: &&[u32; 2]| middles.iter().any(|&m| distance(at, m) <= 250.0);
+        let near = places.iter().filter(is_near).count();
+        assert!(near * 100 >= places.len() * 85, "seed {seed}: {near}");
+
+        // How much land each covers, as a part of the rectangle around it, and in plots.
+        let mut parts = Vec::new();
+        let sizes = forests.iter().map(|forest| {
+            let ([x, z], reach) = (forest.middle(), forest.reach());
+            let places = (z - reach..z + reach).step_by(4);
+            let places =
+                places.flat_map(|z| (x - reach..x + reach).step_by(4).map(move |x| (x, z)));
+            let covered: Vec<_> = places.filter(|&(x, z)| forest.covers(x, z)).collect();
+            let width =
+                |values: Vec<u32>| values.iter().max().unwrap() - values.iter().min().unwrap() + 4;
+            let width_x = width(covered.iter().map(|&(x, _)| x).collect());
+            let width_z = width(covered.iter().map(|&(_, z)| z).collect());
+            let area = covered.len() as f64 * 16.0;
+            parts.push(area / f64::from(width_x * width_z));
+            area / 1024.0
+        });
+        let sizes: Vec<_> = sizes.collect();
+        // A square would fill it.
+        let part = parts.iter().sum::<f64>() / 30.0;
+        assert!(part < 0.75, "seed {seed}: {part}");
+        assert!(
+            sizes.iter().all(|size| (2.0..15.0).contains(size)),
+            "{sizes:?}"
+        );
+        let large = sizes.iter().filter(|&&size| size > 6.5).count();
+        assert!((3..=8).contains(&large), "seed {seed}: {sizes:?}");
     }
 }
 
@@ -461,25 +542,32 @@ fn trunks(world: &mut World, plots: impl Iterator<Item = PlotPos>) -> Vec<[u32; 
 }
 
 #[test]
-fn every_plot_of_a_forest_has_many_trees_and_other_land_has_few() {
+fn a_forest_has_many_trees_and_other_land_has_few() {
     let mut world = World::new(9);
     let forests = world.generator.forests().to_vec();
-    let of_forests: HashSet<_> = forests.iter().flat_map(Forest::plots).collect();
+    let of_forests: HashSet<_> = forests.iter().flat_map(plots_of).collect();
     for forest in &forests {
-        for plot in forest.plots() {
-            let trees = trunks(&mut world, [plot].into_iter());
-            assert!(
-                (20..=50).contains(&trees.len()),
-                "{plot:?}: {}",
-                trees.len()
-            );
-            for [x, y, z] in trees {
-                let tree = world.generator.forest_tree(at(x, y, z)).unwrap();
-                assert_eq!(tree.trunk()[0], at(x, y, z));
-                let mut trunk = tree.trunk().iter();
-                assert!(trunk.all(|pos| world.block(pos.x(), pos.y(), pos.z()) == "log"));
-            }
+        let plots = plots_of(forest);
+        let columns = |plot: &PlotPos| {
+            let (x, z) = (plot.x() * 32, plot.z() * 32);
+            let columns = (0..32 * 32).map(move |i| (x + i % 32, z + i / 32));
+            columns.filter(|&(x, z)| forest.covers(x, z)).count()
+        };
+        let size = plots.iter().map(columns).sum::<usize>() as f64 / 1024.0;
+        let trees = trunks(&mut world, plots.into_iter());
+        let mut count = 0.0;
+        for [x, y, z] in trees {
+            let Some(tree) = world.generator.forest_tree(at(x, y, z)) else {
+                continue;
+            };
+            count += 1.0;
+            assert!(forest.covers(x, z));
+            assert_eq!(tree.trunk()[0], at(x, y, z));
+            let mut trunk = tree.trunk().iter();
+            assert!(trunk.all(|pos| world.block(pos.x(), pos.y(), pos.z()) == "log"));
         }
+        let trees = count / size;
+        assert!((25.0..55.0).contains(&trees), "{trees} trees on a plot");
     }
     let others = (0..64).map(|i| PlotPos::new(20 + i % 8, 20 + i / 8).unwrap());
     let others: Vec<_> = others.filter(|plot| !of_forests.contains(plot)).collect();
@@ -496,7 +584,8 @@ fn players_can_walk_through_a_forest() {
     for forest in world.generator.forests().to_vec() {
         // Where someone can stand, and how high.
         let mut open = HashMap::new();
-        for plot in forest.plots() {
+        let plots = plots_of(&forest);
+        for plot in &plots {
             for (x, z) in (0..32).flat_map(|z| (0..32).map(move |x| (x, z))) {
                 let (x, z) = (plot.x() * 32 + x, plot.z() * 32 + z);
                 let ground = world.ground(x, z);
@@ -508,16 +597,23 @@ fn players_can_walk_through_a_forest() {
                 }
             }
         }
-        let columns = open.len();
+        let all = plots.iter().flat_map(|plot| {
+            let (x, z) = (plot.x() * 32, plot.z() * 32);
+            (0..32 * 32).map(move |i| (x + i % 32, z + i / 32))
+        });
+        let size = all.filter(|&(x, z)| forest.covers(x, z)).count();
         let mut reached = 0;
-        let start = forest.plots().next().unwrap();
-        let mut next = vec![(start.x() * 32, start.z() * 32)];
+        // From outside of the trees.
+        let is_outside = |&&(x, z): &&(u32, u32)| !forest.covers(x, z);
+        let mut next = vec![*open.keys().filter(is_outside).min().unwrap()];
         let mut left = open.clone();
         left.remove(&next[0]);
         while let Some((x, z)) = next.pop() {
-            reached += 1;
+            reached += usize::from(forest.covers(x, z));
             let (ground, can_jump) = open[&(x, z)];
-            for at in [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] {
+            // The plots can be at the edge of the world.
+            let (west, north) = (x.wrapping_sub(1), z.wrapping_sub(1));
+            for at in [(x + 1, z), (west, z), (x, z + 1), (x, north)] {
                 let can_go = |&(there, _): &(u32, bool)| there <= ground + u32::from(can_jump);
                 if left.get(&at).is_some_and(can_go) {
                     left.remove(&at);
@@ -525,7 +621,7 @@ fn players_can_walk_through_a_forest() {
                 }
             }
         }
-        assert!(reached * 100 > 64 * 64 * 90, "{reached} of {columns}");
+        assert!(reached * 100 > size * 90, "{reached} of {size}");
     }
 }
 
@@ -578,15 +674,16 @@ fn beside(pos: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
 /// The lowest place of each tree in the first forest, and all its blocks.
 fn trees_of_forest(cut: &mut Cut) -> Vec<(BlockPos, HashMap<BlockPos, u16>)> {
     let forest = cut.world.generator.forests()[0].clone();
-    let trees = trunks(&mut cut.world, forest.plots());
+    let trees = trunks(&mut cut.world, plots_of(&forest).into_iter());
     let blocks_of = |[x, y, z]: [u32; 3]| {
         let first = at(x, y, z);
-        let tree = cut.world.generator.forest_tree(first).unwrap();
+        // Single trees stand around it.
+        let tree = cut.world.generator.forest_tree(first)?;
         cut.remove(tree.trunk());
         assert!(cut.grow(first));
-        (first, std::mem::take(&mut cut.changed))
+        Some((first, std::mem::take(&mut cut.changed)))
     };
-    trees.into_iter().map(blocks_of).collect()
+    trees.into_iter().filter_map(blocks_of).collect()
 }
 
 #[test]
@@ -652,7 +749,7 @@ fn a_tree_grows_only_where_nothing_was_built() {
         changed: HashMap::new(),
     };
     let forest = cut.world.generator.forests()[0].clone();
-    let trees = trunks(&mut cut.world, forest.plots());
+    let trees = trunks(&mut cut.world, plots_of(&forest).into_iter());
     let [stone, log, dirt] =
         ["stone_brick", "log", "dirt"].map(|id| cut.world.numbers.number(id).unwrap());
     // One with a thin trunk.
@@ -761,9 +858,11 @@ fn rejects_settings_out_of_range() {
         ("spacing = 4", "spacing = 3"),
         ("percent = 62", "percent = 101"),
         ("autumn_percent = 20", "autumn_percent = 101"),
-        ("plots = 2", "plots = 0"),
-        ("plots = 2", "plots = 5"),
-        ("count = 12", "count = 60"),
+        ("plots = [2,", "plots = [0,"),
+        ("plots = [2,", "plots = [3,"),
+        ("3]", "5]"),
+        ("plots = [2, 2, 2, 2, 2, 3]", "plots = []"),
+        ("count = 30", "count = 60"),
         ("    { block = \"ore_deposit\", count = 12 },\n", ""),
         ("radius = 2", "radius = 0"),
         ("width = 8", "width = 33"),

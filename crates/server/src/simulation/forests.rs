@@ -87,8 +87,8 @@ mod tests {
 
     use game_core::block::BlockState;
     use game_core::catalog::AIR;
-    use game_core::worldgen::{Forest, Tree};
-    use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+    use game_core::worldgen::Tree;
+    use game_core::{CHUNK_SIZE, WORLD_HEIGHT, WORLD_SIZE};
     use rusqlite::Connection;
     use tempfile::TempDir;
 
@@ -106,16 +106,18 @@ mod tests {
     /// The trunk of a tree in a forest. All of the tree is in one column, so it is loaded at once.
     fn trunk(game: &Game, size: RangeInclusive<usize>) -> Vec<BlockPos> {
         let generator = &game.simulation.world.generator;
-        let plots = generator.forests().iter().flat_map(Forest::plots);
         // So far from the edge that all land in view is in the world.
-        let plots =
-            plots.filter(|plot| [plot.x(), plot.z()].iter().all(|at| (12..52).contains(at)));
-        let places = plots.flat_map(|plot| {
-            let inner = TREE_ROOM..CHUNK_SIZE - TREE_ROOM;
-            inner.clone().flat_map(move |z| {
-                (inner.clone()).map(move |x| (plot.x() * CHUNK_SIZE + x, plot.z() * CHUNK_SIZE + z))
-            })
+        let forests = generator.forests().iter().filter(|forest| {
+            let mut middle = forest.middle().into_iter();
+            middle.all(|at| (450..WORLD_SIZE - 450).contains(&at))
         });
+        let places = forests.flat_map(|forest| {
+            let [x, z] = forest.middle();
+            (z - 40..z + 40).flat_map(move |z| (x - 40..x + 40).map(move |x| (x, z)))
+        });
+        let inner = TREE_ROOM..CHUNK_SIZE - TREE_ROOM;
+        let places =
+            places.filter(|(x, z)| [x, z].iter().all(|at| inner.contains(&(*at % CHUNK_SIZE))));
         // The height is not known here.
         let places = places.flat_map(|(x, z)| {
             (0..WORLD_HEIGHT).filter_map(move |y| BlockPos::new(x as i32, y as i32, z as i32))
@@ -364,18 +366,18 @@ mod tests {
         let (client, trunk, _) = join_at_tree(&mut game);
         let generator = game.simulation.world.generator.clone();
         let mut forests = generator.forests().iter();
-        let forest = forests.find(|forest| forest.plots().any(|plot| plot == trunk[0].plot()));
+        let forest = forests.find(|forest| forest.covers(trunk[0].x(), trunk[0].z()));
+        let ([x, z], reach) = (forest.unwrap().middle(), forest.unwrap().reach());
         // Many of the trees reach into two or four columns.
         let mut trees = Vec::new();
-        for plot in forest.unwrap().plots() {
-            for (x, z) in (0..CHUNK_SIZE).flat_map(|z| (0..CHUNK_SIZE).map(move |x| (x, z))) {
-                let [x, z] = [plot.x() * CHUNK_SIZE + x, plot.z() * CHUNK_SIZE + z];
+        for z in z - reach..=z + reach {
+            for x in x - reach..=x + reach {
                 let mut column =
                     (0..WORLD_HEIGHT).filter_map(|y| BlockPos::new(x as i32, y as i32, z as i32));
                 let log = game.number("log");
-                if let Some(lowest) = column.find(|&pos| game.block(pos) == log) {
-                    trees.push(generator.forest_tree(lowest).unwrap());
-                }
+                let lowest = column.find(|&pos| game.block(pos) == log);
+                // Single trees stand around it.
+                trees.extend(lowest.and_then(|lowest| generator.forest_tree(lowest)));
             }
         }
         assert!(trees.len() > 80);
