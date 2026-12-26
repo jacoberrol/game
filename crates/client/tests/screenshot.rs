@@ -1,6 +1,6 @@
 //! Runs the client program.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::BufReader;
 use std::ops::Range;
 use std::path::Path;
@@ -29,6 +29,8 @@ fn screenshot_fails_without_a_graphics_device() {
 #[cfg_attr(not(windows), ignore = "needs a graphics device")]
 fn a_picture_has_sky_land_outlines_and_the_bar() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("picture.png");
+    // One from an earlier run must not be taken for this one.
+    let _ = fs::remove_file(&path);
     let output = Command::new(env!("CARGO_BIN_EXE_game-client"))
         .args(["--building", "0.5", "--screenshot"])
         .arg(&path)
