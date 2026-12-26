@@ -17,7 +17,7 @@ use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
 use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 
 use crate::glow::{self, Brick, Passing, Source};
-use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh, REACH, Shape};
+use crate::mesh::{self, CHUNK_LIMIT, Looks, MAX_DETAIL, Mesh, REACH, Shape, places};
 
 const CHUNK: f32 = CHUNK_SIZE as f32;
 /// How far to see sideways, in blocks.
@@ -56,11 +56,9 @@ fn column_of(origin: IVec3) -> Column {
 fn chunks_near(place: IVec3, far: i32) -> impl Iterator<Item = IVec3> {
     let bits = CHUNK_SIZE.ilog2();
     let [low, high] = [place - far, place + far].map(|end| end >> bits);
-    let layers = low.y.max(0)..=high.y.min((WORLD_HEIGHT / CHUNK_SIZE) as i32 - 1);
-    layers.flat_map(move |y| {
-        (low.z..=high.z)
-            .flat_map(move |z| (low.x..=high.x).map(move |x| IVec3::new(x, y, z) << bits))
-    })
+    let top = (WORLD_HEIGHT / CHUNK_SIZE) as i32 - 1;
+    let [low, high] = [low.with_y(low.y.max(0)), high.with_y(high.y.min(top))];
+    places(low, high).map(move |chunk| chunk << bits)
 }
 
 /// How far a column is from `position` sideways, in blocks. 0 inside the column.
@@ -301,10 +299,7 @@ impl Terrain {
 
     /// The blocks that [hang](Self::is_hanging) where a change at `place` can have a say in it.
     fn hanging_around(&self, place: IVec3) -> HashSet<IVec3> {
-        let range = || -slope::REACH..=slope::REACH;
-        let around = (range())
-            .flat_map(|y| range().flat_map(move |z| range().map(move |x| IVec3::new(x, y, z))));
-        (around.map(|by| place + by))
+        places(place - slope::REACH, place + slope::REACH)
             .filter(|place| self.is_hanging(*place))
             .collect()
     }
@@ -373,19 +368,14 @@ impl Terrain {
         }
         let low = (place - REACH).max(first_seen);
         let high = (place + REACH).min(last_seen);
-        (low.y..=high.y).any(|y| {
-            (low.z..=high.z).any(|z| {
-                (low.x..=high.x).any(|x| {
-                    let pos = IVec3::new(x, y, z);
-                    let block = BlockPos::new(x, y, z).and_then(|pos| self.block(pos));
-                    block.is_some_and(|block| match self.looks.shape(block) {
-                        Some(Shape::Clump | Shape::Door) => pos.clamp(origin, last) == pos,
-                        _ => {
-                            let away = (pos - place).abs().max_element();
-                            self.looks.role(block).is_slope() && away <= slope::REACH
-                        }
-                    })
-                })
+        places(low, high).any(|pos| {
+            let block = BlockPos::new(pos.x, pos.y, pos.z).and_then(|pos| self.block(pos));
+            block.is_some_and(|block| match self.looks.shape(block) {
+                Some(Shape::Clump | Shape::Door) => pos.clamp(origin, last) == pos,
+                _ => {
+                    let away = (pos - place).abs().max_element();
+                    self.looks.role(block).is_slope() && away <= slope::REACH
+                }
             })
         })
     }
