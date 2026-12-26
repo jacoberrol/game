@@ -131,13 +131,18 @@ are worth competing for.
 - **From below, the roof is as smooth as from above.** It is 0.7 m thick, measured straight down,
   and hangs a little into the empty place below each block. Its underside looks like wooden
   boards. On top of a wall or any other block, a roof tile goes down to that block, without a gap.
+- **Over a wall, the roof looks as thick as over an empty place,** and the wall seems to go up to its
+  underside in a straight line. So a gable that is filled with planks shows one slanted band of roof.
+  The part of the tile's place below the band looks like the block below, and the part of that block
+  in the band looks like the roof. Both are still whole blocks for everything but the look. Glass,
+  doors, chests, lanterns and other blocks that are not a plain cube of one material keep their look.
 - **Roofs built by hand look and feel the same.** Players can place a tile only at the side of
   another block, so there are tiles below the ones that are seen. Where the place below such a
   tile is empty, only what hangs from the upper tile is left of it, as if it were not there. It is
   still a tile of its own: digging it gives one item and changes nothing that is seen, because the
-  upper tile hangs there too. If it stands on something, it goes down to that, and looks like the
-  underside where it is seen from under the roof. If the tile above it is dug, it becomes a normal
-  tile again.
+  upper tile hangs there too. If it stands on something, it goes down to that. On a wall it looks
+  like a part of the wall, and on glass and the like, it looks like the underside where it is seen
+  from under the roof. If the tile above it is dug, it becomes a normal tile again.
 - Heads stop at the underside. Nothing pushes a player further than they can walk: if a roof
   appears around a head, it lowers them where there is room, and otherwise they can walk out.
 - Players walk up and down slopes without jumping, as fast as on flat ground. A whole block still

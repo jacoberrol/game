@@ -4,6 +4,8 @@
 //! blocks is in `decorations.rs`. Doors and ladders are in `joinery.rs`. Random choices use the place in the world, so they do not
 //! depend on the chunk or on what was built before.
 
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
 use game_core::CHUNK_SIZE;
 use game_core::block::{BlockState, Facing};
@@ -57,6 +59,9 @@ pub struct BlockLook {
     pub role: Role,
     /// The look of the underside of slopes.
     pub inside: u16,
+    /// Whether it can go on in the place of a slope above it. Not for what shows one whole thing,
+    /// such as a chest.
+    pub is_wall: bool,
 }
 
 /// Something that only some places get, in one of several colors.
@@ -124,6 +129,24 @@ pub struct Vertex {
 impl Vertex {
     /// Fine enough to be invisible, and still enough range for what sticks out of a chunk.
     pub const STEPS: f32 = 512.0;
+
+    pub fn position(&self) -> Vec3 {
+        I16Vec3::from(self.position).as_vec3() / Self::STEPS
+    }
+
+    /// A part of the way to another corner of the same flat shape.
+    pub fn mix(&self, other: &Self, part: f32) -> Self {
+        let mix = |a: f32, b: f32| (a + (b - a) * part).round();
+        let position = |i: usize| mix(self.position[i].into(), other.position[i].into()) as i16;
+        let normal = |i: usize| mix(self.normal[i].into(), other.normal[i].into()) as i8;
+        let place = |i: usize| mix(self.place[i].into(), other.place[i].into()) as u8;
+        Self {
+            position: std::array::from_fn(position),
+            normal: std::array::from_fn(normal),
+            place: std::array::from_fn(place),
+            ..*self
+        }
+    }
 }
 
 /// Which of the block's colors a part has. The numbers are known to `scene.wgsl`.
@@ -189,6 +212,11 @@ impl Mesh {
             + size_of_val(&self.glass[..])
     }
 
+    /// How many vertices and indices there are.
+    pub fn lengths(&self) -> [usize; 2] {
+        [self.vertices.len(), self.indices.len()]
+    }
+
     /// The lowest and the highest corner of the box around all vertices, from the lowest corner
     /// of the chunk.
     pub fn bounds(&self) -> [Vec3; 2] {
@@ -249,12 +277,13 @@ pub fn build(
     let mut builder = Builder {
         looks,
         cells,
+        slopes: HashMap::new(),
         origin,
         detail,
         style: Style::Full,
         mesh: Mesh::default(),
     };
-    builder.find_hanging();
+    builder.find_slopes();
     // A little less detail is hard to see, so that goes first.
     let less = detail.min(1);
     for (style, detail) in [
@@ -303,6 +332,8 @@ pub struct Builder<'a> {
     pub looks: &'a Looks,
     /// The chunk and [`REACH`] blocks around it.
     cells: Vec<Cell>,
+    /// The shapes of all blocks near enough that are cut.
+    pub slopes: HashMap<IVec3, Slope>,
     pub origin: IVec3,
     pub detail: u8,
     pub style: Style,
@@ -310,17 +341,27 @@ pub struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Marks each [`Cell::Hanging`], as far away as slopes and rounded edges look.
-    fn find_hanging(&mut self) {
+    /// Finds all blocks that are cut, and marks each [`Cell::Hanging`]. As far away as sides and
+    /// rounded edges look.
+    fn find_slopes(&mut self) {
         let range = || -2..SIZE + 2;
         let places = (range())
             .flat_map(|y| range().flat_map(move |z| range().map(move |x| IVec3::new(x, y, z))));
-        let hanging: Vec<_> = places
-            .filter_map(|pos| match self.cell(pos) {
-                Cell::Block(look, ..) if self.is_hanging(pos) => Some((pos, look)),
-                _ => None,
-            })
-            .collect();
+        let mut hanging = Vec::new();
+        for pos in places {
+            let Cell::Block(look, ..) = self.cell(pos) else {
+                continue;
+            };
+            let role = |there| self.role(pos + IVec3::from(there));
+            if !role([0; 3]).is_slope() {
+                continue;
+            }
+            if Slope::is_hanging(role) {
+                hanging.push((pos, look));
+            } else if let Some(slope) = Slope::new(role).filter(|slope| *slope != Slope::WHOLE) {
+                self.slopes.insert(pos, slope);
+            }
+        }
         for (pos, look) in hanging {
             self.cells[Self::index(pos)] = Cell::Hanging(look);
         }
@@ -381,7 +422,7 @@ impl Builder<'_> {
     }
 
     /// Whether a whole cube is here.
-    fn is_whole(&self, pos: IVec3) -> bool {
+    pub fn is_whole(&self, pos: IVec3) -> bool {
         self.has_shape(pos, Shape::Cube) && self.slope(pos) == Slope::WHOLE
     }
 
@@ -467,8 +508,14 @@ impl Builder<'_> {
         if slope != Slope::WHOLE {
             return self.add_slope(pos, look, slope);
         }
+        let wall = self.wall_up_to_slope(pos);
+        let start = self.mesh.lengths();
         for (side, (u, v)) in CUBE.into_iter().enumerate() {
-            self.add_side(pos, self.look_of_side(pos, look, u.cross(v)), side);
+            let look = wall.unwrap_or_else(|| self.look_of_side(pos, look, u.cross(v)));
+            self.add_side(pos, look, side);
+        }
+        if wall.is_some() {
+            self.cut_at_slope(start, pos + IVec3::Y);
         }
         if self.detail > 0 && self.style == Style::Full && self.is_empty(pos + IVec3::Y) {
             self.add_flora(pos, look);
@@ -781,6 +828,7 @@ mod tests {
             light: 0,
             role: Role::Solid,
             inside: 0,
+            is_wall: true,
         };
         let half = Chance {
             part: 0.5,
@@ -1166,7 +1214,8 @@ mod tests {
         for vertex in meshes.iter().flat_map(|mesh| &mesh.vertices) {
             let (at, bottom) = (position(vertex), self::block(vertex).y as f32);
             let is_beside = at.x == 10.0 || at.x == 11.0;
-            if vertex.look == STONE || vertex.normal[0].abs() < 127 || at.y == bottom {
+            let is_tile = vertex.look == TILE || self::block(vertex).y == self::block(vertex).z;
+            if !is_tile || vertex.normal[0].abs() < 127 || at.y == bottom {
                 continue;
             }
             assert!(is_beside, "{at}");
@@ -1191,17 +1240,112 @@ mod tests {
     /// Posts and the ends of walls have rounded edges, but not where a roof touches them.
     #[test]
     fn there_are_no_holes_between_a_roof_and_what_is_below_it() {
-        assert_no_holes(48, |seed, pos| {
+        assert_no_holes(72, |seed, pos| {
             let random = |pos, salt| hash(pos, 100 * seed + salt);
-            let has_post = random(pos.with_y(0), 1) < 0.3;
-            match pos.y - pos.x.min(4 - pos.x) {
+            let post = random(pos.with_y(0), 1);
+            let [x, z] = [pos.x, pos.z].map(|along| along.min(4 - along));
+            // A gable, a roof with four slopes, and valleys.
+            let level = [x, x.min(z), x.max(z)][(seed / 2 % 3) as usize];
+            match pos.y - level {
                 2 if random(pos, 2) < 0.8 => TILE,
                 // Tiles below others, on posts and in the air.
                 0..2 if seed % 2 == 1 && random(pos, 3) < 0.4 => TILE,
-                ..2 if has_post => LOG,
+                ..2 if post < 0.3 => LOG,
+                ..2 if post < 0.6 => [BRICK, STONE, GLASS][(random(pos, 4) * 3.0) as usize],
                 _ => AIR,
             }
         });
+    }
+
+    /// Whatever is below it: the place of the wall ends in a straight line where the roof is as
+    /// thick as over an empty place.
+    #[test]
+    fn a_wall_goes_up_to_the_underside_of_a_roof() {
+        // Rounded edges would make the wall a little smaller.
+        let mut looks = looks();
+        looks.0.iter_mut().for_each(|look| look.rounding = 0.0);
+        // Where the lowest row starts, around the border between two chunks.
+        for (bottom, has_tiles_below) in [(10, false), (10, true), (31, false), (30, true)] {
+            // Blocks 4 to 10 along x, and a wall that is one block thick at z = 6.
+            let level = |x: i32| (x - 4).min(10 - x);
+            let block = |pos: IVec3| {
+                let up = pos.y - bottom - level(pos.x);
+                match pos.z {
+                    _ if level(pos.x) < 0 || pos.y < 4 => AIR,
+                    6..9 if up == 0 => TILE,
+                    6..9 if up == -1 && has_tiles_below => TILE,
+                    6 if up < 0 => BRICK,
+                    _ => AIR,
+                }
+            };
+            // From the front, and from the room.
+            for (front, normal) in [(6.0, Vec3::NEG_Z), (7.0, Vec3::Z)] {
+                let mut areas = [0.0; 2];
+                for y in 0..2 {
+                    let origin = IVec3::new(0, y, 0) * SIZE;
+                    for mesh in build(&looks, origin, 2, |pos| Some(block(origin + pos))) {
+                        for triangle in mesh.indices.as_chunks::<3>().0 {
+                            let vertices = triangle.map(|i| &mesh.vertices[usize::from(i)]);
+                            let corners = vertices.map(|v| position(v) + origin.as_vec3());
+                            let [a, b, c] = corners;
+                            let across = (b - a).cross(c - a);
+                            if a.z != front || b.z != front || c.z != front {
+                                continue;
+                            }
+                            if across.dot(normal) < 0.0 {
+                                continue;
+                            }
+                            let is_roof = vertices[0].look != BRICK;
+                            areas[usize::from(is_roof)] += across.length() / 2.0;
+                            for at in corners {
+                                let surface = (at.x - 4.0).min(11.0 - at.x) + bottom as f32;
+                                let above = at.y - (surface - THICKNESS);
+                                let is_right = if is_roof { above > -0.01 } else { above < 0.01 };
+                                assert!(is_right, "{at} {is_roof}");
+                            }
+                        }
+                    }
+                }
+                // Nothing is drawn twice or left out. The roof goes on behind the wall.
+                let band = 7.0 * THICKNESS;
+                let wall = 7.0 * (bottom - 4) as f32 + 3.5 * 3.5 - band;
+                let expected = [wall, if normal.z < 0.0 { band } else { 0.0 }];
+                for (area, expected) in areas.into_iter().zip(expected) {
+                    assert!((area - expected).abs() < 0.05, "{area} is not {expected}");
+                }
+            }
+        }
+    }
+
+    /// Its outline would show as a dark line across the wall and the roof.
+    #[test]
+    fn a_wall_with_an_opening_hides_the_side_of_a_roof() {
+        let mesh = build_blocks(&[
+            ([8, 11, 6], TILE),
+            ([8, 10, 6], BRICK),
+            ([8, 9, 6], BRICK),
+            ([9, 10, 6], TILE),
+            ([9, 9, 6], BRICK),
+            // Below that at x = 8 is the opening, so the edges there are rounded.
+            ([9, 8, 6], BRICK),
+        ]);
+        for triangle in triangles(&[mesh], IVec3::ZERO) {
+            let is_between = |at: &Vec3| at.x == 9.0 && (10.0..=11.0).contains(&at.y);
+            assert!(!triangle.iter().all(is_between), "{triangle:?}");
+        }
+    }
+
+    /// Glass does not go up into the roof, so what stands on it still looks like the roof.
+    #[test]
+    fn a_tile_on_glass_looks_like_the_underside_from_the_room() {
+        let mut blocks = Vec::new();
+        for z in 5..8 {
+            blocks.extend([([5, 9, z], GLASS), ([5, 10, z], TILE)]);
+            blocks.extend((5..8).map(|x| ([x, x + 6, z], TILE)));
+        }
+        let sides = sides(&build_blocks(&blocks));
+        let looks_like = |look| sides.contains(&(IVec3::new(5, 10, 6), 0, look));
+        assert!(looks_like(looks().0[usize::from(TILE)].inside) && !looks_like(TILE));
     }
 
     /// Roofs that players build have tiles below others, some of them or all.
