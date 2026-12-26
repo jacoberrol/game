@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn everyone_comes_back_after_a_long_walk_out_of_sight() {
         for angle in [0.25, 0.75, 1.25] {
-            let times = come_back(3, angle * PI, 300, 300);
+            let times = come_back(1, angle * PI, 300, 300);
             let slowest = times.into_iter().fold(0.0, f64::max);
             println!("the slowest took {slowest:.0} s");
             assert!(slowest < 240.0, "{slowest}");

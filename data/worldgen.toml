@@ -41,11 +41,11 @@ spacing = 8
 percent = 25
 autumn_percent = 20
 
-# Squares of plots with an uneven edge, where trees stand close and grow back. The widths in `plots`
-# take turns. The first forest is near spawn, and the others keep as far from it as deposits.
-# `spacing` and `percent` are like those of the trees above. A tree is whole again `regrow_minutes`
-# after the last of its trunk was dug, which depends on its size. Only the time that the server runs
-# counts.
+# Land where trees stand close and grow back, with an uneven outline. Each is as large as a square of
+# so many plots along both axes, and the sizes in `plots` take turns. The first is near spawn, and the
+# others keep as far from it as deposits. `spacing` and `percent` are like those of the trees above.
+# A tree is whole again `regrow_minutes` after the last of its trunk was dug, which depends on its
+# size. Only the time that the server runs counts.
 [forests]
 count = 30
 plots = [2, 2, 2, 2, 2, 3]
