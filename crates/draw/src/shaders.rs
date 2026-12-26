@@ -1,38 +1,37 @@
 //! Joins the files of a shader to one text, because WGSL has no way to include others.
 
-use game_core::catalog::Pattern;
+use game_core::catalog::{LayerKind, Pattern};
 use wgpu::naga;
 
-/// Makes [`PATTERNS`]. It does not compile if a pattern or its file is missing.
-macro_rules! patterns {
-    ($($pattern:ident $name:literal,)*) => {
-        /// Each pattern, its name in the item files, and its file.
-        const PATTERNS: &[(Pattern, &str, Part)] = &[$((
-            Pattern::$pattern,
+use crate::looks::LAYERED;
+
+/// Makes a list. It does not compile if a value of the type or its file is missing.
+macro_rules! list {
+    ($(#[$doc:meta])* $list:ident, $type:ident in $folder:literal: $($value:ident $name:literal,)*) => {
+        $(#[$doc])*
+        const $list: &[($type, &str, Part)] = &[$((
+            $type::$value,
             $name,
             (
-                concat!("patterns/", $name, ".wgsl"),
-                include_str!(concat!("patterns/", $name, ".wgsl")),
+                concat!($folder, "/", $name, ".wgsl"),
+                include_str!(concat!($folder, "/", $name, ".wgsl")),
             ),
         ),)*];
 
-        const fn _has_all(pattern: Pattern) {
-            match pattern {
-                $(Pattern::$pattern => (),)*
-            }
-        }
+        const _: fn($type) = |value| match value {
+            $($type::$value => (),)*
+        };
     };
 }
 
-patterns! {
+list! {
+    /// Each pattern, its name in the item files, and its file.
+    PATTERNS, Pattern in "patterns":
     Plain "plain",
     Grass "grass",
-    Dirt "dirt",
-    Rock "rock",
     Log "log",
     Leaves "leaves",
     Plant "plant",
-    Planks "planks",
     Brick "brick",
     Glass "glass",
     Tiles "tiles",
@@ -42,6 +41,15 @@ patterns! {
     Chest "chest",
     Door "door",
     Ladder "ladder",
+}
+
+list! {
+    /// The same for each kind of layer.
+    LAYERS, LayerKind in "layers":
+    Patches "patches",
+    Cracks "cracks",
+    Stones "stones",
+    Boards "boards",
 }
 
 /// The name of a file and what is in it.
@@ -72,12 +80,13 @@ impl Source {
         source
     }
 
-    /// The shader of blocks, with all patterns.
+    /// The shader of blocks, with all patterns and layers.
     pub fn of_blocks(constants: &str) -> Self {
         let mut parts = vec![SHARED];
         parts.extend(PATTERNS.iter().map(|(_, _, file)| *file));
+        parts.extend(LAYERS.iter().map(|(_, _, file)| *file));
         let mut source = Self::new(constants, &parts);
-        source.add("choice of the pattern in shaders.rs", &choice());
+        source.add("choice of the pattern or layer in shaders.rs", &choice());
         source.add(SCENE.0, SCENE.1);
         source
     }
@@ -128,9 +137,9 @@ impl Source {
     }
 }
 
-/// The names of the numbers of patterns, and a function that calls the one of a pattern.
+/// The names of the numbers of patterns, and functions that call the one of a pattern or layer.
 fn choice() -> String {
-    let mut constants = String::new();
+    let mut constants = format!("const LAYERED = {LAYERED}u;\n");
     let mut cases = String::new();
     for (pattern, name, _) in PATTERNS {
         let number = *pattern as u32;
@@ -140,35 +149,55 @@ fn choice() -> String {
             cases += &format!("        case {number}u: {{ return {name}(place); }}\n");
         }
     }
+    let mut layers = String::new();
+    for (kind, name, _) in LAYERS {
+        let number = *kind as u32;
+        layers +=
+            &format!("        case {number}u: {{ return {name}_layer(layer, place, below); }}\n");
+    }
     format!(
         "{constants}fn paint_pattern(pattern: u32, place: Place) -> Paint {{\n    \
-         switch pattern {{\n{cases}        default: {{ return plain(place); }}\n    }}\n}}\n"
+         switch pattern {{\n{cases}        default: {{ return plain(place); }}\n    }}\n}}\n\
+         fn paint_layer(layer: Layer, place: Place, below: Paint) -> Paint {{\n    \
+         switch layer.kind {{\n{layers}        default: {{ return below; }}\n    }}\n}}\n"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::fmt::Debug;
     use std::path::Path;
 
-    use serde::Deserialize;
+    use serde::de::DeserializeOwned;
     use serde::de::value::{Error, StrDeserializer};
 
     use super::*;
 
     #[test]
-    fn each_file_has_a_pattern_with_its_name() {
-        for (pattern, name, _) in PATTERNS {
-            let read = Pattern::deserialize(StrDeserializer::<Error>::new(name));
+    fn each_file_has_a_pattern_or_layer_with_its_name() {
+        assert_files(PATTERNS, "patterns", "`Pattern`");
+        assert_files(LAYERS, "layers", "`LayerKind`");
+    }
+
+    fn assert_files<T: DeserializeOwned + Debug + PartialEq>(
+        list: &[(T, &str, Part)],
+        folder: &str,
+        kind: &str,
+    ) {
+        for (value, name, _) in list {
+            let read = T::deserialize(StrDeserializer::<Error>::new(name));
             assert_eq!(
                 read.as_ref(),
-                Ok(pattern),
+                Ok(value),
                 "{name} is not its name in item files"
             );
         }
-        let names: BTreeSet<_> = PATTERNS.iter().map(|(_, name, _)| *name).collect();
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/patterns");
-        for file in folder.read_dir().unwrap() {
+        let names: BTreeSet<_> = list.iter().map(|(_, name, _)| *name).collect();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join(folder);
+        for file in path.read_dir().unwrap() {
             let file = file.unwrap().file_name().into_string().unwrap();
             // Finder and editors leave files of their own.
             let Some(name) = file.strip_suffix(".wgsl") else {
@@ -176,8 +205,8 @@ mod tests {
             };
             assert!(
                 name == "shared" || names.contains(name),
-                "patterns/{file} has no pattern: add it to `Pattern` in catalog.rs and to the \
-                 list in shaders.rs"
+                "{folder}/{file} is not used: add it to {kind} in crates/core and to the list in \
+                 shaders.rs"
             );
         }
     }

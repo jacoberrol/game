@@ -65,7 +65,8 @@ inputs = { ore = 1, coal = 1 }
   There are no folders in folders.
 - **A file can also be a family,** as `data/items/terrain/deposits.toml` is: lines that its items
   share, and then each item in `[item.<id>]`. The lines of an item win, one by one also inside of
-  groups such as `block.look`. Only `gives` is replaced as a whole. Names and recipes cannot be shared.
+  groups such as `block.look`. `gives` is replaced as a whole, and so is a layer that the item writes
+  with its `kind`. `false` leaves out a layer. Names and recipes cannot be shared.
 - **Colors have names,** which are in `data/colors.toml`. A code such as `"#a5aeb0"` works too.
 - **Only `crates/core/src/catalog/source.rs` knows folders, families and names of colors.**
   `whole_items` turns the files into one text for each item, with its category, with codes for its
@@ -88,19 +89,23 @@ inputs = { ore = 1, coal = 1 }
 - **`door = true`** makes a block that players open and close. Closed, it fills its whole block, and
   open, nothing. It cannot be a storage or a ladder too.
 - **`ladder = true`** makes a block that players climb. It must not be solid.
-- **`slopes = { thickness = 0.7, inside = { pattern = "planks" } }`**, a part of `block`, makes blocks
+- **`slopes = { thickness = 0.7, inside = { pattern = "brick" } }`**, a part of `block`, makes blocks
   that become smooth slopes where they are laid as steps. `thickness` goes from the top straight
   down to the underside, from 0.1 to 1 block, and `inside` is the look of the underside, with the
   same parts as `look`. Both looks must be of a cube that cannot be seen through, and the block
   must be solid.
 - **How a block is drawn is part of `block`.** Every part of `look` is optional:
-  - `pattern`: `plain`, `grass`, `dirt`, `rock`, `log`, `leaves`, `plant`, `planks`, `brick`,
-    `glass`, `tiles`, `cloth`, `plates`, `lamp`, `chest`, `door` or `ladder`. `leaves` also makes one soft surface
+  - `layers`: what is painted on the first color, in the order of the file, such as
+    `layers.dark = { kind = "patches", color = 3 }`. There can be at most 8. The kinds are `patches`,
+    `cracks`, `stones` and `boards`, and [the guide](new-item.md#layers) lists their settings.
+  - `pattern`, instead of layers: `plain`, `grass`, `log`, `leaves`, `plant`, `brick`, `glass`,
+    `tiles`, `cloth`, `plates`, `lamp`, `chest`, `door` or `ladder`. `leaves` also makes one soft surface
     around leaves that touch, `plant` a small plant, and `glass` a frame with holes. On top,
     `tiles` point to an open edge, where the roof goes down. The panes of a `lamp` stay bright in
     the dark, but only `light` lights what is around it. A `chest` has its lock at the
     front. A `door` is at the front of its block, and a `ladder` at the back.
   - `colors`: up to 3, by name. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
+    Layers take them by number.
   - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
   - `lumps`: how many stick out of each side, and their color, as for coal and ore.
   - `tufts` and `flowers`: the part of the blocks that have one on top.
@@ -517,6 +522,11 @@ cargo play --server <url>                          # join from then on
   and `scene.wgsl` adds the lines between blocks and the light. `shaders.rs` joins all files to one
   shader. A new pattern needs its file, its name in `Pattern` in `crates/core/src/catalog.rs`, and a
   line in the list in `shaders.rs`. If a shader has a mistake, the message names the file and line.
+- Layers work the same way. `kind = "stones"` is painted by the function `stones_layer` in
+  `crates/draw/src/layers/stones.wgsl`, which gets the paint below and returns the new one. Uneven
+  paint, the lines between blocks, light and fading in the distance come by themselves. A new kind
+  needs its file, its name in `LayerKind` in `crates/core/src/catalog/layers.rs`, and a line in the
+  second list in `shaders.rs`.
 - Doors and ladders are put together from boards in `crates/draw/src/joinery.rs`. Of two doors
   of the same kind side by side, the right one is mirrored.
 - Columns have three levels of detail, by distance from the player: nearer than 24 m, nearer

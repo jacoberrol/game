@@ -1,6 +1,8 @@
 //! Splits the files in `data/items/` into items. A file is one item, or a family: what its items
 //! share, and then each of them in `[item.<id>]`.
 
+use std::mem;
+
 use serde::Deserialize;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue, Deserializer};
@@ -179,21 +181,30 @@ fn after(table: &DeTable, place: usize) -> Option<usize> {
     })
 }
 
-/// Adds everything to an item that it does not say itself, also inside of its groups.
+/// Adds everything to an item that it does not say itself, also inside of its groups. What is shared
+/// comes first, in its order, because layers are painted in the order of the file.
 fn add_missing<'a>(item: &mut DeTable<'a>, shared: &DeTable<'a>) {
+    let mut rest = mem::take(item);
     for (name, value) in shared {
-        match (item.get_mut(name.get_ref().as_ref()), value.get_ref()) {
-            (None, _) => _ = item.insert(name.clone(), value.clone()),
-            // What a block gives is one thing. Otherwise an item could only give more.
-            (Some(_), _) if name.get_ref() == "gives" => {}
-            (Some(own), DeValue::Table(shared)) => {
-                if let DeValue::Table(own) = own.get_mut() {
+        let Some((own_name, mut own)) = rest.remove_entry(name.get_ref().as_ref()) else {
+            item.insert(name.clone(), value.clone());
+            continue;
+        };
+        if let DeValue::Table(shared) = value.get_ref() {
+            match own.get_mut() {
+                // The item leaves out this layer.
+                DeValue::Boolean(false) if shared.contains_key("kind") => continue,
+                // What a block gives is one thing. Otherwise an item could only give more. A layer
+                // with a kind is a new one, which may not have the same settings.
+                DeValue::Table(own) if name.get_ref() != "gives" && !own.contains_key("kind") => {
                     add_missing(own, shared);
                 }
+                _ => {}
             }
-            _ => {}
         }
+        item.insert(own_name, own);
     }
+    item.extend(rest);
 }
 
 /// Adds what a file can leave out: a block is solid, and gives itself if it can be dug.

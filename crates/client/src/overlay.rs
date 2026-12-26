@@ -200,7 +200,7 @@ mod tests {
         numbers.extend(&catalog).unwrap();
         let pattern_of = |id: &str| Some(catalog.item(id)?.block.as_ref()?.look.as_ref()?.pattern);
         let mut entries = numbers.entries();
-        let (block, _) = (entries.find(|(_, id)| pattern_of(id) == Some(pattern))).unwrap();
+        let (block, _) = (entries.find(|(_, id)| pattern_of(id) == Some(Some(pattern)))).unwrap();
         let (looks, _) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
         let mut chunks = vec![Chunk::default(); (WORLD_HEIGHT / CHUNK_SIZE) as usize];
         for x in 0..CHUNK_SIZE as i32 {

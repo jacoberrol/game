@@ -1,12 +1,14 @@
 // Draws blocks. Each has a pattern that is worked out from its place in the world, so there are no
 // textures. The patterns are in `patterns/`, and `shaders.rs` makes `paint_pattern` and the names of
-// their numbers, such as `LEAVES`.
+// their numbers, such as `LEAVES`. Other blocks are painted in layers, one kind in each file of
+// `layers/`, which `paint_layer` chooses.
 
 // The same as `Material` in `looks.rs`.
 struct Material {
     // The three main colors, the color of lumps, three of flowers and three of autumn.
     colors: array<vec4f, 10>,
     pattern: vec4u,
+    layers: array<Layer, 8>,
 }
 
 @group(0) @binding(1) var<storage, read> materials: array<Material>;
@@ -279,13 +281,29 @@ fn cube_color(input: VertexOutput, side: u32, p: vec2f, is_slope: bool, pixel: f
     // Far away, lines would only make everything dark.
     place.near = 1.0 - smoothstep(0.02, 0.07, pixel);
     place.packed = input.packed;
-    let paint = paint_pattern(materials[input.look].pattern.x, place);
+    let pattern = materials[input.look].pattern;
+    var paint: Paint;
+    if pattern.x == LAYERED {
+        paint = paint_layers(input.look, pattern.y, place);
+    } else {
+        paint = paint_pattern(pattern.x, place);
+    }
 
     let to_seams = to_edges + 9.0 * open;
     // The distance to the nearest edge where the next block goes on.
     let seam = min(min(to_seams.x, to_seams.y), min(to_seams.z, to_seams.w));
     let ink = max(paint.ink, pen_line(seam, p + 3.0, 0.009, pixel) * paint.seam_ink) * place.near;
     return Cube(vec4f(mix(paint.color, INK, ink * 0.85), paint.alpha), paint.shine * (1.0 - ink));
+}
+
+// The first color of the block with its layers on it.
+fn paint_layers(look: u32, count: u32, place: Place) -> Paint {
+    var paint = painted(place.a);
+    for (var number = 0u; number < count; number++) {
+        paint = paint_layer(materials[look].layers[number], place, paint);
+    }
+    paint.color *= 1.0 + wash(place.p * paint.wash, place.pixel * max(paint.wash.x, paint.wash.y));
+    return paint;
 }
 
 // Leaves with light on them. `facing` is away from the middle of the tree top.

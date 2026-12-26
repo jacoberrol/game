@@ -226,13 +226,13 @@ pub fn item_corners(items: &[Item], number: u32) -> [Vec2; 2] {
 fn layers(catalog: &Catalog, item: &Item) -> Vec<(Look, &'static [Placed])> {
     if let Some(block) = &item.block {
         let look = colored_look(block.look.as_ref(), &item.id);
-        if look.pattern == Pattern::Door {
+        if look.pattern == Some(Pattern::Door) {
             return vec![(look, &DOOR)];
         }
-        if look.pattern == Pattern::Ladder {
+        if look.pattern == Some(Pattern::Ladder) {
             return vec![(look, &LADDER)];
         }
-        if look.pattern != Pattern::Glass {
+        if look.pattern != Some(Pattern::Glass) {
             return vec![(look, &WHOLE)];
         }
         // Clear glass would hardly show on paper. The panes get their own color, only deeper.
@@ -240,7 +240,6 @@ fn layers(catalog: &Catalog, item: &Item) -> Vec<(Look, &'static [Placed])> {
             .0
             .map(|channel| (f32::from(channel) * 0.72) as u8);
         let behind = Look {
-            pattern: Pattern::Plain,
             colors: vec![game_core::catalog::Color(behind); 3],
             rounding: look.rounding,
             ..Look::default()
@@ -261,19 +260,19 @@ fn layers(catalog: &Catalog, item: &Item) -> Vec<(Look, &'static [Placed])> {
         };
         return vec![(look, &PARCEL)];
     };
-    if let Some(lumps) = look.lumps {
+    if let Some(lumps) = &look.lumps {
         // What sticks out of the block is what it gives.
         let look = Look {
-            pattern: Pattern::Rock,
             colors: vec![lumps.color],
             rounding: 0.3,
-            ..Look::default()
+            lumps: None,
+            ..look
         };
         return vec![(look, &HEAP)];
     }
     let pieces: &[Placed] = match look.pattern {
-        Pattern::Plant => &WHOLE,
-        Pattern::Log => &BUNDLE,
+        Some(Pattern::Plant) => &WHOLE,
+        Some(Pattern::Log) => &BUNDLE,
         _ => &HEAP,
     };
     let rounding = look.rounding.max(0.28);

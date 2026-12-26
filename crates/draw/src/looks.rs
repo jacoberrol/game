@@ -1,7 +1,9 @@
 //! How each kind of block looks, worked out from the catalog.
 
 use bytemuck::{Pod, Zeroable};
-use game_core::catalog::{Catalog, Color, ItemNumbers, Look, MAX_COLORS, Pattern, Sprinkle};
+use game_core::catalog::{
+    Catalog, Color, ItemNumbers, Look, MAX_COLORS, MAX_LAYERS, Pattern, Sprinkle,
+};
 use game_core::movement::Spaces;
 use game_core::random::Random;
 use game_core::slope::Role;
@@ -16,9 +18,28 @@ pub struct Material {
     lumps: LinearColor,
     flowers: [LinearColor; MAX_COLORS],
     autumn: [LinearColor; MAX_COLORS],
-    /// The number of the [`Pattern`]. The others are not used.
+    /// The number of the [`Pattern`], or [`LAYERED`] and the number of layers. The others are not
+    /// used.
     pattern: [u32; 4],
+    layers: [Layer; MAX_LAYERS],
 }
+
+/// How the shader paints a layer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct Layer {
+    color: [f32; 3],
+    /// The number of the [`LayerKind`](game_core::catalog::LayerKind).
+    kind: u32,
+    strength: f32,
+    amount: f32,
+    /// How many layers are before it.
+    number: f32,
+    _unused: f32,
+}
+
+/// Instead of the number of a [`Pattern`], for a look that is made from layers.
+pub const LAYERED: u32 = u32::MAX;
 
 /// Red, green and blue. The last number is not used.
 type LinearColor = [f32; 4];
@@ -71,11 +92,11 @@ fn block_look(look: &Look) -> BlockLook {
     };
     BlockLook {
         shape: match look.pattern {
-            Pattern::Leaves => Shape::Clump,
-            Pattern::Plant => Shape::Plant,
-            Pattern::Glass => Shape::Pane,
-            Pattern::Door => Shape::Door,
-            Pattern::Ladder => Shape::Ladder,
+            Some(Pattern::Leaves) => Shape::Clump,
+            Some(Pattern::Plant) => Shape::Plant,
+            Some(Pattern::Glass) => Shape::Pane,
+            Some(Pattern::Door) => Shape::Door,
+            Some(Pattern::Ladder) => Shape::Ladder,
             _ => Shape::Cube,
         },
         rounding: look.rounding,
@@ -86,7 +107,7 @@ fn block_look(look: &Look) -> BlockLook {
         light: 0,
         role: Role::Solid,
         inside: 0,
-        is_wall: !matches!(look.pattern, Pattern::Chest | Pattern::Lamp),
+        is_wall: !matches!(look.pattern, Some(Pattern::Chest | Pattern::Lamp)),
     }
 }
 
@@ -104,12 +125,30 @@ fn material(look: &Look) -> Material {
     if look.colors.len() < 3 {
         colors[2] = main.map(|channel| channel * 0.6);
     }
+    let mut layers = [Layer::default(); MAX_LAYERS];
+    let given = look.layers.as_ref().map(|layers| layers.0.as_slice());
+    for (number, (to, layer)) in layers.iter_mut().zip(given.unwrap_or_default()).enumerate() {
+        let [r, g, b, _] = colors[usize::from(layer.color.unwrap_or(2)) - 1];
+        *to = Layer {
+            color: [r, g, b],
+            kind: layer.kind as u32,
+            strength: layer.strength.unwrap_or(1.0),
+            amount: layer.amount.unwrap_or(0.5),
+            number: number as f32,
+            _unused: 0.0,
+        };
+    }
+    let pattern = look.pattern.unwrap_or(Pattern::Plain) as u32;
     Material {
         colors,
         lumps: (look.lumps.as_ref()).map_or([0.0; 4], |lumps| to_linear(lumps.color)),
         flowers: sprinkled(&look.flowers),
         autumn: sprinkled(&look.autumn),
-        pattern: [look.pattern as u32, 0, 0, 0],
+        pattern: match given {
+            Some(given) => [LAYERED, given.len() as u32, 0, 0],
+            None => [pattern, 0, 0, 0],
+        },
+        layers,
     }
 }
 

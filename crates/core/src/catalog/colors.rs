@@ -53,6 +53,8 @@ impl Colors {
     pub(super) fn replace_names(&self, item: &mut DeTable) -> Result<(), (usize, String)> {
         for (key, value) in item.iter_mut() {
             match value.get_mut() {
+                // Their colors are the numbers of those of the block.
+                DeValue::Table(_) if key.get_ref() == "layers" => {}
                 DeValue::Table(table) => self.replace_names(table)?,
                 DeValue::Array(list) if key.get_ref() == "colors" => {
                     list.iter_mut().try_for_each(|color| self.replace(color))?;

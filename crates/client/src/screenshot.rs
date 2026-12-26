@@ -1002,7 +1002,7 @@ mod tests {
         let is_leaf = |(_, block): &(BlockPos, u16)| {
             let item = numbers.id(*block).and_then(|id| catalog.item(id));
             let look = item.and_then(|item| item.block.as_ref()?.look.as_ref());
-            look.is_some_and(|look| look.pattern == Pattern::Leaves)
+            look.is_some_and(|look| look.pattern == Some(Pattern::Leaves))
         };
         let (leaves, ground): (Vec<_>, Vec<_>) = places.iter().copied().partition(is_leaf);
         let corners: Vec<_> = places.iter().copied().filter(at_border).collect();
