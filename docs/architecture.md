@@ -208,8 +208,8 @@ Catalog changes take effect when the server restarts.
 - The client sends one numbered input per step. The server runs only as many as real time
   allows, saving up to 10 steps for a network hiccup. While these are all saved, a player
   without inputs still falls. They usually are, so a gap of two steps in the inputs is enough to
-  move someone who is in the air, by up to 1.3 blocks when measured. Inputs beyond a short queue
-  are skipped, oldest first.
+  move someone who is in the air: by up to 0.4 blocks when measured, and up to 1.3 after longer
+  gaps. Inputs beyond a short queue are skipped, oldest first.
 - Each player has a short queue of outgoing messages. While it is full, position updates are
   skipped, and chunks, drops, changed blocks, inventories and player lists wait until there is
   room.
