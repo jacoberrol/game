@@ -41,9 +41,7 @@ pub struct StartPage {
     folder: PathBuf,
     address: String,
     name: String,
-    code: String,
-    /// The URL that the code was typed for, if there was an address. It goes to no other.
-    code_for: Option<String>,
+    code: Code,
     /// The name of the login that the player has at an address.
     known: Option<(String, Option<String>)>,
     /// The URL of a server that wants another name or code than those of the login.
@@ -56,6 +54,25 @@ pub struct StartPage {
     pressed: bool,
     /// The keys are for the first field once it is drawn.
     first_field: bool,
+}
+
+/// An invite code and the server that it was typed for. It goes to no other.
+#[derive(Default)]
+struct Code {
+    text: String,
+    /// Its URL. Only a code that was typed before there was an address can wait for the first.
+    server: Option<String>,
+}
+
+impl Code {
+    /// Forgets the code if it is for another server than this one, which can also be none.
+    fn keep_for(&mut self, server: Option<String>) {
+        if self.text.is_empty() || self.server.is_some() && self.server != server {
+            *self = Self::default();
+        } else {
+            self.server = server;
+        }
+    }
 }
 
 /// A server that has not answered yet.
@@ -84,8 +101,7 @@ impl StartPage {
             first_field: last.is_empty(),
             address: next(),
             name: next(),
-            code: String::new(),
-            code_for: None,
+            code: Code::default(),
             folder,
             known: None,
             refused: None,
@@ -119,9 +135,7 @@ impl StartPage {
     /// Joins a server when the player wants to, and returns the game once there is one.
     pub fn advance(&mut self) -> Option<Joined> {
         if std::mem::take(&mut self.pressed) && self.joining.is_none() {
-            self.keep_code_here();
-            // Not shown again, whatever happens.
-            let code = std::mem::take(&mut self.code).trim().to_owned();
+            let code = self.take_code();
             match self.join(code) {
                 Ok(joining) => (self.problem, self.joining) = (None, Some(joining)),
                 Err((title, line)) => {
@@ -154,6 +168,12 @@ impl StartPage {
             self.joining = Some(joining);
         }
         None
+    }
+
+    /// The code for the server at the address. It is not shown again, whatever happens.
+    fn take_code(&mut self) -> String {
+        self.keep_code_here();
+        std::mem::take(&mut self.code).text.trim().to_owned()
     }
 
     /// Starts to join, or says what is wrong in a title and a line.
@@ -196,17 +216,12 @@ impl StartPage {
         self.refused.is_some() && self.refused == self.url()
     }
 
-    /// Forgets the code if it is not for the server at the address. One that was typed before there
-    /// was an address is for the first.
+    /// Forgets the code if it is not for the server at the address, or not needed there.
     fn keep_code_here(&mut self) {
-        let Some(url) = self.url() else {
-            return;
-        };
-        let is_other = (self.code_for.as_ref()).is_some_and(|other| *other != url);
-        if is_other || self.known_name().is_some() {
-            self.code.clear();
+        self.code.keep_for(self.url());
+        if self.known_name().is_some() {
+            self.code = Code::default();
         }
-        self.code_for = (!self.code.is_empty()).then_some(url);
     }
 
     /// The name of the player's login at the address, if there is one that the server accepts.
@@ -303,8 +318,9 @@ impl StartPage {
             None => row(ui, "Name", "that others see", &mut self.name, true, false),
         };
         let note = "from its owner, only needed once";
-        if needs_code && row(ui, "Invite code", note, &mut self.code, true, true) {
-            self.code_for = self.url();
+        if needs_code && row(ui, "Invite code", note, &mut self.code.text, true, true) {
+            // The player can have left the address just now.
+            self.code.keep_for(self.url());
         }
 
         let button = Rect::from_min_size(pos2(inner.left(), top + 6.0), vec2(room, BUTTON));
@@ -440,6 +456,8 @@ mod tests {
         fn replace(&mut self, field: &str, text: &str) {
             self.focus(field);
             self.press(Key::A, Modifiers::COMMAND);
+            // Pasting nothing would leave it.
+            self.press(Key::Backspace, Modifiers::NONE);
             self.draw(vec![Event::Paste(text.to_owned())]);
         }
 
@@ -557,7 +575,7 @@ mod tests {
         assert!(again.is_err());
         player.focus("Invite code");
         player.press(Key::Z, Modifiers::COMMAND);
-        assert_eq!(player.page.code, "");
+        assert_eq!(player.page.code.text, "");
 
         drop(listener);
         player.replace("Address", &format!("{address}/{}", "long".repeat(200)));
@@ -604,7 +622,7 @@ mod tests {
             player.replace("Address", &address(&known));
             if leaves {
                 player.focus("Name");
-                assert_eq!(player.page.code, "");
+                assert_eq!(player.page.code.text, "");
             }
             let version = "This server is newer than your game. Get the new version.";
             let (refused, hello) = tokio::join!(player.refused(), refuse(&known, version));
@@ -629,12 +647,118 @@ mod tests {
             ("OWN", "Ben")
         );
 
+        // The old code is gone, also if there was no address or none that works for a while.
+        for between in ["", "my server"] {
+            for has_letter in [false, true] {
+                player.replace("Address", "example.com");
+                player.paste("Invite code", "FOREIGN");
+                player.replace("Address", between);
+                player.paste("Invite code", if has_letter { "x" } else { "OWN" });
+                if has_letter {
+                    player.press(Key::Backspace, Modifiers::NONE);
+                }
+                player.replace("Address", &address(&new));
+                let (_, hello) = tokio::join!(player.refused(), refuse(&new, REFUSED));
+                assert_eq!(hello.invite_code, if has_letter { "" } else { "OWN" });
+            }
+        }
+
         let mut other = Player::new(&TempDir::new().unwrap());
         other.paste("Invite code", "FIRST");
         other.paste("Name", "Ben");
         other.paste("Address", &address(&new));
         let (_, hello) = tokio::join!(other.refused(), refuse(&new, REFUSED));
         assert_eq!(hello.invite_code, "FIRST");
+    }
+
+    /// Tries many orders of what a player can do. Each letter of a code is typed for the server at
+    /// the address, or for the next one if there is none.
+    #[test]
+    fn no_letter_of_a_code_goes_to_another_server() {
+        const ADDRESSES: [&str; 5] = [
+            "a.example.com",
+            "A.example.com/play",
+            "b.example.com",
+            "",
+            "my server",
+        ];
+        const SERVERS: [Option<char>; 5] = [Some('a'), Some('a'), Some('b'), None, None];
+        let folder = TempDir::new().unwrap();
+        let (mut sent, mut random) = (0, 1_u64);
+        for round in 0..2000 {
+            let mut player = Player::new(&folder);
+            let mut server = None;
+            // The server of each letter.
+            let mut letters: Vec<Option<char>> = Vec::new();
+            let mut did = Vec::new();
+            for _ in 0..12 {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let chance = (random >> 33) as usize;
+                let action = chance % 8;
+                did.push(action);
+                match action {
+                    0..=2 => {
+                        let chosen = chance / 8 % ADDRESSES.len();
+                        did.push(chosen);
+                        player.replace("Address", ADDRESSES[chosen]);
+                        server = SERVERS[chosen];
+                        assert_eq!(player.page.address, ADDRESSES[chosen]);
+                    }
+                    3 | 4 => {
+                        let letter = char::from_u32('\u{4e00}' as u32 + letters.len() as u32);
+                        let paste = Event::Paste(letter.unwrap().to_string());
+                        letters.push(server);
+                        if action == 3 {
+                            player.focus("Invite code");
+                            player.draw(vec![paste]);
+                        } else {
+                            let id = Id::unique("Invite code");
+                            let field = player.context.read_response(id).unwrap().rect.center();
+                            let button = |pressed| Event::PointerButton {
+                                pos: field,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            };
+                            let moved = Event::PointerMoved(field);
+                            let click = [moved, button(true), button(false), paste.clone()];
+                            player.draw(click.into());
+                            // The field takes nothing in the picture with the click.
+                            player.draw(vec![paste]);
+                        }
+                    }
+                    5 => player.focus("Name"),
+                    6 => {
+                        player.focus("Invite code");
+                        let (key, modifiers) = [
+                            (Key::Z, Modifiers::COMMAND),
+                            (Key::Backspace, Modifiers::NONE),
+                        ][chance / 8 % 2];
+                        player.press(key, modifiers);
+                    }
+                    _ => {
+                        player.press(Key::Enter, Modifiers::NONE);
+                        let code = player.page.take_code();
+                        // Without an address, nothing is sent.
+                        for letter in code.chars().filter(|_| server.is_some()) {
+                            let owner = letters[letter as usize - '\u{4e00}' as usize];
+                            assert!(owner.is_none() || owner == server, "{round}: {did:?}");
+                            sent += 1;
+                        }
+                    }
+                }
+                let address = Id::unique("Address");
+                let is_left = !player.context.memory(|memory| memory.has_focus(address));
+                if is_left && server.is_some() {
+                    for owner in &mut letters {
+                        *owner = owner.or(server);
+                    }
+                }
+            }
+        }
+        assert!(sent > 500, "only {sent} letters were sent");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -655,7 +779,7 @@ mod tests {
         }
         let page = &player.page;
         assert_eq!((&page.address, page.name.as_str()), (&address, "Ann"));
-        assert_eq!(page.code, "");
+        assert_eq!(page.code.text, "");
         let _first = listener.accept().await.unwrap();
         let second = timeout(Duration::from_millis(500), listener.accept()).await;
         assert!(second.is_err());

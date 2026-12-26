@@ -199,6 +199,10 @@ pub fn complete_url(address: &str) -> Result<String, String> {
     let uri: Uri = format!("ws://{rest}").parse().map_err(|_| wrong())?;
     let host = uri.host().filter(|host| !host.is_empty());
     let (host, authority) = host.zip(uri.authority()).ok_or_else(wrong)?;
+    if uri.port().is_none() && authority.as_str() != host {
+        // Something else than a port is there.
+        return Err(wrong());
+    }
     let (scheme, port) = match (scheme.as_str(), is_near(host), uri.port()) {
         ("ws" | "wss", ..) => (scheme.as_str(), ""),
         ("", false, _) => ("wss", ""),
@@ -958,7 +962,15 @@ mod tests {
         ] {
             assert_eq!(complete_url(address).as_deref(), Ok(url));
         }
-        for wrong in ["", ":7000", "my server", "https://example.com"] {
+        for wrong in [
+            "",
+            ":7000",
+            "my server",
+            "https://example.com",
+            "192.168.1.5:",
+            "192.168.1.5:99999",
+            "example.com:99999",
+        ] {
             let reason = complete_url(wrong).unwrap_err();
             assert!(reason.contains("such as play.example.com"), "{wrong}");
         }
