@@ -1,0 +1,13 @@
+name = "Door"
+material = "wood"
+door = true
+block.dig = { seconds = 1.0 }
+
+[block.look]
+pattern = "door"
+colors = ["#a5653f", "#bd7d50", "#54484c"]
+
+[[recipe]]
+# Each is one block, and a doorway needs two.
+count = 2
+inputs = { wood = 6, ore = 1 }

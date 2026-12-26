@@ -1,0 +1,8 @@
+name = "Log"
+material = "wood"
+block.dig = { seconds = 1.5, gives = { wood = 1 } }
+
+[block.look]
+pattern = "log"
+colors = ["#9a6e52", "#b1866a", "#e6c897"]
+rounding = 0.28

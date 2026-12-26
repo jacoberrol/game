@@ -407,7 +407,7 @@ mod tests {
     /// and then stands still for `wait` seconds. Returns how long each of them then took to be
     /// back for good.
     fn come_back(seed: u64, angle: f64, walk: u32, wait: u32) -> Vec<f64> {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();

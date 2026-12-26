@@ -1,9 +1,0 @@
-name = "Fiber plant"
-category = "terrain"
-material = "leaves"
-block.solid = false
-block.dig = { seconds = 0.5, gives = { fiber = 2 } }
-
-[block.look]
-pattern = "plant"
-colors = ["#6f9e63", "#9dba6a", "#fbeed0"]

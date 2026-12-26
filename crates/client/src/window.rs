@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn a_player_stops_walking_and_digging_when_a_page_opens() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let icons = Icons::not_drawn(&catalog);
         let menu = Menu::new(&icons, &catalog, &Inventory::new(9), String::new());
         let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);

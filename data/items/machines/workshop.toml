@@ -1,0 +1,6 @@
+name = "Workshop"
+material = "wood"
+
+[[recipe]]
+count = 1
+inputs = { wood = 60, stone = 60, ore = 40, fiber = 20, coal = 20 }

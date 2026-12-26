@@ -419,7 +419,7 @@ fn deep_inside_solid_nothing_moves() {
 }
 
 fn catalog() -> Catalog {
-    Catalog::parse(ITEMS).unwrap()
+    Catalog::parse(&ITEMS).unwrap()
 }
 
 #[test]

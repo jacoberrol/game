@@ -1,0 +1,7 @@
+name = "Better tools"
+material = "metal"
+tool = { speed = 3.0 }
+
+[[recipe]]
+count = 1
+inputs = { wood = 10, ore = 20, fiber = 5, coal = 10 }

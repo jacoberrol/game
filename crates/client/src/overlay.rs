@@ -195,7 +195,7 @@ mod tests {
 
     /// Land with a wall of a block with this pattern, 1 thick and 3 high, at z = 10.
     fn wall_of(pattern: Pattern) -> Terrain {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let pattern_of = |id: &str| Some(catalog.item(id)?.block.as_ref()?.look.as_ref()?.pattern);

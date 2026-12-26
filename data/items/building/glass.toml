@@ -1,0 +1,12 @@
+name = "Glass"
+material = "glass"
+block.dig = { seconds = 1.0 }
+
+[block.look]
+pattern = "glass"
+colors = ["#bcdcd8", "#fffaf0"]
+rounding = 0.03
+
+[[recipe]]
+count = 4
+inputs = { stone = 4, coal = 1 }

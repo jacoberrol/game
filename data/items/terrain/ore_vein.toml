@@ -1,0 +1,9 @@
+name = "Ore vein"
+material = "stone"
+block.dig = { seconds = 3.0, gives = { ore = 2 } }
+
+[block.look]
+pattern = "rock"
+colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
+rounding = 0.1
+lumps = { count = 4, color = "#e59a45" }

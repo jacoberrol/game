@@ -1,0 +1,9 @@
+name = "Coal seam"
+material = "stone"
+block.dig = { seconds = 3.0, gives = { coal = 2 } }
+
+[block.look]
+pattern = "rock"
+colors = ["#a5aeb0", "#bac1bf", "#7f8b92"]
+rounding = 0.1
+lumps = { count = 4, color = "#4a4a58" }

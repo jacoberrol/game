@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Label, Rgba, RichText, Stroke};
-use game_core::catalog::{Catalog, CatalogError};
+use game_core::catalog::{Catalog, CatalogError, ItemSource};
 use game_draw::{Gpu, Model, Scene};
-use game_server::ItemFiles;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -31,26 +30,47 @@ const LOOK_TIME: Duration = Duration::from_millis(250);
 /// How long the item takes to turn around once.
 const TURN_TIME: f32 = 12.0;
 
+/// The name and the text of each file in `data/items/`.
+type Files = Vec<(String, String)>;
+
+fn is_in_ids(char: char) -> bool {
+    char.is_ascii_lowercase() || char.is_ascii_digit() || char == '_'
+}
+
 fn check_id(id: &str) -> Result<(), String> {
-    let is_allowed = |char: char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '_';
-    if id.is_empty() || !id.chars().all(is_allowed) {
+    if id.is_empty() || !id.chars().all(is_in_ids) {
         let rule = "An ID has only small letters, digits and _, such as glow_stone";
         return Err(format!("\"{id}\" cannot be an ID. {rule}"));
     }
     Ok(())
 }
 
-/// Makes a file for a new block, and returns how to open it.
-pub fn create(id: &str, data: &Path) -> Result<String, String> {
+/// Makes a file for a new block such as `building/glow_stone`, and returns how to open it.
+pub fn create(file: &str, data: &Path) -> Result<String, String> {
+    let Some((folder, id)) = file.split_once('/') else {
+        check_id(file)?;
+        return Err(format!(
+            "Write the folder too, such as building/{file}. It is the heading in the menus"
+        ));
+    };
+    check_id(folder)?;
     check_id(id)?;
+    let files = item_files::read(data)?;
+    let (items, broken) = read(&files);
+    let is_there = |file: &str| {
+        format!("{id} is there already, in data/items/{file}.toml. See it with: cargo preview {id}")
+    };
+    if let Some(item) = items.iter().find(|item| item.id == id) {
+        return Err(is_there(item.file));
+    } else if let Some(error) = cause(id, &broken, &files) {
+        return Err(is_there(&error.file));
+    }
     let mut name = id.replace('_', " ");
     name[..1].make_ascii_uppercase();
     let text = format!(
         r##"name = "{name}"
-category = "building"
 material = "stone"
-block.solid = true
-block.dig = {{ seconds = 1.0, gives = {{ {id} = 1 }} }}
+block.dig = {{ seconds = 1.0 }}
 
 [block.look]
 pattern = "rock"
@@ -58,12 +78,11 @@ colors = ["#a5aeb0", "#bac1bf", "#7f898c"]
 rounding = 0.15
 "##
     );
-    let path = data.join(format!("items/{id}.toml"));
-    let file = File::create_new(&path).and_then(|mut file| file.write_all(text.as_bytes()));
-    file.map_err(|error| match error.kind() {
-        ErrorKind::AlreadyExists => {
-            format!("data/items/{id}.toml is there already. See it with: cargo preview {id}")
-        }
+    let path = data.join(format!("items/{file}.toml"));
+    let written = fs::create_dir_all(data.join("items").join(folder))
+        .and_then(|()| File::create_new(&path)?.write_all(text.as_bytes()));
+    written.map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => format!("data/items/{file}.toml is there already"),
         _ => format!("cannot write {}: {error}", path.display()),
     })?;
     // Short in the folder of the game, and right in all others.
@@ -199,8 +218,10 @@ pub struct Preview {
     id: String,
     /// The data folder.
     data: PathBuf,
-    /// All items as they were at the last look, and the list of their IDs.
-    files: Option<Result<(ItemFiles, String), String>>,
+    /// All files as they were at the last look, and the list of IDs.
+    files: Option<Result<(Files, String), String>>,
+    /// The name of the file with the item.
+    file: Option<String>,
     /// The name and the look of the item when it last had no mistake.
     good: Option<(String, Model)>,
     /// What is wrong now, or what is left to do.
@@ -208,11 +229,13 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn new(id: String, data: &Path) -> Self {
+    /// The item is an ID, or a new file such as `building/glow_stone`.
+    pub fn new(item: String, data: &Path) -> Self {
         let mut preview = Self {
-            id,
+            id: item.rsplit('/').next().unwrap_or_default().to_owned(),
             data: data.to_owned(),
             files: None,
+            file: None,
             good: None,
             message: None,
         };
@@ -230,14 +253,13 @@ impl Preview {
             return;
         }
         let id = &self.id;
-        let read = |(files, list): &(ItemFiles, String)| {
-            Ok((
-                catalog_with(id, files)?,
-                list.lines().any(|line| line == id),
-            ))
+        let read = |(files, list): &(Files, String)| {
+            let (catalog, file) = catalog_with(id, files)?;
+            Ok((catalog, file, list.lines().any(|line| line == id)))
         };
         self.message = match files.as_ref().map_err(String::clone).and_then(read) {
-            Ok((catalog, is_listed)) => {
+            Ok((catalog, file, is_listed)) => {
+                self.file = Some(file);
                 self.good =
                     (catalog.item(id)).map(|item| (item.name.clone(), Model::new(&catalog, item)));
                 let what_to_do = || {
@@ -297,8 +319,10 @@ impl Preview {
         ui.vertical_centered(|ui| {
             ui.add_space(20.0);
             ui.add(text(title, 28.0));
-            let file = format!("Save data/items/{}.toml to see changes", self.id);
-            ui.add(text(&file, 15.0));
+            if let Some(file) = &self.file {
+                let file = format!("Save data/items/{file}.toml to see changes");
+                ui.add(text(&file, 15.0));
+            }
         });
         if let Some(message) = &self.message {
             egui::Area::new(egui::Id::unique("message"))
@@ -316,39 +340,68 @@ impl Preview {
     }
 }
 
-/// Reads the items that have no mistakes. If the one with this ID has one, that is the error.
-fn catalog_with(id: &str, files: &ItemFiles) -> Result<Catalog, String> {
-    if !files.iter().any(|(file, _)| file == id) {
+/// The items in all files, and what is wrong with the files that cannot be split into items.
+fn read(files: &Files) -> (Vec<ItemSource<'_>>, Vec<CatalogError>) {
+    let (mut items, mut broken) = (Vec::new(), Vec::new());
+    for (file, text) in files {
+        match ItemSource::read(file, text) {
+            Ok(more) => items.extend(more),
+            Err(error) => broken.push(error),
+        }
+    }
+    (items, broken)
+}
+
+/// The mistake because of which the item is not there: its own, or one in the file of its family.
+fn cause<'a>(id: &str, errors: &'a [CatalogError], files: &Files) -> Option<&'a CatalogError> {
+    let starts_item = |line: &str| {
+        let line = line.trim_start_matches([' ', '[']).strip_prefix("item.");
+        let rest = line.and_then(|line| line.strip_prefix(id));
+        rest.is_some_and(|rest| !rest.starts_with(is_in_ids))
+    };
+    let has_item = |error: &&CatalogError| {
+        let mut texts = files.iter().filter(|(file, _)| *file == error.file);
+        texts.any(|(_, text)| text.lines().any(starts_item))
+    };
+    let own = errors.iter().find(|error| error.item == id);
+    own.or_else(|| errors.iter().find(has_item))
+}
+
+/// Reads the items that have no mistakes, and finds the file of the one with this ID. If that one
+/// has a mistake, it is the error.
+fn catalog_with(id: &str, files: &Files) -> Result<(Catalog, String), String> {
+    let (mut items, mut others) = read(files);
+    let Some(item) = items.iter().find(|item| item.id == id) else {
+        if let Some(error) = cause(id, &others, files) {
+            return Err(error.to_string());
+        }
         check_id(id)?;
         return Err(format!(
-            "There is no file data/items/{id}.toml yet. Make one with: cargo preview --new {id}"
+            "There is no item {id} in data/items yet. Make one with: cargo preview --new \
+             building/{id}"
         ));
-    }
-    let mut files = files.clone();
-    let mut others = Vec::new();
+    };
+    let file = item.file.to_owned();
     loop {
-        let error = match Catalog::parse(&files) {
-            Ok(catalog) => return Ok(catalog),
+        let error = match Catalog::from_sources(&items) {
+            Ok(catalog) => return Ok((catalog, file)),
             Err(error) => error,
         };
         if error.item == id {
             // If it only misses an item that was left out, the mistake is there.
-            let is_missing = |other: &&CatalogError| {
-                error
-                    .problem
-                    .contains(&format!("called \"{}\"", other.item))
-            };
-            let cause = others.iter().find(is_missing).unwrap_or(&error);
-            return Err(cause.to_string());
+            let missing = error.problem.strip_prefix("there is no item called \"");
+            let missing = missing.and_then(|rest| rest.split('"').next());
+            let cause = missing.and_then(|missing| cause(missing, &others, files));
+            return Err(cause.unwrap_or(&error).to_string());
         }
-        files.retain(|(file, _)| *file != error.item);
+        items.retain(|item| item.id != error.item);
         others.push(error);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use game_core::catalog::ITEMS;
+    use game_core::catalog::{ITEMS, whole_items};
     use tempfile::TempDir;
 
     use super::*;
@@ -358,17 +411,18 @@ mod tests {
     /// A data folder with all items, in which files can change.
     fn data() -> TempDir {
         let folder = TempDir::new().unwrap();
-        fs::create_dir(folder.path().join("items")).unwrap();
-        for (id, text) in ITEMS {
-            save(&folder, id, text);
+        for (file, text) in item_files::read(Path::new(DATA)).unwrap() {
+            save(&folder, &file, &text);
         }
-        let ids: Vec<_> = ITEMS.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<_> = ITEMS.iter().map(|(id, _)| id.as_str()).collect();
         list(&folder, &ids.join("\n"));
         folder
     }
 
-    fn save(folder: &TempDir, id: &str, text: &str) {
-        fs::write(folder.path().join(format!("items/{id}.toml")), text).unwrap();
+    fn save(folder: &TempDir, file: &str, text: &str) {
+        let path = folder.path().join(format!("items/{file}.toml"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
 
     fn list(folder: &TempDir, ids: &str) {
@@ -392,8 +446,8 @@ mod tests {
     fn the_guide_leads_to_a_new_block() {
         let folder = data();
         let mut preview = Preview::new("glow_stone".to_owned(), folder.path());
-        let nothing = "There is no file data/items/glow_stone.toml yet. Make one with: \
-                       cargo preview --new glow_stone";
+        let nothing = "There is no item glow_stone in data/items yet. Make one with: \
+                       cargo preview --new building/glow_stone";
         assert_eq!(preview.read(), nothing);
         assert_eq!(preview.name(), None);
 
@@ -404,16 +458,15 @@ mod tests {
         let [start, recipe, whole] = parts[..] else {
             panic!("{parts:?}");
         };
-        create("glow_stone", folder.path()).unwrap();
-        let file = folder.path().join("items/glow_stone.toml");
+        create("building/glow_stone", folder.path()).unwrap();
+        let file = folder.path().join("items/building/glow_stone.toml");
         assert_eq!(fs::read_to_string(file).unwrap(), start);
         assert!(preview.read().starts_with("glow_stone is new"));
         assert_eq!(preview.name(), Some("Glow stone"));
 
-        // The three changes in the guide.
+        // The two changes in the guide.
         let mut text = start.to_owned();
         for (from, to) in [
-            ("\"building\"", "\"lighting\""),
             ("\"stone\"\n", "\"stone\"\nlight = 10\n"),
             (
                 r##"["#a5aeb0", "#bac1bf", "#7f898c"]"##,
@@ -425,20 +478,22 @@ mod tests {
         }
         text += "\n";
         text += recipe;
-        save(&folder, "glow_stone", &text);
+        save(&folder, "building/glow_stone", &text);
         assert!(preview.read().starts_with("glow_stone is new"));
         assert_eq!(whole, text);
 
-        save(&folder, "glow_stone", &text.replace("0.15", "5"));
+        save(&folder, "building/glow_stone", &text.replace("0.15", "5"));
         let mistake = preview.read().replace("\n", "\n    ");
         assert!(GUIDE.contains(&mistake), "{mistake}");
         assert_eq!(preview.name(), Some("Glow stone"));
 
-        save(&folder, "glow_stone", &text);
+        save(&folder, "building/glow_stone", &text);
         let ids = fs::read_to_string(folder.path().join("published_ids.txt")).unwrap();
         list(&folder, &format!("{ids}\nglow_stone\n"));
         assert_eq!(preview.read(), "");
-        let catalog = Catalog::parse(&item_files::read(folder.path()).unwrap()).unwrap();
+        let files = item_files::read(folder.path()).unwrap();
+        let ids = fs::read_to_string(folder.path().join("published_ids.txt")).unwrap();
+        let catalog = Catalog::parse(&whole_items(&files, &ids).unwrap()).unwrap();
         assert_eq!(catalog.items().last().unwrap().id, "glow_stone");
         assert_eq!(catalog.recipes().last().unwrap().output.item, "glow_stone");
     }
@@ -447,27 +502,45 @@ mod tests {
     fn a_new_file_never_replaces_one_and_needs_a_good_id() {
         let folder = data();
         let ids = fs::read_to_string(folder.path().join("published_ids.txt")).unwrap();
-        let glass = folder.path().join("items/glass.toml");
-        let before = fs::read_to_string(&glass).unwrap();
-        let error = create("glass", folder.path()).unwrap_err();
-        assert!(error.starts_with("data/items/glass.toml is there already"));
-        assert_eq!(fs::read_to_string(&glass).unwrap(), before);
+        let files = || item_files::read(folder.path()).unwrap();
+        let before = files();
+        for (new, file) in [
+            ("building/glass", "building/glass"),
+            ("lighting/glass", "building/glass"),
+            ("building/ore_deposit", "terrain/deposits"),
+        ] {
+            let id = new.split_once('/').unwrap().1;
+            let error = create(new, folder.path()).unwrap_err();
+            let problem = format!("{id} is there already, in data/items/{file}.toml");
+            assert!(error.starts_with(&problem), "{error}");
+        }
+        let error = create("terrain/deposits", folder.path()).unwrap_err();
+        assert_eq!(error, "data/items/terrain/deposits.toml is there already");
+        let error = create("glow_stone", folder.path()).unwrap_err();
+        assert!(error.starts_with("Write the folder too, such as building/glow_stone"));
 
-        let count = || fs::read_dir(folder.path().join("items")).unwrap().count();
-        for wrong in ["", "Glow", "glow stone", "glow-stone", "../glow", "glöw"] {
-            let error = create(wrong, folder.path()).unwrap_err();
+        for wrong in ["", "Glow", "glow stone", "glow-stone", "glöw"] {
+            let error = create(&format!("building/{wrong}"), folder.path()).unwrap_err();
             assert!(error.contains("only small letters, digits and _"));
             // Without `--new`, it is not suggested either.
             let preview = Preview::new(wrong.to_owned(), folder.path());
             assert_eq!(preview.message, Some(error));
         }
-        assert_eq!(count(), ITEMS.len());
+        for wrong in ["../glow", "/glow", "a/b/glow", "Garden/glow"] {
+            let error = create(wrong, folder.path()).unwrap_err();
+            assert!(error.contains("only small letters, digits and _"));
+        }
+        assert_eq!(files(), before);
 
         // A path that is right in every folder.
-        let done = create("glow_stone", folder.path()).unwrap();
+        let done = create("building/glow_stone", folder.path()).unwrap();
         let path = done.split('"').nth(1).unwrap();
         assert!(Path::new(path).is_absolute() && Path::new(path).exists());
-        assert_eq!(count(), ITEMS.len() + 1);
+        // A new folder is a new heading.
+        create("garden/bench", folder.path()).unwrap();
+        let bench = Preview::new("garden/bench".to_owned(), folder.path());
+        assert_eq!(bench.name(), Some("Bench"));
+        assert_eq!(files().len(), before.len() + 2);
         let list = fs::read_to_string(folder.path().join("published_ids.txt")).unwrap();
         assert_eq!(list, ids);
     }
@@ -493,20 +566,52 @@ mod tests {
         let mut preview = Preview::new("glass".to_owned(), folder.path());
         assert_eq!(preview.read(), "");
 
-        save(&folder, "door", "lihgt = 3");
+        save(&folder, "building/door", "lihgt = 3");
         assert_eq!(preview.read(), "");
         // Glass is made from it.
-        save(&folder, "coal", "name = 3");
+        save(&folder, "resource/coal", "name = 3");
         assert!(
             preview
                 .read()
-                .starts_with("coal.toml, line 1: 3 must be text")
+                .starts_with("resource/coal.toml, line 1: 3 must be text")
         );
-        save(&folder, "glass", "name = \"Glass\"");
+        save(&folder, "building/glass", "material = \"glass\"");
         assert!(
             preview
                 .read()
-                .starts_with("glass.toml: \"category\" is missing")
+                .starts_with("building/glass.toml: \"name\" is missing")
         );
+    }
+
+    #[test]
+    fn an_item_of_a_family_changes_with_the_shared_lines() {
+        let folder = data();
+        let family = "[block.look]\ncolors = [\"#000000\"]\n\
+                      [item.slate]\nname = \"Slate\"\n[item.granite]\nname = \"Granite\"\n";
+        save(&folder, "building/stones", family);
+        let mut preview = Preview::new("slate".to_owned(), folder.path());
+        assert!(preview.read().starts_with("slate is new"));
+        assert_eq!(preview.name(), Some("Slate"));
+        assert_eq!(preview.file.as_deref(), Some("building/stones"));
+
+        // Another item of the family does not matter, but what they share does.
+        save(&folder, "building/stones", &format!("{family}light = 99"));
+        assert!(preview.read().starts_with("slate is new"));
+        save(&folder, "building/stones", &format!("light = 99\n{family}"));
+        let mistake = "building/stones.toml, line 1 (slate): light must be from 1 to 15";
+        assert!(preview.read().starts_with(mistake));
+        // Then the items in it are not known.
+        save(&folder, "building/stones", &format!("light = x\n{family}"));
+        assert!(
+            preview
+                .read()
+                .starts_with("building/stones.toml, line 1: a line must")
+        );
+        assert_eq!(preview.name(), Some("Slate"));
+        let error = create("building/slate", folder.path()).unwrap_err();
+        assert!(error.starts_with("slate is there already, in data/items/building/stones.toml"));
+
+        save(&folder, "building/stones", &format!("light = 3\n{family}"));
+        assert!(preview.read().starts_with("slate is new"));
     }
 }

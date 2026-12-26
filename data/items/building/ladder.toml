@@ -1,0 +1,13 @@
+name = "Ladder"
+material = "wood"
+ladder = true
+block.solid = false
+block.dig = { seconds = 0.5 }
+
+[block.look]
+pattern = "ladder"
+colors = ["#a87148", "#ecc98f"]
+
+[[recipe]]
+count = 4
+inputs = { wood = 2, fiber = 1 }

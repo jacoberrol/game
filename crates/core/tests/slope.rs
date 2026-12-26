@@ -19,7 +19,7 @@ const LADDER: u16 = 4;
 
 /// How thick a roof of the game is, straight down.
 fn thickness() -> f64 {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     let block = catalog.item("roof_tile").unwrap().block.clone();
     block.unwrap().slopes.unwrap().thickness
 }
@@ -39,7 +39,7 @@ struct World {
 
 impl World {
     fn new(blocks: impl IntoIterator<Item = ([i32; 3], u16)>) -> Self {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let names = ["roof_tile", "stone_brick", "door", "ladder"].map(str::to_owned);
         let numbers = ItemNumbers::from_entries((1..).zip(names)).unwrap();
         let building = building::Settings::parse(BUILDING).unwrap();

@@ -71,7 +71,7 @@ message Welcome {
 // What one item is, and how to make it.
 message ItemFile {
   string id = 1;
-  // As in data/items/.
+  // Everything about this item in TOML, including its category and what its family shares.
   string text = 2;
 }
 

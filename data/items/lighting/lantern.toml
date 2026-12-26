@@ -1,0 +1,13 @@
+name = "Lantern"
+material = "metal"
+light = 12
+block.dig = { seconds = 0.5 }
+
+[block.look]
+pattern = "lamp"
+colors = ["#54484c", "#ffd37a", "#f0a04c"]
+rounding = 0.1
+
+[[recipe]]
+count = 1
+inputs = { ore = 1, coal = 1 }
