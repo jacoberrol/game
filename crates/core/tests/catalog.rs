@@ -843,6 +843,8 @@ fn an_unknown_color_tells_where_it_is_and_the_most_similar_names() {
 #[test]
 fn mistakes_in_the_list_of_colors_are_explained() {
     for (line, problem) in [
+        ("fern = 6f9e63", "a line must look like moss_light ="),
+        ("[greens", "a line must look like moss_light ="),
         ("fern = \"6f9e63\"", "write a color in quotes, like fern ="),
         ("fern = \"moss\"", "write a color in quotes, like fern ="),
         ("fern = 3", "write a color in quotes, like fern ="),

@@ -18,7 +18,9 @@ impl Colors {
         const FILE: &str = "colors";
         let table = DeTable::parse(text).map_err(|error| {
             let mut error = CatalogError::explained(FILE, FILE, text, &error);
-            if error.problem.starts_with("a line must look like") {
+            // The rest of the advice is for items.
+            let fits = ["not plain text", "a quote \" is missing", "is there twice"];
+            if !fits.iter().any(|part| error.problem.contains(part)) {
                 error.problem = "a line must look like moss_light = \"#9dba6a\"".to_owned();
             }
             error
