@@ -20,7 +20,7 @@ block.look.lumps.color = "amber"
 
 [item.fiber_deposit]
 name = "Fiber deposit"
-block.look.lumps.color = "vanilla"
+block.look.lumps.color = "eggshell"
 
 [item.coal_deposit]
 name = "Coal deposit"

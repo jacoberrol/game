@@ -5,21 +5,14 @@
 caramel_light = "#d6aa80"
 caramel = "#c9966a"
 caramel_dark = "#a87650"
-toffee_light = "#c99463"
-toffee = "#b47d50"
 cinnamon_light = "#bd7d50"
 cinnamon = "#a5653f"
 cocoa_light = "#b1866a"
 cocoa = "#9a6e52"
-cookie_light = "#cfa470"
-cookie = "#b98a5a"
-hazelnut = "#a87148"
 
 # Pale wood
 honey_light = "#e8c491"
 honey = "#dcae74"
-wheat = "#ecc98f"
-sand = "#e6c897"
 
 # Yellow and orange
 gold_light = "#ffd37a"
@@ -48,8 +41,6 @@ denim = "#7697b0"
 
 # Whites
 milk = "#fffaf0"
-cream = "#fbf3e1"
-vanilla = "#fbeed0"
 eggshell = "#f4e6cb"
 
 # Grays
