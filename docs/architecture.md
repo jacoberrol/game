@@ -464,7 +464,11 @@ cargo play --server <url>                          # join from then on
   leaves stick out, and the outline is pushed back so that it mostly shows around the whole.
   Within about 6 m, a slight tint and faint lines show the blocks.
 - There are no textures or model files. The shader paints each pattern from the position in
-  the world and the item's colors.
+  the world and the item's colors. `pattern = "lamp"` in an item file is painted by the function
+  `lamp` in `crates/draw/src/patterns/lamp.wgsl`. What patterns share is in `shared.wgsl` beside it,
+  and `scene.wgsl` adds the lines between blocks and the light. `shaders.rs` joins all files to one
+  shader. A new pattern needs its file, its name in `Pattern` in `crates/core/src/catalog.rs`, and a
+  line in the list in `shaders.rs`. If a shader has a mistake, the message names the file and line.
 - Doors and ladders are put together from boards in `crates/draw/src/joinery.rs`. Of two doors
   of the same kind side by side, the right one is mirrored.
 - Columns have three levels of detail, by distance from the player: nearer than 24 m, nearer

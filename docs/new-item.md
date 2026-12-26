@@ -156,6 +156,8 @@ inputs = { stone = 4, coal = 1 }
 | `door` | two colors of boards, the handle |
 | `ladder` | the rails, the rungs |
 
+How each pattern is painted is in a file with its name in `crates/draw/src/patterns`.
+
 ## Good to know
 
 - Every other block is a file in `data/items` too. Open one that you like and see how it is made.

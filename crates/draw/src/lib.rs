@@ -19,6 +19,7 @@ mod people;
 mod pose;
 mod region;
 mod render;
+mod shaders;
 mod slopes;
 mod terrain;
 

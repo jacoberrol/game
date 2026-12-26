@@ -12,8 +12,6 @@ use crate::mesh::Shape;
 use crate::slopes::faces;
 use crate::terrain::Terrain;
 
-pub const SHADER: &str = include_str!("highlight.wgsl");
-
 /// Most edges of a flat part of a block.
 const EDGES: usize = 6;
 /// Farther than any edge, in blocks.

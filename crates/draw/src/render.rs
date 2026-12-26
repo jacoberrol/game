@@ -27,6 +27,7 @@ use crate::looks::Material;
 use crate::mesh::{Mesh, Vertex};
 use crate::people::Look;
 use crate::region::Region;
+use crate::shaders::Source;
 use crate::terrain::{self, ChunkMesh, Column, ColumnMesh, Terrain, VIEW_DISTANCE};
 
 /// Also for the shadow maps. With 16 bits, they would take half the memory, but small shadows
@@ -46,11 +47,6 @@ const SIMPLE: f32 = 0.5;
 const OUTLINE_REACH: f32 = 0.5;
 /// The part of the view distance from where outlines cannot be seen. Also for the shaders.
 const OUTLINE_END: f32 = 0.95;
-
-const LIGHT_SHADER: &str = include_str!("common.wgsl");
-const BLOCK_SHADER: &str = include_str!("scene.wgsl");
-const PLAYER_SHADER: &str = include_str!("player.wgsl");
-const SKY_SHADER: &str = include_str!("sky.wgsl");
 
 /// An open graphics device.
 pub struct Gpu {
@@ -564,13 +560,8 @@ impl Scene {
                 4 => Unorm16x4, 5 => Uint8x4, 6 => Unorm8x4, 7 => Uint32
             ],
         })];
-        let shader = |label, source| create_shader(device, label, source);
-        let (block_shader, player_shader, sky_shader, highlight_shader) = (
-            shader("blocks", BLOCK_SHADER),
-            shader("players", PLAYER_SHADER),
-            shader("sky", SKY_SHADER),
-            shader("highlight", highlight::SHADER),
-        );
+        let [block_shader, player_shader, sky_shader, highlight_shader] =
+            sources().map(|source| create_shader(device, &source));
         let highlight_buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<highlight::Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -1086,21 +1077,40 @@ fn create_pipeline(
     })
 }
 
-/// The whole source of a shader.
-fn with_light(source: &str) -> String {
-    let glow = format!(
-        "const GLOW_CUBE = f32({BRICK});\nconst GLOW_INDEX_WIDTH = {INDEX_WIDTH};\n\
+/// Numbers of the code that the shaders need too.
+fn constants() -> String {
+    format!(
+        "const OUTLINE_END = {OUTLINE_END:?};\n\
+         const GLOW_CUBE = f32({BRICK});\nconst GLOW_INDEX_WIDTH = {INDEX_WIDTH};\n\
          const GLOW_INDEX_HEIGHT = {INDEX_HEIGHT};\nconst MAX_LIGHT = f32({MAX_LIGHT});\n\
          const GLOW_PAGE = vec3u({GLOW_ROW}, {GLOW_ROW}, {GLOW_LAYERS});\n"
-    );
-    format!("const OUTLINE_END = {OUTLINE_END:?};\n{glow}{LIGHT_SHADER}{source}")
+    )
 }
 
-fn create_shader(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(with_light(source).into()),
-    })
+/// The shaders of blocks, players, the sky, and the highlight.
+fn sources() -> [Source; 4] {
+    let constants = constants();
+    let with_light = |file| Source::new(&constants, &[file]);
+    [
+        Source::of_blocks(&constants),
+        with_light(("player.wgsl", include_str!("player.wgsl"))),
+        with_light(("sky.wgsl", include_str!("sky.wgsl"))),
+        with_light(("highlight.wgsl", include_str!("highlight.wgsl"))),
+    ]
+}
+
+/// Panics with the file and line of a mistake in the shader.
+fn create_shader(device: &wgpu::Device, source: &Source) -> wgpu::ShaderModule {
+    let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(source.name()),
+        source: wgpu::ShaderSource::Wgsl(source.text.as_str().into()),
+    });
+    if let Some(error) = pollster::block_on(errors.pop()) {
+        let mistake = source.check().err();
+        panic!("{}", mistake.unwrap_or_else(|| error.to_string()));
+    }
+    shader
 }
 
 /// A layout with bindings numbered from 0.
@@ -1252,9 +1262,8 @@ fn next_upload(terrain: &mut Terrain) -> Option<Upload> {
 
 #[cfg(test)]
 mod tests {
-    use game_core::catalog::{AIR, Pattern};
+    use game_core::catalog::AIR;
     use game_core::position::BlockPos;
-    use wgpu::naga;
 
     use super::*;
     use crate::terrain::tests::{light_from_nothing, terrain_of_many_kinds};
@@ -1430,17 +1439,8 @@ mod tests {
 
     #[test]
     fn shaders_are_valid() {
-        for source in [BLOCK_SHADER, PLAYER_SHADER, SKY_SHADER, highlight::SHADER] {
-            let source = with_light(source);
-            let module = naga::front::wgsl::parse_str(&source)
-                .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-            let mut validator = naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::empty(),
-            );
-            if let Err(error) = validator.validate(&module) {
-                panic!("{}", error.emit_to_string(&source));
-            }
+        for source in sources() {
+            let module = source.check().unwrap_or_else(|error| panic!("{error}"));
             // The numbers in the shader must be at the same places as here.
             let size = |name| {
                 (module.types.iter())
@@ -1448,49 +1448,27 @@ mod tests {
                     .map(|(_, ty)| ty.inner.size(module.to_ctx()))
             };
             assert_eq!(size("View"), Some(size_of::<View>() as u32));
-            if source.contains("struct Figure") {
+            if source.text.contains("struct Figure") {
                 assert_eq!(size("Figure"), Some(size_of::<Placed>() as u32));
             }
         }
     }
 
     #[test]
-    fn the_shader_has_the_numbers_of_all_patterns() {
-        for (name, pattern) in [
-            ("GRASS", Pattern::Grass),
-            ("DIRT", Pattern::Dirt),
-            ("ROCK", Pattern::Rock),
-            ("LOG", Pattern::Log),
-            ("LEAVES", Pattern::Leaves),
-            ("PLANT", Pattern::Plant),
-            ("PLANKS", Pattern::Planks),
-            ("BRICK", Pattern::Brick),
-            ("GLASS", Pattern::Glass),
-            ("TILES", Pattern::Tiles),
-            ("CLOTH", Pattern::Cloth),
-            ("PLATES", Pattern::Plates),
-            ("LAMP", Pattern::Lamp),
-            ("CHEST", Pattern::Chest),
-        ] {
-            let constant = format!("const {name} = {}u;", pattern as u32);
-            assert!(BLOCK_SHADER.contains(&constant), "no {constant}");
-        }
-    }
-
-    #[test]
     fn the_shader_reads_all_pages_of_light() {
+        let light = include_str!("common.wgsl");
         for page in 0..GLOW_PAGES {
             let binding = format!("@binding({}) var glow_page_{page}: ", 4 + page);
-            assert!(LIGHT_SHADER.contains(&binding), "no {binding}");
+            assert!(light.contains(&binding), "no {binding}");
             let number = if page == GLOW_PAGES - 1 {
                 "default".to_owned()
             } else {
                 format!("case {page}")
             };
             let read = format!("{number}: {{ return textureSampleLevel(glow_page_{page}, ");
-            assert!(LIGHT_SHADER.contains(&read), "no {read}");
+            assert!(light.contains(&read), "no {read}");
         }
-        assert!(!LIGHT_SHADER.contains(&format!("glow_page_{GLOW_PAGES}")));
+        assert!(!light.contains(&format!("glow_page_{GLOW_PAGES}")));
     }
 
     #[test]
