@@ -376,7 +376,7 @@ pub mod tests {
 
     #[test]
     fn a_click_moves_1_or_10_or_all_that_fits() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let [wood, coal] = ["wood", "coal"].map(|id| u32::from(numbers.number(id).unwrap()));
@@ -416,7 +416,7 @@ pub mod tests {
 
     #[test]
     fn a_click_is_never_for_an_item_that_has_just_moved_there() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut shown = page(&catalog, &[("wood", 1), ("stone", 9)], &[]);
         let at = find_button(&mut shown, true, "Wood", "1");
         shown.button(at, true);
@@ -431,7 +431,7 @@ pub mod tests {
 
     #[test]
     fn a_full_side_takes_nothing_and_an_empty_one_says_so() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut full = page(&catalog, &[("wood", 1000)], &[("coal", 5000)]);
         for (put_in, name) in [(true, "Wood"), (false, "Coal")] {
             for button in ["1", "10", "All"] {

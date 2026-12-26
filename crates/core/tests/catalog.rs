@@ -2,17 +2,17 @@
 mod item_files;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use game_core::catalog::{
     AIR, Catalog, CatalogError, Color, Dig, ITEMS, ItemNumbers, ItemNumbersError, Look, Lumps,
-    Material, Pattern, Sprinkle,
+    Material, Pattern, Sprinkle, whole_items,
 };
 use game_core::inventory::Inventory;
 
 const PUBLISHED_IDS: &str = include_str!("../../../data/published_ids.txt");
 
-/// A file for each `(id, everything but the name and the category)`.
+/// An item for each `(id, everything but the name and the category)`.
 fn parse(items: &[(&str, &str)]) -> Result<Catalog, CatalogError> {
     let files: Vec<_> = (items.iter())
         .map(|(id, more)| (id, format!("name = \"{id}\"\ncategory = \"test\"\n{more}")))
@@ -46,13 +46,13 @@ fn assert_wrong(more: &str, line: &str, problem: &str) {
 
 #[test]
 fn game_data_is_valid() {
-    let catalog = Catalog::parse(ITEMS).unwrap_or_else(|error| panic!("{error}"));
+    let catalog = Catalog::parse(&ITEMS).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(catalog.items().iter().filter(|item| item.raw).count(), 5);
 }
 
 #[test]
 fn every_block_has_a_look() {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     let missing: Vec<_> = (catalog.items().iter())
         .filter(|item| (item.block.as_ref()).is_some_and(|block| block.look.is_none()))
         .map(|item| item.id.as_str())
@@ -62,7 +62,7 @@ fn every_block_has_a_look() {
 
 #[test]
 fn every_item_has_a_material() {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     for item in catalog.items() {
         assert!(item.material.is_some(), "{} has no material", item.id);
     }
@@ -85,7 +85,7 @@ fn materials_are_optional_and_from_a_fixed_list() {
 
 #[test]
 fn every_crafted_item_has_a_recipe() {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     // Terrain blocks, including deposits, are generated with the world.
     let missing: Vec<_> = catalog
         .items()
@@ -102,12 +102,12 @@ fn every_crafted_item_has_a_recipe() {
 
 #[test]
 fn the_files_are_those_that_are_listed() {
-    let ids: Vec<_> = ITEMS.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<_> = ITEMS.iter().map(|(id, _)| id.as_str()).collect();
     let listed: Vec<_> = PUBLISHED_IDS.lines().collect();
     let missing: Vec<_> = listed.iter().filter(|id| !ids.contains(id)).collect();
     assert!(
         missing.is_empty(),
-        "these files are gone from data/items; retire items instead: {missing:?}"
+        "these items are gone from data/items; retire items instead: {missing:?}"
     );
     let new: Vec<_> = ids.iter().filter(|id| !listed.contains(id)).collect();
     assert!(
@@ -358,7 +358,7 @@ fn only_solid_cubes_form_slopes() {
 
 #[test]
 fn only_deposits_and_the_bottom_of_the_world_cannot_be_dug() {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     for item in catalog.items().iter().filter(|item| item.block.is_some()) {
         let is_fixed = item.id.ends_with("_deposit") || item.id == "bedrock";
         assert_eq!(dig(&catalog, &item.id).is_none(), is_fixed, "{}", item.id);
@@ -367,7 +367,7 @@ fn only_deposits_and_the_bottom_of_the_world_cannot_be_dug() {
 
 #[test]
 fn nobody_can_get_the_bottom_of_the_world() {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     assert!((catalog.recipes().iter()).all(|recipe| recipe.output.item != "bedrock"));
     for item in catalog.items() {
         let gives = dig(&catalog, &item.id).map(|dig| dig.gives);
@@ -382,7 +382,7 @@ fn nobody_can_get_the_bottom_of_the_world() {
 /// Otherwise placing and digging would create or lose items.
 #[test]
 fn blocks_that_players_can_get_give_themselves() {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     let crafted = catalog.recipes().iter().map(|r| r.output.item.clone());
     let dug = (catalog.items().iter())
         .filter_map(|item| dig(&catalog, &item.id))
@@ -404,7 +404,7 @@ fn rejects_duplicate_ids() {
     let error = parse(&[("mud", ""), ("mud", "")]).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "mud.toml: there are two items with this name"
+        "mud.toml: there is already an item called \"mud\" in mud.toml"
     );
 }
 
@@ -453,14 +453,14 @@ fn a_mistake_tells_what_is_wrong_and_where() {
     let error = mistake("lihgt = 3\nraw = true");
     assert_eq!(
         error.to_string(),
-        "box.toml, line 3: \"lihgt\" is not known here. Known are: name, category, raw, retired, \
+        "box.toml, line 3: \"lihgt\" is not known here. Known are: name, raw, retired, \
          block, light, tool, storage, door, ladder, material, recipe\n    lihgt = 3"
     );
     let line = "a line must look like name = \"Stone\" or light = 4 or raw = true";
     let number = "is not a number. Write numbers like 4 or 0.5, with a point";
     let list = "this list needs a ] at the end, a , between its parts, and quotes around each";
     let group = "this group needs a } at the end, a , between its parts, and in each part a name";
-    let header = "write it like [block.look] or [[recipe]]";
+    let header = "write it like [block.look], [item.slate_block] or [[recipe]]";
     for (wrong, problem) in [
         ("light = \"a\"", "\"a\" must be a whole number, such as 4"),
         ("raw = \"yes\"", "\"yes\" must be true or false"),
@@ -499,7 +499,7 @@ fn a_mistake_tells_what_is_wrong_and_where() {
         assert_wrong(&text, wrong, problem);
     }
     let below = "block.solid = true\n[block.look]\nlight = 3";
-    assert_wrong(below, "light", "above the first line that starts with [");
+    assert_wrong(below, "light", "above lines like [block.look]");
     let error = mistake(&block_with("colours = []"));
     assert!(error.problem.ends_with("flowers, autumn"), "{error}");
     let rich = Catalog::parse(&[("box", "{\\rtf1 name = \"Box\"")]).unwrap_err();
@@ -512,24 +512,282 @@ fn a_mistake_tells_what_is_wrong_and_where() {
     assert!(error.problem.starts_with("\"name\" is missing"));
 }
 
-#[test]
-fn a_file_with_a_wrong_ending_is_named() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wrong_ending");
-    fs::create_dir_all(folder.join("items")).unwrap();
-    fs::write(folder.join("published_ids.txt"), "").unwrap();
-    for name in [".DS_Store", "._box.toml", "box.toml"] {
-        fs::write(folder.join("items").join(name), "").unwrap();
+/// An empty data folder, except for these files in `items`.
+fn data_with(name: &str, files: &[&str]) -> PathBuf {
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&data);
+    for file in files {
+        let file = data.join("items").join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
     }
-    let wrong = folder.join("items/lamp.toml.txt");
-    let _ = fs::remove_file(&wrong);
-    let files = item_files::read(&folder).unwrap();
-    assert_eq!(files, [("box".to_owned(), String::new())]);
-    fs::write(wrong, "").unwrap();
-    let error = item_files::read(&folder).unwrap_err();
+    data
+}
+
+#[test]
+fn files_must_be_in_one_level_of_folders() {
+    let good = [
+        ".DS_Store",
+        "a/.DS_Store",
+        "a/._box.toml",
+        "a/box.toml",
+        "b/a.toml",
+    ];
+    let files = item_files::read(&data_with("good_files", &good)).unwrap();
+    let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["a/box", "b/a"]);
+    for (name, file, problem) in [
+        (
+            "wrong_ending",
+            "a/lamp.toml.txt",
+            "the name of data/items/a/lamp.toml.txt must end with .toml",
+        ),
+        (
+            "no_folder",
+            "lamp.toml",
+            "data/items/lamp.toml must be in a folder, which is its heading in the menus, such as \
+             data/items/building/lamp.toml",
+        ),
+        (
+            "two_folders",
+            "a/b/lamp.toml",
+            "data/items/a/b is a folder in a folder. Move its files to data/items/a",
+        ),
+    ] {
+        let error = item_files::read(&data_with(name, &["a/box.toml", file])).unwrap_err();
+        assert_eq!(error, problem);
+    }
+}
+
+const FAMILY: &str = "\
+material = \"stone\"
+block.dig = { seconds = 1.0, gives = { mud = 1 } }
+[block.look]
+pattern = \"rock\"
+rounding = 0.1
+lumps = { count = 2, color = \"#000000\" }
+
+[item.slate]
+name = \"Slate\"
+light = 3
+block.solid = false
+block.dig.seconds = 2.0
+block.dig.gives = { slate = 2 }
+block.look.lumps.color = \"#ffffff\"
+[[item.slate.recipe]]
+count = 1
+inputs = { mud = 1 }
+
+[item.granite]
+name = \"Granite\"
+material = \"metal\"
+[item.granite.block.look]
+rounding = 0.2
+";
+
+/// The files of the family and of `mud`, read in the order of `list`.
+fn read_family(family: &str, list: &str) -> Result<Catalog, CatalogError> {
+    let files = [
+        ("stones/family", family),
+        ("earth/mud", "name = \"Mud\"\nraw = true"),
+    ];
+    Catalog::parse(&whole_items(&files, list)?)
+}
+
+#[test]
+fn items_of_a_family_share_what_they_do_not_say_themselves() {
+    let catalog = read_family(FAMILY, "granite\nmud").unwrap();
+    let ids: Vec<_> = catalog.items().iter().map(|item| &*item.id).collect();
+    assert_eq!(ids, ["granite", "mud", "slate"]);
+    let categories = catalog.items().iter().map(|item| &*item.category);
     assert_eq!(
-        error,
-        "the name of data/items/lamp.toml.txt must end with .toml"
+        categories.collect::<Vec<_>>(),
+        ["stones", "earth", "stones"]
     );
+
+    let [granite, _, slate] = catalog.items() else {
+        panic!("{ids:?}");
+    };
+    assert_eq!(granite.material, Some(Material::Metal));
+    assert_eq!(slate.material, Some(Material::Stone));
+    assert_eq!((granite.light, slate.light), (None, Some(3)));
+    let [first, second] = [granite, slate].map(|item| item.block.clone().unwrap());
+    assert_eq!((first.solid, second.solid), (true, false));
+    let [first_dig, second_dig] = [first.dig.unwrap(), second.dig.unwrap()];
+    assert_eq!((first_dig.seconds, second_dig.seconds), (1.0, 2.0));
+    // What an item gives replaces all that the family gives.
+    let gives = |dig: &Dig| {
+        dig.gives
+            .iter()
+            .map(|(id, n)| (id.clone(), n.get()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(gives(&first_dig), [("mud".to_owned(), 1)]);
+    assert_eq!(gives(&second_dig), [("slate".to_owned(), 2)]);
+    let [first, second] = [first.look.unwrap(), second.look.unwrap()];
+    assert_eq!(
+        (first.pattern, second.pattern),
+        (Pattern::Rock, Pattern::Rock)
+    );
+    assert_eq!((first.rounding, second.rounding), (0.2, 0.1));
+    let [first, second] = [first.lumps.unwrap(), second.lumps.unwrap()];
+    assert_eq!(
+        (first.count, first.color, second.count, second.color),
+        (2, Color([0; 3]), 2, Color([255; 3]))
+    );
+    assert_eq!(catalog.recipes().len(), 1);
+    assert_eq!(catalog.recipes()[0].output.item, "slate");
+}
+
+#[test]
+fn a_file_can_leave_out_what_most_blocks_do() {
+    let block = |lines: &str| {
+        let text = format!("name = \"Box\"\n{lines}");
+        let catalog = Catalog::parse(&whole_items(&[("a/box", text)], "").unwrap()).unwrap();
+        catalog.items()[0].block.clone()
+    };
+    assert_eq!(block(""), None);
+    let fixed = block("[block]").unwrap();
+    assert_eq!((fixed.solid, fixed.dig), (true, None));
+    assert!(!block("block.solid = false").unwrap().solid);
+    let dig = block("block.dig.seconds = 1.0").unwrap().dig.unwrap();
+    assert_eq!((dig.gives.len(), dig.gives["box"].get()), (1, 1));
+    let nothing = block("block.dig = { seconds = 1.0, gives = {} }").unwrap();
+    assert!(nothing.dig.unwrap().gives.is_empty());
+}
+
+#[test]
+fn mistakes_in_families_name_the_file_the_line_and_the_item() {
+    for (from, to, message) in [
+        // In the shared lines and in those of an item.
+        (
+            "rounding = 0.1",
+            "rounding = 5",
+            "line 5 (slate): rounding must be from 0 to 0.4\n    rounding = 5",
+        ),
+        (
+            "rounding = 0.2",
+            "rounding = 6",
+            "line 23 (granite): rounding must be from 0 to 0.4\n    rounding = 6",
+        ),
+        (
+            "\"stone\"",
+            "\"stoen\"",
+            "line 1 (slate): \"stoen\" is not known. Choose one of: earth",
+        ),
+        ("\"metal\"", "metal", "line 21: a line must look like"),
+        (
+            "name = \"Granite\"\n",
+            "",
+            "line 19 (granite): \"name\" is missing",
+        ),
+        (
+            "{ slate = 2 }",
+            "{ salt = 2 }",
+            "line 13 (slate): there is no item called \"salt\"",
+        ),
+        (
+            "[item.granite]",
+            "[item.slate]",
+            "line 19: \"slate\" is there twice. Keep only one of them",
+        ),
+        (
+            "light = 3",
+            "category = \"stones\"",
+            "line 10: take this line away. The category is the folder",
+        ),
+        (
+            "[block.look]",
+            "[[recipe]]\ncount = 1\n[block.look]",
+            "line 3: items cannot share a recipe",
+        ),
+        (
+            "[[item.slate.recipe]]",
+            "[[recipe]]",
+            "line 15: this is for all items, so it must be above the first [item. If it \
+             is only for slate, write it like [item.slate.block.look] or [[item.slate.recipe]]",
+        ),
+        (
+            "[item.granite.block.look]",
+            "[block.slopes]",
+            "line 22: this is for all items",
+        ),
+        (
+            "[item.slate]",
+            "[item]",
+            "line 8: write each item of a family with its ID, like [item.slate_block]",
+        ),
+        (
+            "material = \"metal\"",
+            "raw = true",
+            "a raw item is only gathered and carried, so it cannot be a block",
+        ),
+    ] {
+        assert!(FAMILY.contains(from));
+        let error = read_family(&FAMILY.replacen(from, to, 1), "").unwrap_err();
+        let error = error.to_string();
+        assert!(error.starts_with("stones/family.toml, line "), "{error}");
+        assert!(error.contains(message), "{error}\n{message}");
+    }
+    let family = format!("{FAMILY}[item.glass]\nname = \"Glass\"");
+    let files = [("a/glass", "name = \"Glass\""), ("stones/family", &family)];
+    let error = whole_items(&files, "").unwrap_err().to_string();
+    let twice = "stones/family.toml, line 24 (glass): there is already an item called \"glass\" in \
+                 a/glass.toml\n    [item.glass]";
+    assert_eq!(error, twice);
+    // An item without a line of its own.
+    let error = read_family("[item.a.block]", "").unwrap_err().to_string();
+    let missing = "stones/family.toml, line 1 (a): \"name\" is missing";
+    assert!(error.starts_with(missing), "{error}");
+    for (family, message) in [
+        (
+            "item = 3",
+            "line 1: write each item of a family with its ID",
+        ),
+        (
+            "light = 3\n[item]",
+            "line 2: write each item of a family with its ID",
+        ),
+        (
+            "name = \"A\"\n[item.a]",
+            "line 1: items cannot share a name",
+        ),
+        (
+            "light = 3\n[item.a]\nname = \"A\"\n[item.a.light]\nhigh = 3",
+            "line 4 (a): [item.a.light] must be a whole number",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[[item.b]]\nname = \"B\"",
+            "line 3: write this item like [item.b]",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[item.a.recipe]\ncount = 1",
+            "line 3 (a): [item.a.recipe] must be between two brackets: [[item.a.recipe]]",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[ item.a.\"recipe\" ]\ncount = 1",
+            "must be between two brackets: [[ item.a.\"recipe\" ]]",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[item.a.block.look.colors]\na = \"#111111\"",
+            "line 3 (a): [item.a.block.look.colors] must be a list, such as [\"#a5aeb0\"",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[[item.recipe]]\ncount = 1",
+            "line 3: items cannot share a recipe. Write it below its item, like [[item.slate_block",
+        ),
+    ] {
+        let error = read_family(family, "").unwrap_err().to_string();
+        assert!(error.contains(message), "{error}\n{message}");
+    }
+}
+
+#[test]
+fn raw_items_are_only_gathered_and_carried() {
+    let problem = "it cannot be a block";
+    assert_wrong("raw = true\nblock.solid = true", "block.solid", problem);
+    let recipe = "raw = true\n[[recipe]]\ncount = 1\ninputs = { mud = 1 }";
+    assert_wrong(recipe, "[[recipe]]", "it cannot have a recipe");
 }
 
 #[test]

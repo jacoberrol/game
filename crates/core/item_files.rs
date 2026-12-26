@@ -2,33 +2,49 @@
 //! the preview of an item. It is not part of the crate, which does no I/O.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The ID and the text of each file in `items/` of the data folder. They are in the order of
-/// `published_ids.txt`, and then come those that are not listed there yet.
+/// The name and the text of each file in the folders of `items/` in the data folder. A name is like
+/// `building/glass`.
 pub fn read(data: &Path) -> Result<Vec<(String, String)>, String> {
-    let read = |path: &Path| {
-        fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
-    };
-    let list = read(&data.join("published_ids.txt"))?;
-    let folder = data.join("items");
-    let entries = fs::read_dir(&folder)
-        .map_err(|error| format!("cannot read {}: {error}", folder.display()))?;
     let mut files = Vec::new();
-    for path in entries.flatten().map(|entry| entry.path()) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        // Hidden files are from the system or an editor, such as `.DS_Store` and `.#coal.toml`.
-        if name.starts_with('.') {
-            continue;
+    for (folder, path) in list(&data.join("items"))? {
+        if !path.is_dir() {
+            return Err(format!(
+                "data/items/{folder} must be in a folder, which is its heading in the menus, such \
+                 as data/items/building/{folder}"
+            ));
         }
-        let Some(id) = name.strip_suffix(".toml") else {
-            return Err(format!("the name of data/items/{name} must end with .toml"));
-        };
-        files.push((id.to_owned(), read(&path)?));
+        for (name, path) in list(&path)? {
+            if path.is_dir() {
+                return Err(format!(
+                    "data/items/{folder}/{name} is a folder in a folder. Move its files to \
+                     data/items/{folder}"
+                ));
+            }
+            let Some(id) = name.strip_suffix(".toml") else {
+                let problem = "must end with .toml";
+                return Err(format!("the name of data/items/{folder}/{name} {problem}"));
+            };
+            let text = fs::read_to_string(&path).map_err(|error| cannot_read(&path, error))?;
+            files.push((format!("{folder}/{id}"), text));
+        }
     }
-    files.sort_by_cached_key(|(id, _)| {
-        let place = list.lines().position(|line| line == id);
-        (place.unwrap_or(usize::MAX), id.clone())
-    });
     Ok(files)
+}
+
+/// The name and the path of everything in a folder, sorted.
+fn list(folder: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let entries = fs::read_dir(folder).map_err(|error| cannot_read(folder, error))?;
+    let mut list: Vec<_> = (entries.flatten())
+        .map(|entry| (entry.file_name().to_string_lossy().into(), entry.path()))
+        // Hidden files are from the system or an editor, such as `.DS_Store` and `.#coal.toml`.
+        .filter(|(name, _): &(String, _)| !name.starts_with('.'))
+        .collect();
+    list.sort();
+    Ok(list)
+}
+
+fn cannot_read(path: &Path, error: std::io::Error) -> String {
+    format!("cannot read {}: {error}", path.display())
 }

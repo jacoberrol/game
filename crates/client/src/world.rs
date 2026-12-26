@@ -50,7 +50,7 @@ pub mod tests {
 
     /// All items, as the server sends them.
     pub fn item_files() -> Vec<ItemFile> {
-        let file = |&(id, text): &(&str, &str)| ItemFile {
+        let file = |(id, text): &(String, String)| ItemFile {
             id: id.to_owned(),
             text: text.to_owned(),
         };

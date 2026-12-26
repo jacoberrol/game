@@ -1,0 +1,10 @@
+# The lowest layer of the world. It cannot be dug, so nobody may get it to place: `retired`
+# keeps it away from solo players, who have every other item.
+name = "Bedrock"
+material = "stone"
+retired = true
+
+[block.look]
+pattern = "rock"
+colors = ["#4b4657", "#5d566a", "#37333f"]
+rounding = 0.1

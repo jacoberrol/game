@@ -1,0 +1,12 @@
+name = "Cloth block"
+material = "cloth"
+block.dig = { seconds = 1.0 }
+
+[block.look]
+pattern = "cloth"
+colors = ["#7697b0", "#f4e6cb", "#c4685a"]
+rounding = 0.2
+
+[[recipe]]
+count = 4
+inputs = { fiber = 4 }

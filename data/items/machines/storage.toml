@@ -1,0 +1,13 @@
+name = "Storage"
+material = "wood"
+storage = { limit = 5000 }
+block.dig = { seconds = 1.0 }
+
+[block.look]
+pattern = "chest"
+colors = ["#b47d50", "#c99463", "#e6b95c"]
+rounding = 0.07
+
+[[recipe]]
+count = 1
+inputs = { wood = 20, ore = 5 }

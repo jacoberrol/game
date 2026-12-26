@@ -1,7 +1,0 @@
-name = "Trade depot"
-category = "machines"
-material = "wood"
-
-[[recipe]]
-count = 1
-inputs = { wood = 80, stone = 80, ore = 40, fiber = 60, coal = 20 }

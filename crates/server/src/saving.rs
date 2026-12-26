@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use game_core::catalog::{Catalog, ItemNumbers};
+use game_core::catalog::{Catalog, ItemNumbers, built_in_items};
 use game_core::chunk::Chunk;
 use game_core::inventory::Inventory;
 use game_core::position::{BlockPos, ChunkPos};
@@ -18,7 +18,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::world::GENERATOR_THREADS;
-use crate::{ItemFiles, built_in_items, log, simulation};
+use crate::{ItemFiles, log, simulation};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -251,7 +251,7 @@ impl WorldFile {
     /// Opens the world at `path`, or creates it with `seed`. It is an error if an existing world
     /// has another seed.
     pub fn open(path: &Path, seed: Option<u64>) -> Result<Self, Error> {
-        Self::open_with_items(path, seed, built_in_items())
+        Self::open_with_items(path, seed, built_in_items()?)
     }
 
     /// Like [`open`](Self::open), but with other items and recipes. Items that the world does not

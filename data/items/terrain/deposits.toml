@@ -1,0 +1,27 @@
+material = "earth"
+
+[block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
+lumps.count = 4
+
+[item.wood_deposit]
+name = "Wood deposit"
+block.look.lumps.color = "#dcae74"
+
+[item.stone_deposit]
+name = "Stone deposit"
+block.look.lumps.color = "#d9d1c0"
+
+[item.ore_deposit]
+name = "Ore deposit"
+block.look.lumps.color = "#e59a45"
+
+[item.fiber_deposit]
+name = "Fiber deposit"
+block.look.lumps.color = "#fbeed0"
+
+[item.coal_deposit]
+name = "Coal deposit"
+block.look.lumps.color = "#4a4a58"

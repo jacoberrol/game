@@ -84,8 +84,8 @@ struct Args {
     #[arg(long, value_name = "ITEM", num_args = 0..=1,
         conflicts_with_all = ["server", "solo", "sounds"])]
     preview: Option<Option<String>>,
-    /// Make a file for a new item first, and show it
-    #[arg(long, value_name = "ITEM", requires = "preview")]
+    /// Make a file for a new item first, such as building/glow_stone, and show it
+    #[arg(long, value_name = "FOLDER/ITEM", requires = "preview")]
     new: Option<String>,
     /// Draw a fixed scene, or the item of --preview, to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
@@ -107,7 +107,7 @@ fn main() -> ExitCode {
     let item = match (&args.preview, &args.new) {
         (Some(None), None) | (Some(Some(_)), Some(_)) => {
             let problem = "write one item, such as `cargo preview lantern`, or \
-                           `cargo preview --new glow_stone` for a new one";
+                           `cargo preview --new building/glow_stone` for a new one";
             Args::command()
                 .error(ErrorKind::MissingRequiredArgument, problem)
                 .exit();

@@ -951,7 +951,7 @@ mod tests {
     #[test]
     fn the_built_scenes_use_blocks_that_exist() {
         let mut numbers = ItemNumbers::default();
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         numbers.extend(&catalog).unwrap();
 
         for scene in [CLOSE_SCENE, LINE_UP] {
@@ -995,7 +995,7 @@ mod tests {
                 .iter()
                 .all(|at| matches!(at % CHUNK_SIZE, 0 | 31))
         };
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let is_leaf = |(_, block): &(BlockPos, u16)| {

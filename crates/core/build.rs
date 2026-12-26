@@ -8,10 +8,13 @@ use std::{env, fs};
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed=../../data/items");
-    println!("cargo::rerun-if-changed=../../data/published_ids.txt");
-    let files = item_files::read(Path::new("../../data"))?;
-    let path = Path::new(&env::var("OUT_DIR")?).join("items.rs");
-    // Printed like this, they are Rust code.
-    fs::write(path, format!("&{files:?}"))?;
+    match item_files::read(Path::new("../../data")) {
+        // Printed like this, they are Rust code.
+        Ok(files) => fs::write(
+            Path::new(&env::var("OUT_DIR")?).join("items.rs"),
+            format!("&{files:?}"),
+        )?,
+        Err(problem) => println!("cargo::error={problem}"),
+    }
     Ok(())
 }

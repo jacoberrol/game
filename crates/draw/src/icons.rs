@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn items_fit_in_the_window_while_they_turn() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         for item in catalog.items() {
             let model = Model::new(&catalog, item);
             let reach = reach(&model.picture.meshes) * model.zoom / ZOOM;
@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn every_item_has_a_picture_of_its_own() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let pictures: Vec<_> = (catalog.items().iter())
             .map(|item| (&item.id, format!("{:?}", layers(&catalog, item))))
             .collect();

@@ -42,16 +42,14 @@ docs/                these documents, and a guide to make an item for people who
 ## Items and recipes
 
 New items and recipes must be easy to add. The code never names a specific item; it reads
-a catalog from `data/items/`, with one file for each item. The name of the file is its ID.
+a catalog from the folders in `data/items/`. A file is one item, and its name is the ID.
 
 ```toml
-# data/items/lantern.toml
+# data/items/lighting/lantern.toml
 name = "Lantern"
-category = "lighting"
 material = "metal"
 light = 12
-block.solid = true
-block.dig = { seconds = 0.5, gives = { lantern = 1 } }
+block.dig = { seconds = 0.5 }
 
 [block.look]
 pattern = "lamp"
@@ -63,12 +61,23 @@ count = 1
 inputs = { ore = 1, coal = 1 }
 ```
 
+- **The folder is the category,** which is only a heading in the menus and decides nothing else.
+  There are no folders in folders.
+- **A file can also be a family,** as `data/items/terrain/deposits.toml` is: lines that its items
+  share, and then each item in `[item.<id>]`. The lines of an item win, one by one also inside of
+  groups such as `block.look`. Only `gives` is replaced as a whole. Names and recipes cannot be shared.
+- **Only `crates/core/src/catalog/source.rs` knows folders and families.** `whole_items` turns the
+  files into one text for each item, with its category and with what the file left out. The catalog,
+  the server and the protocol see only these. Mistakes are looked for before that, while each value
+  still knows its place in the file.
 - **Behaviors are building blocks.** An item combines behaviors that exist in code, such as
   `block`, `light`, `door`, `ladder`, `tool`, `storage`, `extractor` and `workshop`. A new item using
   existing behaviors needs only data. A new kind of behavior needs code once, and then any
   item can use it.
 - **How a block is dug is part of `block`:** `dig = { seconds = 3.0, gives = { ore = 2 } }`. A
-  block without `dig` cannot be dug, and one without `gives` leaves nothing.
+  block without `dig` cannot be dug. One without `gives` gives itself, and `gives = {}` nothing.
+- **`block.solid`** is true unless the file says `false`.
+- **`raw = true`** is for what is only gathered and carried. It cannot be a block or have a recipe.
 - **`light = 12`** makes a block shine that many blocks far, from 1 to 15. There the light has
   faded to nothing. All light has the same warm color.
 - **`tool = { speed = 3.0 }`** makes digging faster for whoever carries the item.
@@ -106,10 +115,10 @@ inputs = { ore = 1, coal = 1 }
   to the compact number stored in chunks, so adding or reordering items never corrupts a
   save. The protocol uses these numbers, never a fixed list of items.
 - **`data/published_ids.txt` lists every ID, in the order of the game:** of the menu, of the recipes
-  and of the numbers in a new world. A new item goes at the end. A test fails for a file without a
-  line and for a line without a file.
+  and of the numbers in a new world. A new item goes at the end. A test fails for an item without a
+  line and for a line without an item.
 - **The files are built into the server and the tests** by `crates/core/build.rs`, as
-  `game_core::catalog::ITEMS`, so no list of files is in the code.
+  `game_core::catalog::ITEMS`, so no list of files is in the code. It holds the whole items.
 - **A mistake in a file is explained in plain words,** with the file, the line and what is allowed.
   `CatalogError` in `crates/core/src/catalog.rs` does this also for what the TOML reader finds.
 - **Items are retired, not deleted.** A retired item can't be crafted, but existing ones
@@ -130,7 +139,7 @@ Catalog changes take effect when the server restarts. To see an item while chang
 - After a mistake, the last good picture stays. A mistake in another file matters only if the item
   needs that file.
 - It shows neither slopes nor the light that falls on other things.
-- `cargo preview --new glow_stone` first makes a file with a simple block. It never replaces one.
+- `cargo preview --new building/glow_stone` first makes a file with a simple block. It never replaces one.
 - `cargo preview lantern --screenshot lantern.png` draws the window to a file.
 - A test in the same file follows the guide from the new file to the end. Change both together.
 

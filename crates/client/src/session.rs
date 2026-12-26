@@ -1894,8 +1894,8 @@ mod tests {
         // Everything takes so long to dig that a message for each time would fade in between.
         let mut items = built_in_items();
         for seconds in ["0.5", "2.5", "3.0"] {
-            let slow = "dig = { seconds = 2.6";
-            let before = format!("dig = {{ seconds = {seconds}");
+            let slow = "seconds = 2.6";
+            let before = format!("seconds = {seconds}");
             for (_, text) in &mut items {
                 *text = text.replace(&before, slow);
             }

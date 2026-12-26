@@ -597,7 +597,7 @@ pub mod tests {
     /// What someone hears who walks over generated hills, and jumps where a block is in the way.
     pub fn walk_over_hills(seed: u64, yaw: f64, seconds: u32) -> Vec<Noise> {
         const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();

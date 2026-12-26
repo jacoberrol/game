@@ -505,7 +505,7 @@ pub mod tests {
     }
 
     fn catalog() -> Catalog {
-        Catalog::parse(ITEMS).unwrap()
+        Catalog::parse(&ITEMS).unwrap()
     }
 
     /// Where a recipe is in the catalog.

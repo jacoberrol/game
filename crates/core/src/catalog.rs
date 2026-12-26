@@ -1,27 +1,43 @@
 //! The items and recipes that exist in the game, read from the text of the files in `data/items/`.
 
+mod source;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::LazyLock;
 
 use serde::Deserialize;
-use toml::de::{DeTable, DeValue};
+use toml::Spanned;
+use toml::de::{DeTable, DeValue, Deserializer};
 
 use crate::block::MAX_ITEM_NUMBER;
+pub use source::{ItemSource, whole_items};
 
-/// The ID and the text of each file in `data/items/`, built in. They are in the order of the game:
-/// the one of `data/published_ids.txt`.
-pub const ITEMS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/items.rs"));
+/// The name and the text of each file in `data/items/`, built in.
+const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/items.rs"));
+const PUBLISHED_IDS: &str = include_str!("../../../data/published_ids.txt");
+
+/// The [`built_in_items`], which must have no mistakes.
+pub static ITEMS: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| built_in_items().unwrap_or_else(|error| panic!("{error}")));
+
+/// The [whole items](whole_items) in `data/items/`, in the order of `data/published_ids.txt`.
+pub fn built_in_items() -> Result<Vec<(String, String)>, CatalogError> {
+    whole_items(FILES, PUBLISHED_IDS)
+}
 
 /// One kind of thing in the game. An item with a `block` behavior can exist in the world.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
-    /// Permanent text ID, which is the name of its file.
+    /// Permanent text ID, which is the name of its file or of its part of a family.
     #[serde(skip)]
     pub id: String,
     /// Name shown to players.
     pub name: String,
+    /// The folder of its file. Only a heading in the menus.
+    #[serde(skip)]
     pub category: String,
     /// Gathered from the world, not crafted.
     #[serde(default)]
@@ -48,7 +64,7 @@ pub struct Item {
     recipe: Vec<ItemRecipe>,
 }
 
-/// A way to make the item in whose file it is.
+/// A way to make the item that it is written for.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ItemRecipe {
@@ -318,25 +334,27 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Reads and checks the ID and the text of each item's file.
-    pub fn parse(files: &[(impl AsRef<str>, impl AsRef<str>)]) -> Result<Self, CatalogError> {
+    /// Reads and checks the ID and the text of each item, as [`whole_items`] writes them.
+    pub fn parse(items: &[(impl AsRef<str>, impl AsRef<str>)]) -> Result<Self, CatalogError> {
+        let sources: Result<Vec<_>, _> = (items.iter())
+            .map(|(id, text)| ItemSource::from_whole(id.as_ref(), text.as_ref()))
+            .collect();
+        Self::from_sources(&sources?)
+    }
+
+    /// Checks the items and puts them together.
+    pub fn from_sources(sources: &[ItemSource]) -> Result<Self, CatalogError> {
         let mut catalog = Self {
             items: Vec::new(),
             recipes: Vec::new(),
             index: HashMap::new(),
         };
-        for (id, text) in files {
-            let (id, text) = (id.as_ref(), text.as_ref());
-            let mut item: Item = toml::from_str(text).map_err(|error| {
-                // What is missing in the whole file has an empty place.
-                let is_missing = error.message().starts_with("missing field");
-                let span = error.span().filter(|span| !is_missing || !span.is_empty());
-                let start = span.map(|span| span.start);
-                let (start, problem) =
-                    unreadable(&error, text).unwrap_or_else(|| (start, explain(&error, text)));
-                CatalogError::new(id, text, start, problem)
-            })?;
-            item.id = id.to_owned();
+        for source in sources {
+            let ItemSource { id, file, text, .. } = source;
+            let mut item = Item::deserialize(Deserializer::from(source.table.clone()))
+                .map_err(|error| CatalogError::explained(id, file, text, &error))?;
+            item.id.clone_from(id);
+            item.category.clone_from(&source.category);
             for ItemRecipe { count, inputs } in &item.recipe {
                 let (item, count) = (id.to_owned(), *count);
                 catalog.recipes.push(Recipe {
@@ -345,17 +363,18 @@ impl Catalog {
                 });
             }
             let position = catalog.items.len();
-            if catalog.index.insert(id.to_owned(), position).is_some() {
-                let problem = "there are two items with this name".to_owned();
-                return Err(CatalogError::new(id, text, None, problem));
+            if let Some(other) = catalog.index.insert(id.to_owned(), position) {
+                let other = sources[other].file;
+                let problem = format!("there is already an item called \"{id}\" in {other}.toml");
+                return Err(CatalogError::new(id, file, text, source.start(), problem));
             }
             catalog.items.push(item);
         }
-        for (item, (_, text)) in catalog.items.iter().zip(files) {
+        for (item, source) in catalog.items.iter().zip(sources) {
             if let Some((path, problem)) = catalog.problem(item) {
-                let text = text.as_ref();
-                let start = start_of(text, &path);
-                return Err(CatalogError::new(&item.id, text, start, problem));
+                let ItemSource { id, file, text, .. } = source;
+                let start = start_of(&source.table, &path);
+                return Err(CatalogError::new(id, file, text, start, problem));
             }
         }
         Ok(catalog)
@@ -375,7 +394,8 @@ impl Catalog {
             }
         }
         let unknown = |id: &String| {
-            let help = "Items are called like their files in data/items";
+            let help = "Items are called like their files in data/items, or like slate_block in \
+                        [item.slate_block]";
             let is_unknown = self.item(id).is_none();
             is_unknown.then(|| format!("there is no item called \"{id}\". {help}"))
         };
@@ -406,6 +426,16 @@ impl Catalog {
             ("tool.speed", "speed must be from 1 to 100")
         } else if (item.light.iter()).any(|light| !(1..=MAX_LIGHT.into()).contains(light)) {
             ("light", "light must be from 1 to 15")
+        } else if item.raw && block.is_some() {
+            (
+                "block",
+                "a raw item is only gathered and carried, so it cannot be a block",
+            )
+        } else if item.raw && !item.recipe.is_empty() {
+            (
+                "recipe",
+                "a raw item is gathered from the world, so it cannot have a recipe",
+            )
         } else if item.storage.is_some() && block.is_none() {
             ("storage", "only a block can be a storage")
         } else if (item.storage.iter()).any(|storage| !(1..=1_000_000).contains(&storage.limit)) {
@@ -471,8 +501,10 @@ const NO_CUBE: &str =
 /// A mistake in the file of an item, explained for people who do not program.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CatalogError {
-    /// The ID of the item, which is the name of its file.
+    /// The ID of the item, or the name of the file if it is about the whole file.
     pub item: String,
+    /// The name of the file, such as `building/glass`.
+    pub file: String,
     /// The number of the line, from 1, and what is in it. Not if something is missing that could be
     /// in any line.
     pub line: Option<(usize, String)>,
@@ -482,7 +514,7 @@ pub struct CatalogError {
 
 impl CatalogError {
     /// `start` is where the mistake starts in the text, if it is in one place.
-    fn new(item: &str, text: &str, start: Option<usize>, problem: String) -> Self {
+    fn new(item: &str, file: &str, text: &str, start: Option<usize>, problem: String) -> Self {
         let line = start.map(|start| {
             // Something that is missing at the end belongs to the last line with text.
             let before = text.get(..start.min(text.trim_end().len()));
@@ -492,9 +524,21 @@ impl CatalogError {
         });
         Self {
             item: item.to_owned(),
+            file: file.to_owned(),
             line,
             problem,
         }
+    }
+
+    /// Explains why the text could not be read.
+    fn explained(item: &str, file: &str, text: &str, error: &toml::de::Error) -> Self {
+        // What is missing in the whole file has an empty place.
+        let is_missing = error.message().starts_with("missing field");
+        let span = error.span().filter(|span| !is_missing || !span.is_empty());
+        let start = span.map(|span| span.start);
+        let (start, problem) =
+            unreadable(error, text).unwrap_or_else(|| (start, explain(error, text, item)));
+        Self::new(item, file, text, start, problem)
     }
 }
 
@@ -502,22 +546,31 @@ impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self {
             item,
+            file,
             line,
             problem,
         } = self;
+        write!(f, "{file}.toml")?;
+        if let Some((number, _)) = line {
+            write!(f, ", line {number}")?;
+        }
+        // Only in a family is it not the name of the file.
+        if file.rsplit('/').next() != Some(item) {
+            write!(f, " ({item})")?;
+        }
+        write!(f, ": {problem}")?;
         match line {
-            Some((number, line)) => write!(f, "{item}.toml, line {number}: {problem}\n    {line}"),
-            None => write!(f, "{item}.toml: {problem}"),
+            Some((_, line)) => write!(f, "\n    {line}"),
+            None => Ok(()),
         }
     }
 }
 
 impl std::error::Error for CatalogError {}
 
-/// Where the last part of a path such as `block.look.colors` starts that is in the text.
-fn start_of(text: &str, path: &str) -> Option<usize> {
-    let table = DeTable::parse(text).ok()?;
-    let mut value = &DeValue::Table(table.into_inner());
+/// Where the last part of a path such as `block.look.colors` starts that is in the item.
+fn start_of(item: &Spanned<DeTable>, path: &str) -> Option<usize> {
+    let mut value = &DeValue::Table(item.get_ref().clone());
     let mut start = None;
     for part in path.split('.') {
         let next = match value {
@@ -598,7 +651,8 @@ fn unreadable(error: &toml::de::Error, text: &str) -> Option<(Option<usize>, Str
         };
         (start, problem.to_owned())
     } else if line.trim_start().starts_with('[') {
-        let problem = "write it like [block.look] or [[recipe]], with as many ] as [";
+        let problem =
+            "write it like [block.look], [item.slate_block] or [[recipe]], with as many ] as [";
         (start, problem.to_owned())
     } else {
         let problem = "a line must look like name = \"Stone\" or light = 4 or raw = true, with \
@@ -610,7 +664,7 @@ fn unreadable(error: &toml::de::Error, text: &str) -> Option<(Option<usize>, Str
 
 /// Says in plain words why the text could not be read. Words that are not known here stay as they
 /// are.
-fn explain(error: &toml::de::Error, text: &str) -> String {
+fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
     let message = error.message();
     let span = error.span().unwrap_or_default();
     let found = text.get(span.clone()).unwrap_or_default();
@@ -622,6 +676,12 @@ fn explain(error: &toml::de::Error, text: &str) -> String {
         names.replace('`', "").replace(" or ", ", ")
     };
     let what = what.split(['`', ':']).next().unwrap_or_default().trim();
+    // Such as `[item.slate_block.recipe]`, also with spaces and quotes.
+    let is_recipe = found.starts_with('[')
+        && found
+            .trim_end_matches([']', ' ', '\t', '"', '\''])
+            .ends_with("recipe");
+    let header = format!("between two brackets: [{found}]");
     let needed = match expected {
         "a string" => "text in quotes, such as \"Stone\"",
         "a boolean" => "true or false, without quotes",
@@ -630,7 +690,7 @@ fn explain(error: &toml::de::Error, text: &str) -> String {
         "u32" => "a whole number from 1 to 1000000",
         "a nonzero u32" => "a whole number from 1 to 4294967295",
         "f32" | "f64" => "a number, such as 0.5",
-        "a sequence" if found.starts_with('[') => "between two brackets: [[recipe]]",
+        "a sequence" if is_recipe => &header,
         "a sequence" => "a list, such as [\"#a5aeb0\", \"#bac1bf\"]",
         _ => "a group in { }, such as { wood = 4 }",
     };
@@ -640,7 +700,7 @@ fn explain(error: &toml::de::Error, text: &str) -> String {
             let above = toml::from_str::<Item>(&format!("{found} = 0"));
             let is_known = above.is_err_and(|error| !error.message().starts_with("unknown field"));
             let hint = if is_known {
-                ". Lines about the whole item must be above the first line that starts with ["
+                ". Lines about the whole item must be above lines like [block.look]"
             } else {
                 ""
             };
@@ -653,7 +713,7 @@ fn explain(error: &toml::de::Error, text: &str) -> String {
         "missing field" => {
             let name = message.split('`').nth(1).unwrap_or_default();
             // `solid` is missing in `[block]`, but it is `block.solid` above `[block.look]`.
-            let is_name = found.starts_with(char::is_alphabetic);
+            let is_name = found != item && found.starts_with(char::is_alphabetic);
             let name = if is_name {
                 &format!("{found}.{name}")
             } else {

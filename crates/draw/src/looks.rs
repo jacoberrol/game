@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn everything_in_the_catalog_looks_different() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut entries = vec![(1, "gone".to_owned())];
         entries.extend((2..).zip(catalog.items().iter().map(|item| item.id.clone())));
         let numbers = ItemNumbers::from_entries(entries).unwrap();
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn blocks_shine_as_far_as_their_number_says() {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let (looks, _) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));

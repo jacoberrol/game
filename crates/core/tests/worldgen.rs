@@ -17,7 +17,7 @@ const DEPOSITS: [&str; 5] = [
 ];
 
 fn catalog() -> Catalog {
-    Catalog::parse(ITEMS).unwrap()
+    Catalog::parse(&ITEMS).unwrap()
 }
 
 fn numbers() -> ItemNumbers {

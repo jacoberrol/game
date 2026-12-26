@@ -1,0 +1,12 @@
+name = "Metal block"
+material = "metal"
+block.dig = { seconds = 1.0 }
+
+[block.look]
+pattern = "plates"
+colors = ["#87898f", "#bdbcb6", "#62646e"]
+rounding = 0.07
+
+[[recipe]]
+count = 4
+inputs = { ore = 4, coal = 2 }

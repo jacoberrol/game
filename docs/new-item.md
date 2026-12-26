@@ -10,29 +10,29 @@ opened in the folder of the game. You type commands there.
 
 Type this in the terminal and press Return:
 
-    cargo preview --new glow_stone
+    cargo preview --new building/glow_stone
 
 The first time takes a few minutes. Then a window opens, and a gray stone turns in it. Leave the
 window open. You will see your changes there. It also says that your item is new, which is for step
 6.
 
-`glow_stone` is the ID of the block. An ID has only small letters, digits and `_`.
+`glow_stone` is the ID of the block. An ID has only small letters, digits and `_`. `building` is the
+folder of the file, and the heading of the block in the menus. The others are `lighting`, `machines`,
+`resource`, `terrain` and `tools`. A new folder is a new heading.
 
 ## 2. Open the file
 
-The command made the file `data/items/glow_stone.toml`. Open it in an editor for plain text. On a
+The command made the file `data/items/building/glow_stone.toml`. Open it in an editor for plain text. On a
 Mac, open a second terminal in the folder of the game and type this:
 
-    open -e data/items/glow_stone.toml
+    open -e data/items/building/glow_stone.toml
 
 You see this:
 
 ```toml
 name = "Glow stone"
-category = "building"
 material = "stone"
-block.solid = true
-block.dig = { seconds = 1.0, gives = { glow_stone = 1 } }
+block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "rock"
@@ -41,11 +41,8 @@ rounding = 0.15
 ```
 
 - `name` is what players read.
-- `category` is where it is in the menu. Use `building`, `lighting`, `machines` or `tools`, or your
-  own word.
 - `material` is how it sounds: `earth`, `stone`, `wood`, `metal`, `glass`, `cloth` or `leaves`.
-- `block.solid = true` means that you cannot walk through it.
-- `block.dig` says how many seconds it takes to dig, and what you get.
+- `block.dig` says how many seconds it takes to dig. Then you get the block back.
 - `[block.look]` starts the part about the look. All lines about the look go below it, and all other
   lines go above it.
 - `pattern` is how it is painted. There is a [list](#patterns).
@@ -54,11 +51,10 @@ rounding = 0.15
 
 ## 3. Make it glow
 
-Change three things and save the file:
+Change two things and save the file:
 
-1. Change `"building"` to `"lighting"`.
-2. Write a new line below `material`: `light = 10`
-3. Change the colors to `["#ffd37a", "#fff0b8", "#e0913f"]`.
+1. Write a new line below `material`: `light = 10`
+2. Change the colors to `["#ffd37a", "#fff0b8", "#e0913f"]`.
 
 The stone in the window turns yellow. `light` is how many blocks far it shines, from 1 to 15. The
 preview does not show this light. You see it in the game.
@@ -72,7 +68,7 @@ Now play with it. Change a color, save, and look at the window. Try the pattern 
 
 Write `rounding = 5` and save. Your block stays in the window, and below it you read:
 
-    glow_stone.toml, line 11: rounding must be from 0 to 0.4
+    building/glow_stone.toml, line 9: rounding must be from 0 to 0.4
         rounding = 5
 
 It tells you the file, the line and what is allowed. Whenever something is wrong, read this first.
@@ -118,11 +114,9 @@ If you want to change it, close the game, change the file, and start the game ag
 
 ```toml
 name = "Glow stone"
-category = "lighting"
 material = "stone"
 light = 10
-block.solid = true
-block.dig = { seconds = 1.0, gives = { glow_stone = 1 } }
+block.dig = { seconds = 1.0 }
 
 [block.look]
 pattern = "rock"
@@ -133,6 +127,40 @@ rounding = 0.15
 count = 4
 inputs = { stone = 4, coal = 1 }
 ```
+
+## Many similar blocks
+
+One file can hold a family of items: first what they share, and then each of them with its own
+lines. This could be `data/items/building/stone_blocks.toml`:
+
+```
+material = "stone"
+block.dig = { seconds = 1.0 }
+
+[block.look]
+pattern = "rock"
+
+[item.granite_block]
+name = "Granite block"
+block.look.colors = ["#b08d86", "#c9a9a1", "#8d6e68"]
+
+[item.slate_block]
+name = "Slate block"
+block.look.colors = ["#5b6470", "#737d8a", "#454d57"]
+block.dig.seconds = 2.0
+
+[[item.slate_block.recipe]]
+count = 4
+inputs = { stone = 4 }
+```
+
+- The name behind `item.` is the ID. `cargo preview slate_block` shows that one.
+- The lines of an item win over the shared ones. Slate takes 2 seconds to dig, and granite 1.
+- An item can change what its family has, but not take it away.
+- Items cannot share a name or a recipe.
+
+Make a file of its own for an item that is one of a kind, and a family for items that differ only in
+a few lines.
 
 ## Patterns
 
@@ -160,9 +188,13 @@ How each pattern is painted is in a file with its name in `crates/draw/src/patte
 
 ## Good to know
 
-- Every other block is a file in `data/items` too. Open one that you like and see how it is made.
+- Every other item is in the folders of `data/items` too. Open one that you like and see how it is
+  made.
   `cargo preview lantern` shows the lantern.
-- Never rename or delete a file after others have played with the item, because their worlds need
-  it. Write `retired = true` at the top of the file instead. Then nobody can craft it any more.
+- Never change an ID or delete an item after others have played with it, because their worlds need
+  it. Write `retired = true` in its first lines instead. Then nobody can craft it any more. You can
+  move an item to another folder or into a family, as long as its ID stays the same.
+- `block.solid = false` makes a block that you can walk through. `gives = { stone = 1 }` in
+  `block.dig` makes it leave something else than itself.
 - There is more that a block can do, such as being a door or holding items. The
   [architecture document](architecture.md#items-and-recipes) lists everything.

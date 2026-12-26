@@ -400,7 +400,7 @@ mod tests {
         fn carrying(items: &[(&str, u32)]) -> Self {
             let items = items.iter().map(|&(id, count)| (id.to_owned(), count));
             let inventory = Inventory::with_items(1000, items).unwrap();
-            Self::new(Catalog::parse(ITEMS).unwrap(), inventory)
+            Self::new(Catalog::parse(&ITEMS).unwrap(), inventory)
         }
 
         fn page(&mut self) -> &mut InventoryPage {

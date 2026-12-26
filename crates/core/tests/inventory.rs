@@ -256,7 +256,7 @@ fn only_the_fastest_tool_counts() {
 
 #[test]
 fn random_actions_never_create_or_lose_items() {
-    let catalog = Catalog::parse(ITEMS).unwrap();
+    let catalog = Catalog::parse(&ITEMS).unwrap();
     let limit = Settings::parse(BUILDING).unwrap().carry_limit();
     let digs: Vec<_> = (catalog.items().iter())
         .filter_map(|item| item.block.as_ref()?.dig.as_ref())
@@ -365,7 +365,7 @@ fn digging_takes_whole_steps() {
 
 #[test]
 fn an_endless_inventory_has_all_but_retired_items_and_never_changes() {
-    let files = ITEMS.iter().map(|&(id, text)| match id {
+    let files = ITEMS.iter().map(|(id, text)| match id.as_str() {
         "planks" => (id, format!("retired = true\n{text}")),
         _ => (id, text.to_owned()),
     });

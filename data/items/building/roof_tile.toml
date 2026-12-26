@@ -1,0 +1,20 @@
+name = "Roof tile"
+material = "stone"
+block.dig = { seconds = 1.0 }
+
+[block.look]
+pattern = "tiles"
+colors = ["#c96f4e", "#dc8a62", "#a4543f"]
+rounding = 0.08
+
+[block.slopes]
+# From the top straight down to the underside, in blocks.
+thickness = 0.7
+
+[block.slopes.inside]
+pattern = "planks"
+colors = ["#b98a5a", "#cfa470"]
+
+[[recipe]]
+count = 4
+inputs = { stone = 3, coal = 1 }

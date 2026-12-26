@@ -157,11 +157,11 @@ struct Rules {
 
 impl Rules {
     fn new() -> Self {
-        let catalog = Catalog::parse(ITEMS).unwrap();
+        let catalog = Catalog::parse(&ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let entries = (numbers.entries()).map(|(number, id)| (number, id.to_owned()));
-        let world = World::parse(ITEMS, MOVEMENT, entries).unwrap();
+        let world = World::parse(&ITEMS, MOVEMENT, entries).unwrap();
         let building = building::Settings::parse(BUILDING).unwrap();
         let building = BlockRules::new(building, &world.catalog, &world.numbers);
         Self { world, building }

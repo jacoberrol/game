@@ -69,13 +69,12 @@ const FAILED_LOGIN_DELAY: Duration = Duration::from_secs(1);
 
 type Socket = WebSocketStream<TcpStream>;
 
-/// The ID and the text of the file of each item.
+/// The ID and the text of each item, as [`whole_items`](game_core::catalog::whole_items) writes them.
 pub type ItemFiles = Vec<(String, String)>;
 
-/// The files in `data/items/`, which are built in.
+/// The items in `data/items/`, which are built in and must have no mistakes.
 pub fn built_in_items() -> ItemFiles {
-    let files = ITEMS.iter();
-    files.map(|&(id, text)| (id.into(), text.into())).collect()
+    ITEMS.clone()
 }
 
 pub struct Config {
