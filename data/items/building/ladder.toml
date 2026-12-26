@@ -6,7 +6,7 @@ block.dig = { seconds = 0.5 }
 
 [block.look]
 pattern = "ladder"
-colors = ["hazelnut", "wheat"]
+colors = ["caramel_dark", "honey_light"]
 
 [[recipe]]
 count = 4

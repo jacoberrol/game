@@ -5,4 +5,4 @@ block.dig = { seconds = 0.5, gives = { fiber = 2 } }
 
 [block.look]
 pattern = "plant"
-colors = ["moss", "moss_light", "vanilla"]
+colors = ["moss", "moss_light", "eggshell"]
