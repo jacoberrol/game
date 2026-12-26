@@ -18,4 +18,5 @@ check play game-client --screenshot
 check serve game-server --listen
 check solo game-client --seed
 check "preview lantern" game-client --preview
+check "preview --new glow_stone" game-client --new
 exit "$failed"

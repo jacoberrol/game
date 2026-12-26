@@ -3,9 +3,11 @@
 #[path = "../../core/item_files.rs"]
 mod item_files;
 
+use std::env;
 use std::error::Error;
 use std::f32::consts::TAU;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,49 @@ pub const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
 const LOOK_TIME: Duration = Duration::from_millis(250);
 /// How long the item takes to turn around once.
 const TURN_TIME: f32 = 12.0;
+
+/// Makes a file for a new block, and returns how to open it.
+pub fn create(id: &str, data: &Path) -> Result<String, String> {
+    let is_allowed = |char: char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '_';
+    if id.is_empty() || !id.chars().all(is_allowed) {
+        let rule = "An ID has only small letters, digits and _, such as glow_stone";
+        return Err(format!("\"{id}\" cannot be an ID. {rule}"));
+    }
+    let mut name = id.replace('_', " ");
+    name[..1].make_ascii_uppercase();
+    let text = format!(
+        r##"name = "{name}"
+category = "building"
+material = "stone"
+block.solid = true
+block.dig = {{ seconds = 1.0, gives = {{ {id} = 1 }} }}
+
+[block.look]
+pattern = "rock"
+colors = ["#a5aeb0", "#bac1bf", "#7f898c"]
+rounding = 0.15
+"##
+    );
+    let path = data.join(format!("items/{id}.toml"));
+    let file = File::create_new(&path).and_then(|mut file| file.write_all(text.as_bytes()));
+    file.map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => {
+            format!("data/items/{id}.toml is there already. See it with: cargo preview {id}")
+        }
+        _ => format!("cannot write {}: {error}", path.display()),
+    })?;
+    // Short in the folder of the game, and right in all others.
+    let path = path.canonicalize().unwrap_or(path);
+    let here = env::current_dir().and_then(|here| here.canonicalize());
+    let path = (here.ok().as_ref())
+        .and_then(|here| path.strip_prefix(here).ok())
+        .unwrap_or(&path);
+    Ok(format!(
+        "Made a new block. Open its file in an editor for plain text. On a Mac, type this in \
+         another terminal:\n    open -e \"{}\"",
+        path.display()
+    ))
+}
 
 /// Shows the item with this ID until the window is closed.
 pub fn run(id: String) -> Result<(), Box<dyn Error>> {
@@ -232,32 +277,37 @@ impl Preview {
             );
         }
         overlay::paint(context, renderer, gpu, encoder, target, input, |ui| {
-            let text = |text: &str, size| Label::new(RichText::new(text).size(size).color(INK));
-            let screen = ui.ctx().content_rect();
-            if self.good.is_none() {
-                ui.painter().rect_filled(screen, 0.0, PAPER);
-            }
-            let title = self.good.as_ref().map_or(&self.id, |(name, _)| name);
-            ui.vertical_centered(|ui| {
-                ui.add_space(20.0);
-                ui.add(text(title, 28.0));
-                let file = format!("Save data/items/{}.toml to see changes", self.id);
-                ui.add(text(&file, 15.0));
-            });
-            if let Some(message) = &self.message {
-                egui::Area::new(egui::Id::unique("message"))
-                    .anchor(Align2::CENTER_BOTTOM, [0.0, -20.0])
-                    .fade_in(false)
-                    .show(ui.ctx(), |ui| {
-                        let frame = egui::Frame::new().inner_margin(14.0).corner_radius(8.0);
-                        let frame = frame.fill(Color32::WHITE).stroke(Stroke::new(2.0, INK));
-                        frame.show(ui, |ui| {
-                            ui.set_max_width((screen.width() - 70.0).min(700.0));
-                            ui.add(text(message, 17.0).wrap());
-                        });
-                    });
-            }
+            self.write(ui);
         })
+    }
+
+    /// The name of the item and the message.
+    fn write(&self, ui: &mut egui::Ui) {
+        let text = |text: &str, size| Label::new(RichText::new(text).size(size).color(INK));
+        let screen = ui.ctx().content_rect();
+        if self.good.is_none() {
+            ui.painter().rect_filled(screen, 0.0, PAPER);
+        }
+        let title = self.good.as_ref().map_or(&self.id, |(name, _)| name);
+        ui.vertical_centered(|ui| {
+            ui.add_space(20.0);
+            ui.add(text(title, 28.0));
+            let file = format!("Save data/items/{}.toml to see changes", self.id);
+            ui.add(text(&file, 15.0));
+        });
+        if let Some(message) = &self.message {
+            egui::Area::new(egui::Id::unique("message"))
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -20.0])
+                .fade_in(false)
+                .show(ui.ctx(), |ui| {
+                    let frame = egui::Frame::new().inner_margin(14.0).corner_radius(8.0);
+                    let frame = frame.fill(Color32::WHITE).stroke(Stroke::new(2.0, INK));
+                    frame.show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 70.0).clamp(0.0, 700.0));
+                        ui.add(text(message, 17.0).wrap());
+                    });
+                });
+        }
     }
 }
 
@@ -265,7 +315,7 @@ impl Preview {
 fn catalog_with(id: &str, files: &ItemFiles) -> Result<Catalog, String> {
     if !files.iter().any(|(file, _)| file == id) {
         return Err(format!(
-            "There is no file data/items/{id}.toml yet. Save one, and it is shown here"
+            "There is no file data/items/{id}.toml yet. Make one with: cargo preview --new {id}"
         ));
     }
     let mut files = files.clone();
@@ -336,26 +386,42 @@ mod tests {
     fn the_guide_leads_to_a_new_block() {
         let folder = data();
         let mut preview = Preview::new("glow_stone".to_owned(), folder.path());
-        let nothing = "There is no file data/items/glow_stone.toml yet";
-        assert!(preview.read().starts_with(nothing));
+        let nothing = "There is no file data/items/glow_stone.toml yet. Make one with: \
+                       cargo preview --new glow_stone";
+        assert_eq!(preview.read(), nothing);
         assert_eq!(preview.name(), None);
 
         let parts = GUIDE.split("```toml\n").skip(1);
         let parts: Vec<_> = parts
             .map(|part| part.split("```").next().unwrap())
             .collect();
-        let [name, block, recipe, whole] = parts[..] else {
+        let [start, recipe, whole] = parts[..] else {
             panic!("{parts:?}");
         };
-        let mut text = String::new();
-        for part in [name, block, recipe] {
-            text += part;
-            save(&folder, "glow_stone", &text);
-            assert!(preview.read().starts_with("glow_stone is new"));
-            assert_eq!(preview.name(), Some("Glow stone"));
-            text += if part == block { "\n" } else { "" };
+        create("glow_stone", folder.path()).unwrap();
+        let file = folder.path().join("items/glow_stone.toml");
+        assert_eq!(fs::read_to_string(file).unwrap(), start);
+        assert!(preview.read().starts_with("glow_stone is new"));
+        assert_eq!(preview.name(), Some("Glow stone"));
+
+        // The three changes in the guide.
+        let mut text = start.to_owned();
+        for (from, to) in [
+            ("\"building\"", "\"lighting\""),
+            ("\"stone\"\n", "\"stone\"\nlight = 10\n"),
+            (
+                r##"["#a5aeb0", "#bac1bf", "#7f898c"]"##,
+                r##"["#ffd37a", "#fff0b8", "#e0913f"]"##,
+            ),
+        ] {
+            assert!(GUIDE.contains(to.lines().last().unwrap()));
+            text = text.replace(from, to);
         }
-        assert_eq!(whole.trim(), text.trim());
+        text += "\n";
+        text += recipe;
+        save(&folder, "glow_stone", &text);
+        assert!(preview.read().starts_with("glow_stone is new"));
+        assert_eq!(whole, text);
 
         save(&folder, "glow_stone", &text.replace("0.15", "5"));
         let mistake = preview.read().replace("\n", "\n    ");
@@ -369,6 +435,47 @@ mod tests {
         let catalog = Catalog::parse(&item_files::read(folder.path()).unwrap()).unwrap();
         assert_eq!(catalog.items().last().unwrap().id, "glow_stone");
         assert_eq!(catalog.recipes().last().unwrap().output.item, "glow_stone");
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_one_and_needs_a_good_id() {
+        let folder = data();
+        let ids = fs::read_to_string(folder.path().join("published_ids.txt")).unwrap();
+        let glass = folder.path().join("items/glass.toml");
+        let before = fs::read_to_string(&glass).unwrap();
+        let error = create("glass", folder.path()).unwrap_err();
+        assert!(error.starts_with("data/items/glass.toml is there already"));
+        assert_eq!(fs::read_to_string(&glass).unwrap(), before);
+
+        let count = || fs::read_dir(folder.path().join("items")).unwrap().count();
+        for wrong in ["", "Glow", "glow stone", "glow-stone", "../glow", "glöw"] {
+            let error = create(wrong, folder.path()).unwrap_err();
+            assert!(error.contains("only small letters, digits and _"));
+        }
+        assert_eq!(count(), ITEMS.len());
+
+        // A path that is right in every folder.
+        let done = create("glow_stone", folder.path()).unwrap();
+        let path = done.split('"').nth(1).unwrap();
+        assert!(Path::new(path).is_absolute() && Path::new(path).exists());
+        assert_eq!(count(), ITEMS.len() + 1);
+        let list = fs::read_to_string(folder.path().join("published_ids.txt")).unwrap();
+        assert_eq!(list, ids);
+    }
+
+    #[test]
+    fn the_window_can_be_narrow() {
+        let folder = data();
+        let preview = Preview::new("glow_stone".to_owned(), folder.path());
+        for width in [1.0, 40.0, 69.0, 200.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 300.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = egui::Context::default().run_ui(input, |ui| preview.write(ui));
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

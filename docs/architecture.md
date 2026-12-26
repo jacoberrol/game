@@ -130,8 +130,9 @@ Catalog changes take effect when the server restarts. To see an item while chang
 - After a mistake, the last good picture stays. A mistake in another file matters only if the item
   needs that file.
 - It shows neither slopes nor the light that falls on other things.
+- `cargo preview --new glow_stone` first makes a file with a simple block. It never replaces one.
 - `cargo preview lantern --screenshot lantern.png` draws the window to a file.
-- A test in the same file follows the guide from an empty file to the end. Change both together.
+- A test in the same file follows the guide from the new file to the end. Change both together.
 
 ## Building and inventories
 

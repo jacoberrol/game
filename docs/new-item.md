@@ -3,62 +3,47 @@
 You write a small text file, and the game has a new block. You do not need to know how to program.
 Here we make a glow stone. It is a stone that shines, and you can craft it.
 
-## Before you start
+You need the game on your computer, as the [README](../README.md) says, and a terminal that is
+opened in the folder of the game. You type commands there.
 
-You need the game on your computer, as the [README](../README.md) says, and two things:
-
-- **A terminal**, opened in the folder of the game. You type commands there.
-- **An editor for plain text.** On a Mac, TextEdit works after two changes. Choose *Format > Make
-  Plain Text*. Then turn off *Edit > Substitutions > Smart Quotes*.
-
-## 1. Look at nothing
+## 1. Make the file
 
 Type this in the terminal and press Return:
 
-    cargo preview glow_stone
+    cargo preview --new glow_stone
 
-The first time takes a few minutes. Then a window opens. It says that there is no file
-`data/items/glow_stone.toml` yet. Leave the window open. You will see your block grow in it.
+The first time takes a few minutes. Then a window opens, and a gray stone turns in it. Leave the
+window open. You will see your changes there. It also says that your item is new, which is for step
+6.
 
-`glow_stone` is the ID of the block. Use only small letters, digits and `_` in an ID.
+`glow_stone` is the ID of the block. An ID has only small letters, digits and `_`.
 
-## 2. Give it a name
+## 2. Open the file
 
-Make a new file in your editor and write these lines:
+The command made the file `data/items/glow_stone.toml`. Open it in an editor for plain text. On a
+Mac, open a second terminal in the folder of the game and type this:
+
+    open -e data/items/glow_stone.toml
+
+You see this:
 
 ```toml
 name = "Glow stone"
-category = "lighting"
+category = "building"
 material = "stone"
-```
-
-Save it in the folder `data/items` with the name `glow_stone.toml`. The window now shows a small
-parcel. The game knows your item, but not how it looks.
-
-- `name` is what players read.
-- `category` is where it is in the menu. Use `building`, `lighting`, `machines` or `tools`, or your
-  own word.
-- `material` is how it sounds: `earth`, `stone`, `wood`, `metal`, `glass`, `cloth` or `leaves`.
-
-## 3. Make it a block
-
-Add these lines at the end and save the file again:
-
-```toml
-light = 10
 block.solid = true
 block.dig = { seconds = 1.0, gives = { glow_stone = 1 } }
 
 [block.look]
 pattern = "rock"
-colors = ["#ffd37a", "#fff0b8", "#e0913f"]
+colors = ["#a5aeb0", "#bac1bf", "#7f898c"]
 rounding = 0.15
 ```
 
-The parcel becomes a yellow stone that turns.
-
-- `light` is how many blocks far it shines, from 1 to 15. The preview does not show this light. You
-  see it in the game. Leave the line out if your block should not shine.
+- `name` is what players read.
+- `category` is where it is in the menu. Use `building`, `lighting`, `machines` or `tools`, or your
+  own word.
+- `material` is how it sounds: `earth`, `stone`, `wood`, `metal`, `glass`, `cloth` or `leaves`.
 - `block.solid = true` means that you cannot walk through it.
 - `block.dig` says how many seconds it takes to dig, and what you get.
 - `[block.look]` starts the part about the look. All lines about the look go below it, and all other
@@ -66,6 +51,20 @@ The parcel becomes a yellow stone that turns.
 - `pattern` is how it is painted. There is a [list](#patterns).
 - `colors` are up to three colors. Search the web for "color picker" to find the text for a color.
 - `rounding` is how round the edges are, from 0 to 0.4.
+
+## 3. Make it glow
+
+Change three things and save the file:
+
+1. Change `"building"` to `"lighting"`.
+2. Write a new line below `material`: `light = 10`
+3. Change the colors to `["#ffd37a", "#fff0b8", "#e0913f"]`.
+
+The stone in the window turns yellow. `light` is how many blocks far it shines, from 1 to 15. The
+preview does not show this light. You see it in the game.
+
+Quotes must be straight, like `"`. If your editor makes them curly, like `“`, the window shows a
+message. Then copy a straight one from another line.
 
 Now play with it. Change a color, save, and look at the window. Try the pattern `"brick"`.
 
@@ -77,7 +76,7 @@ Write `rounding = 5` and save. Your block stays in the window, and below it you 
         rounding = 5
 
 It tells you the file, the line and what is allowed. Whenever something is wrong, read this first.
-Now change it back to `0.15` and save. The message goes away.
+Now change it back to `0.15` and save. The mistake goes away.
 
 ## 5. Say how to craft it
 

@@ -29,7 +29,7 @@ mod window;
 mod world;
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
@@ -81,8 +81,12 @@ struct Args {
     #[arg(long, conflicts_with = "solo")]
     invite: bool,
     /// Show an item that turns, and again each time its file in data/items is saved
-    #[arg(long, value_name = "ITEM", conflicts_with_all = ["server", "solo", "sounds"])]
-    preview: Option<String>,
+    #[arg(long, value_name = "ITEM", num_args = 0..=1,
+        conflicts_with_all = ["server", "solo", "sounds"])]
+    preview: Option<Option<String>>,
+    /// Make a file for a new item first, and show it
+    #[arg(long, value_name = "ITEM", requires = "preview")]
+    new: Option<String>,
     /// Draw a fixed scene, or the item of --preview, to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
@@ -100,13 +104,32 @@ fn main() -> ExitCode {
         let error = Args::command().error(ErrorKind::MissingRequiredArgument, problem);
         error.exit();
     }
+    let item = match (&args.preview, &args.new) {
+        (Some(None), None) | (Some(Some(_)), Some(_)) => {
+            let problem = "write one item, such as `cargo preview lantern`, or \
+                           `cargo preview --new glow_stone` for a new one";
+            Args::command()
+                .error(ErrorKind::MissingRequiredArgument, problem)
+                .exit();
+        }
+        (preview, new) => new.clone().or(preview.clone().flatten()),
+    };
+    if let Some(id) = &args.new {
+        match preview::create(id, Path::new(preview::DATA)) {
+            Ok(done) => println!("{done}\n"),
+            Err(problem) => {
+                eprintln!("{problem}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let result = if let Some(folder) = &args.sounds {
         sound::save(folder)
-    } else if let (Some(path), Some(item)) = (&args.screenshot, &args.preview) {
+    } else if let (Some(path), Some(item)) = (&args.screenshot, &item) {
         screenshot::save_preview(path, item, &args.options)
     } else if let Some(path) = &args.screenshot {
         screenshot::save(path, &args.options)
-    } else if let Some(item) = args.preview {
+    } else if let Some(item) = item {
         preview::run(item)
     } else {
         play(args)

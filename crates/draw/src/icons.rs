@@ -1,6 +1,8 @@
 //! Pictures of items, drawn like the blocks in the world. An item that is not
 //! a block looks like small pieces of a block that gives it.
 
+use std::f32::consts::TAU;
+
 use game_core::catalog::{Catalog, Item, Look, Pattern};
 use glam::{I16Vec3, IVec3, Mat3, Vec2, Vec3};
 
@@ -89,6 +91,7 @@ pub fn draw_items(gpu: &Gpu, scene: &Scene, catalog: &Catalog) -> wgpu::TextureV
 pub struct Model {
     picture: Picture,
     materials: Vec<Material>,
+    zoom: f32,
 }
 
 impl Model {
@@ -99,7 +102,13 @@ impl Model {
             corner: [0; 2],
             meshes: meshes.pop().unwrap_or_default(),
         };
-        Self { picture, materials }
+        // Leaves stick out of their block. A little room is for the outline.
+        let zoom = ZOOM * (0.96 / reach(&picture.meshes)).min(1.0);
+        Self {
+            picture,
+            materials,
+            zoom,
+        }
     }
 
     /// Replaces everything in `target` with the item in the middle, turned to the left by an angle
@@ -121,6 +130,7 @@ impl Model {
         let view = PictureView {
             // Thinner than in small pictures.
             ink_width: 0.006,
+            zoom: self.zoom,
             around,
             ..view(size, turn)
         };
@@ -158,6 +168,23 @@ fn meshes_of(catalog: &Catalog, items: &[Item]) -> (Vec<Vec<Mesh>>, Vec<Material
         meshes.collect()
     });
     (meshes.collect(), materials)
+}
+
+/// How far the meshes reach from the middle of their picture while they turn around once. The
+/// border is at 1.
+fn reach(meshes: &[Mesh]) -> f32 {
+    let vertices = || meshes.iter().flat_map(|mesh| &mesh.vertices);
+    let reach = (0..32).flat_map(|step| {
+        let to_picture = view(SIZE, step as f32 / 32.0 * TAU)
+            .camera
+            .view_projection(1.0);
+        vertices().map(move |vertex| {
+            let position = I16Vec3::from(vertex.position).as_vec3() / Vertex::STEPS;
+            let place = to_picture.project_point3(ORIGIN.as_vec3() + position);
+            place.truncate().abs().max_element() * ZOOM
+        })
+    });
+    reach.fold(0.0, f32::max)
 }
 
 /// How to look at an item that is turned to the left. The camera and the sun go around it instead.
@@ -287,6 +314,16 @@ mod tests {
     use game_core::catalog::ITEMS;
 
     use super::*;
+
+    #[test]
+    fn items_fit_in_the_window_while_they_turn() {
+        let catalog = Catalog::parse(ITEMS).unwrap();
+        for item in catalog.items() {
+            let model = Model::new(&catalog, item);
+            let reach = reach(&model.picture.meshes) * model.zoom / ZOOM;
+            assert!(reach <= 0.97, "{} reaches to {reach}", item.id);
+        }
+    }
 
     #[test]
     fn every_item_has_a_picture_of_its_own() {
