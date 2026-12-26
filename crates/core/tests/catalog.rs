@@ -40,6 +40,13 @@ fn parse_recipes(recipes: &str) -> Result<Catalog, CatalogError> {
     Catalog::parse(&items(&[("mud", "raw = true"), ("brick", "")]), recipes)
 }
 
+/// Checks that the error names the item, the field and the rule.
+#[track_caller]
+fn assert_wrong(error: &CatalogError, item: &str, problem: &str) {
+    let expected = format!("invalid item \"{item}\": {problem}");
+    assert_eq!(error.to_string(), expected);
+}
+
 fn missing_ids<'a>(published: &'a str, catalog: &Catalog) -> Vec<&'a str> {
     published
         .lines()
@@ -191,22 +198,30 @@ fn looks_are_optional_and_so_are_their_parts() {
 #[test]
 fn rejects_looks_that_cannot_be_drawn() {
     let color = "\"#ffffff\"";
-    for look in [
-        format!("colors = [{color}, {color}, {color}, {color}]"),
-        "rounding = 0.41".to_owned(),
-        "rounding = -0.1".to_owned(),
-        "rounding = nan".to_owned(),
-        "tufts = inf".to_owned(),
-        format!("lumps = {{ count = 0, color = {color} }}"),
-        format!("lumps = {{ count = 9, color = {color} }}"),
-        format!("flowers = {{ chance = 1.1, colors = [{color}] }}"),
-        "autumn = { chance = 0.1, colors = [] }".to_owned(),
+    let rounding = "rounding must be from 0 to 0.4";
+    let count = "lumps.count must be from 1 to 8";
+    for (look, problem) in [
+        (
+            &*format!("colors = [{color}, {color}, {color}, {color}]"),
+            "colors must be at most 3",
+        ),
+        ("rounding = 0.41", rounding),
+        ("rounding = -0.1", rounding),
+        ("rounding = nan", rounding),
+        ("tufts = inf", "tufts must be from 0 to 1"),
+        (&format!("lumps = {{ count = 0, color = {color} }}"), count),
+        (&format!("lumps = {{ count = 9, color = {color} }}"), count),
+        (
+            &format!("flowers = {{ chance = 1.1, colors = [{color}] }}"),
+            "flowers must have a chance from 0 to 1",
+        ),
+        (
+            "autumn = { chance = 0.1, colors = [] }",
+            "autumn must have 1 to 3 colors",
+        ),
     ] {
         let error = parse_look(&format!(", look = {{ {look} }}")).unwrap_err();
-        assert!(
-            matches!(&error, CatalogError::Look { item, .. } if item == "mud"),
-            "{look}: {error}"
-        );
+        assert_wrong(&error, "mud", &format!("block.look.{problem}"));
     }
     for look in [
         "pattern = \"shiny\"",
@@ -253,20 +268,14 @@ fn parses_digging_and_tools() {
 #[test]
 fn rejects_impossible_digging_and_tools() {
     let parse = |extra: &str| Catalog::parse(&items(&[("mud", extra)]), NO_RECIPES).unwrap_err();
-    let parse_dig = |dig| parse(&format!("block = {{ solid = true, dig = {{ {dig} }} }}"));
-    for dig in [
-        "seconds = 0.0",
-        "seconds = -1.0",
-        "seconds = 600.1",
-        "seconds = nan",
-        "seconds = 1.0, gives = { sand = 1 }",
-    ] {
-        let error = parse_dig(dig);
-        assert!(
-            matches!(&error, CatalogError::Dig { item, .. } if item == "mud"),
-            "{dig}: {error}"
-        );
+    let parse_dig = |dig: &str| parse(&format!("block = {{ solid = true, dig = {{ {dig} }} }}"));
+    for seconds in ["0.0", "-1.0", "600.1", "nan"] {
+        let error = parse_dig(&format!("seconds = {seconds}"));
+        let problem = "block.dig.seconds must be above 0 and at most 600";
+        assert_wrong(&error, "mud", problem);
     }
+    let error = parse_dig("seconds = 1.0, gives = { sand = 1 }");
+    assert_wrong(&error, "mud", "block.dig.gives has an unknown item");
     for dig in [
         "gives = { mud = 1 }",
         "seconds = 1.0, gives = { mud = 0 }",
@@ -278,10 +287,7 @@ fn rejects_impossible_digging_and_tools() {
     }
     for speed in ["0.9", "100.1", "nan", "-inf"] {
         let error = parse(&format!("tool = {{ speed = {speed} }}"));
-        assert!(
-            matches!(&error, CatalogError::Tool { item } if item == "mud"),
-            "{speed}: {error}"
-        );
+        assert_wrong(&error, "mud", "tool.speed must be from 1 to 100");
     }
 }
 
@@ -294,16 +300,11 @@ fn storages_are_blocks_with_a_limit() {
         let storage = catalog.item("box").unwrap().storage.as_ref();
         assert_eq!(storage.unwrap().limit, limit);
     }
-    for wrong in [
-        "storage = { limit = 5 }".to_owned(),
-        format!("{block}storage = {{ limit = 0 }}"),
-        format!("{block}storage = {{ limit = 1000001 }}"),
-    ] {
-        let error = parse(&wrong).unwrap_err();
-        assert!(
-            matches!(&error, CatalogError::Storage { item, .. } if item == "box"),
-            "{wrong}: {error}"
-        );
+    let error = parse("storage = { limit = 5 }").unwrap_err();
+    assert_wrong(&error, "box", "storage must be a block");
+    for limit in [0, 1_000_001] {
+        let error = parse(&format!("{block}storage = {{ limit = {limit} }}")).unwrap_err();
+        assert_wrong(&error, "box", "storage.limit must be from 1 to 1000000");
     }
     for wrong in ["{}", "{ limit = -1 }", "{ limit = 5, size = 1 }"] {
         let error = parse(&format!("{block}storage = {wrong}")).unwrap_err();
@@ -320,19 +321,22 @@ fn doors_are_solid_blocks_and_ladders_are_not() {
     assert!(door.item("box").unwrap().door);
     let ladder = parse(&format!("{free}ladder = true")).unwrap();
     assert!(ladder.item("box").unwrap().ladder);
-    for wrong in [
-        "door = true".to_owned(),
-        "ladder = true".to_owned(),
-        format!("{free}door = true"),
-        format!("{solid}ladder = true"),
-        format!("{solid}door = true\nladder = true"),
-        format!("{solid}door = true\nstorage = {{ limit = 5 }}"),
+    let no_door = "door must be a solid block";
+    let no_ladder = "ladder must be a block that is not solid";
+    for (block, behavior, problem) in [
+        ("", "door = true", no_door),
+        ("", "ladder = true", no_ladder),
+        (free, "door = true", no_door),
+        (solid, "ladder = true", no_ladder),
+        (solid, "door = true\nladder = true", no_ladder),
+        (
+            solid,
+            "door = true\nstorage = { limit = 5 }",
+            "door cannot be a storage",
+        ),
     ] {
-        let error = parse(&wrong).unwrap_err();
-        assert!(
-            matches!(&error, CatalogError::DoorOrLadder { item, .. } if item == "box"),
-            "{wrong}: {error}"
-        );
+        let error = parse(&format!("{block}{behavior}")).unwrap_err();
+        assert_wrong(&error, "box", problem);
     }
 }
 
@@ -347,22 +351,24 @@ fn only_solid_cubes_form_slopes() {
     let block = catalog.item("box").unwrap().block.as_ref().unwrap();
     assert_eq!(block.slopes.as_ref().unwrap().thickness, 0.5);
     assert!(parse("solid = true, look = { pattern = \"brick\" }", good).is_ok());
-    let mut wrong = vec![("solid = false".to_owned(), good.to_owned())];
+    let check = |block: &str, slopes: &str, problem: &str| {
+        let error = parse(block, slopes).unwrap_err();
+        assert_wrong(&error, "box", &format!("block.slopes{problem}"));
+    };
+    check("solid = false", good, " must be on a solid block");
     for pattern in ["leaves", "plant", "glass", "door", "ladder"] {
         let look = format!("solid = true, look = {{ pattern = \"{pattern}\" }}");
-        wrong.push((look, good.to_owned()));
-        let inside = format!("thickness = 0.5, inside = {{ pattern = \"{pattern}\" }}");
-        wrong.push(("solid = true".to_owned(), inside));
+        check(&look, good, " must be on a block that looks like a cube");
+        let inside = good.replace("planks", pattern);
+        let problem = ".inside.pattern must look like a cube";
+        check("solid = true", &inside, problem);
     }
+    let inside = good.replace("pattern = \"planks\"", "rounding = 0.5");
+    let problem = ".inside.rounding must be from 0 to 0.4";
+    check("solid = true", &inside, problem);
     for thickness in ["0.0", "1.1", "nan"] {
-        wrong.push(("solid = true".to_owned(), good.replace("0.5", thickness)));
-    }
-    for (block, slopes) in wrong {
-        let error = parse(&block, &slopes).unwrap_err();
-        assert!(
-            matches!(&error, CatalogError::Slope { item } if item == "box"),
-            "{block} {slopes}: {error}"
-        );
+        let slopes = good.replace("0.5", thickness);
+        check("solid = true", &slopes, ".thickness must be from 0.1 to 1");
     }
 }
 
@@ -453,7 +459,7 @@ fn light_reaches_1_to_15_blocks() {
     }
     for light in [0, 16, 255] {
         let error = parse(light).unwrap_err();
-        assert!(matches!(error, CatalogError::Light { item } if item == "lamp"));
+        assert_wrong(&error, "lamp", "light must be from 1 to 15");
     }
 }
 
