@@ -206,8 +206,10 @@ Catalog changes take effect when the server restarts.
   up to 9 columns away: one more than the client draws, because it needs the neighbors.
   They are dropped beyond 11. Players see each other within the same 9 columns.
 - The client sends one numbered input per step. The server runs only as many as real time
-  allows, saving up to 10 steps for a network hiccup. After that a player without inputs
-  still falls. Inputs beyond a short queue are skipped, oldest first.
+  allows, saving up to 10 steps for a network hiccup. While these are all saved, a player
+  without inputs still falls. They usually are, so a gap of two steps in the inputs is enough to
+  move someone who is in the air, by up to 1.3 blocks when measured. Inputs beyond a short queue
+  are skipped, oldest first.
 - Each player has a short queue of outgoing messages. While it is full, position updates are
   skipped, and chunks, drops, changed blocks, inventories and player lists wait until there is
   room.
@@ -314,6 +316,12 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 - Position updates name the last input they include and hold the player's own exact state,
   so that the client can predict its movement. Everything that this input changed was sent before,
   so a client knows by then whether an action worked.
+- When someone changes a block right where a player walks, the client hears of it later than the
+  server applies it, and has moved on without it. This cannot be avoided, so the server's next
+  positions move the player once: in the test by up to 1.4 blocks with a round trip of 100 ms and
+  2.1 with 300 ms, and further over a deep hole. The view does not jump but gets there within
+  0.1 s. Only a correction of more than 4 blocks jumps. The test is in
+  `crates/client/src/prediction/tests/busy_builder.rs`.
 - An inventory is always sent as a whole, after each change.
 - An input can dig, place, craft, turn a door, or open, use or close a storage. `TurnDoor` says
   whether the door should be open afterwards, so that two players who press at the same time

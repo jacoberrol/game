@@ -165,6 +165,8 @@ mod tests {
     use super::*;
     use crate::world::tests::MOVEMENT;
 
+    mod busy_builder;
+
     impl Prediction {
         /// How many inputs the server has not handled yet, as far as is known here.
         pub fn waiting(&self) -> usize {
