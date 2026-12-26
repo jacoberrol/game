@@ -402,7 +402,9 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// This is a file of its own, because SQLite has its own locks on the others, and other programs
 /// may read the world while the server runs.
 fn lock(path: &Path) -> Result<File, Error> {
-    let file = (OpenOptions::new().append(true).create(true)).open(with_suffix(path, ".lock"))?;
+    // Windows cannot lock a file that is open for appending only.
+    let mut options = OpenOptions::new();
+    let file = (options.read(true).append(true).create(true)).open(with_suffix(path, ".lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err("another server or solo game is using it".into()),

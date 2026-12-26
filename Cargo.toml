@@ -15,6 +15,7 @@ game-draw = { path = "crates/draw" }
 game-proto = { path = "crates/proto" }
 game-server = { path = "crates/server" }
 glam = "0.34.4"
+naga = "30.0.2"
 png = "0.18.1"
 prost = "0.14.6"
 rcgen = "0.14.12"

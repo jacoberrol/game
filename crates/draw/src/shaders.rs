@@ -106,7 +106,7 @@ impl Source {
     ///
     /// For a value of the wrong type that is assigned to a whole variable, it is the line where the
     /// value comes from, because `naga` does not say where the assignment is.
-    pub fn check(&self) -> Result<naga::Module, String> {
+    pub fn check(&self) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
         let text = &self.text;
         let module = naga::front::wgsl::parse_str(text)
             .map_err(|error| self.explain(error.location(text), error.emit_to_string(text)))?;
@@ -114,7 +114,7 @@ impl Source {
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         );
-        validator.validate(&module).map_err(|error| {
+        let info = validator.validate(&module).map_err(|error| {
             // The function and the values that are used come before the mistake itself.
             let places = error.spans().map(|(span, _)| span.location(text));
             self.explain(
@@ -122,7 +122,7 @@ impl Source {
                 error.emit_to_string(text),
             )
         })?;
-        Ok(module)
+        Ok((module, info))
     }
 
     fn explain(&self, at: Option<naga::SourceLocation>, error: String) -> String {
