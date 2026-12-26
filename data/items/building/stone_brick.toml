@@ -3,9 +3,9 @@ material = "stone"
 block.dig = { seconds = 1.0 }
 
 [block.look]
-pattern = "brick"
 colors = ["mushroom", "mushroom_light", "mushroom_dark"]
 rounding = 0.04
+layers.bricks = { kind = "bricks", color = 2 }
 
 [[recipe]]
 count = 4

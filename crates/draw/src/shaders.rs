@@ -32,11 +32,7 @@ list! {
     Log "log",
     Leaves "leaves",
     Plant "plant",
-    Brick "brick",
     Glass "glass",
-    Tiles "tiles",
-    Cloth "cloth",
-    Plates "plates",
     Lamp "lamp",
     Chest "chest",
     Door "door",
@@ -48,8 +44,13 @@ list! {
     LAYERS, LayerKind in "layers":
     Patches "patches",
     Cracks "cracks",
-    Stones "stones",
+    Pebbles "pebbles",
     Boards "boards",
+    Bricks "bricks",
+    Tiles "tiles",
+    Stripes "stripes",
+    Stitches "stitches",
+    Plates "plates",
 }
 
 /// The name of a file and what is in it.

@@ -7,7 +7,7 @@ fn boards_layer(layer: Layer, place: Place, below: Paint) -> Paint {
 
     var paint = below;
     paint.seam_ink = 0.75;
-    paint.wash = vec2f(0.7, 2.0);
+    paint.wash = vec3f(0.7, 2.0, 0.0);
     let board = piece(q, vec2f(2.0, 1.0 / 3.0), pixel);
     let tint = 1.0 + 0.10 * (hash3(place.block) - 0.5);
     paint.color = mix(paint.color, layer.color, board.y) * tint;

@@ -1,25 +1,20 @@
-// `a`, `b`: two colors of tiles. `c`: a few of them.
+// Rows of round tiles, each with more or less of the color. A few are darker.
 
-fn tiles(place: Place) -> Paint {
-    let a = place.a;
-    let b = place.b;
-    let c = place.c;
-    let side = place.side;
-    let p = place.p;
+fn tiles_layer(layer: Layer, place: Place, below: Paint) -> Paint {
     let q = place.q;
+    let open = place.open;
     let pixel = place.pixel;
     let near = place.near;
 
-    var paint = painted(a);
+    var paint = below;
     paint.seam_ink = 0.3;
     var at = q;
     var tint = 1.0 + 0.10 * (hash3(place.block) - 0.5);
-    let open = place.open;
     if place.is_slope {
         // One plane, where the blocks hardly show.
         tint = 1.0;
         paint.seam_ink = 0.1;
-    } else if side == UP {
+    } else if place.side == UP {
         // Tiles on top point to the edge where the roof goes down.
         if open.w > 0.0 {
             at = vec2f(q.y, -q.x);
@@ -32,14 +27,15 @@ fn tiles(place: Place) -> Paint {
         }
     }
     let tile = scale(at, vec2f(1.0 / 3.0, 1.0 / 3.0), pixel);
-    paint.color = mix(a, b, smoothstep(0.25, 0.75, tile.y)) * tint;
-    paint.color = mix(paint.color, c, step(0.84, tile.y) * 0.55);
-    paint.color *= 1.0 + 1.2 * wash(p * 1.6 + tile.y * 9.0, pixel * 1.6);
+    paint.wash = vec3f(1.6, 1.6, tile.y * 9.0);
+    paint.color = mix(paint.color, layer.color, smoothstep(0.25, 0.75, tile.y)) * tint;
+    paint.color = mix(paint.color, below.color * 0.61, step(0.84, tile.y) * 0.55);
     // Shade from the row above, and light at the round end.
     paint.color *= 1.0 - 0.26 * smoothstep(0.17, 0.30, tile.z) * near;
-    paint.color = mix(paint.color, b * 1.12, smoothstep(0.075, 0.03, tile.x) * 0.45 * near);
-    paint.ink = smoothstep(0.019 + pixel, 0.011, tile.x)
-        * mix(0.6, 0.95, smoothstep(0.25, 0.4, noise(p * 1.9)));
+    paint.color = mix(paint.color, layer.color * 1.12, smoothstep(0.075, 0.03, tile.x) * 0.45 * near);
+    let edges = smoothstep(0.019 + pixel, 0.011, tile.x)
+        * mix(0.6, 0.95, smoothstep(0.25, 0.4, noise(place.p * 1.9)));
+    paint.ink = max(paint.ink, edges);
     return paint;
 }
 

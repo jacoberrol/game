@@ -211,17 +211,9 @@ pub enum Pattern {
     Leaves,
     /// A small plant: two colors of leaves, and the heads.
     Plant,
-    /// Two colors of bricks, and a third for a few of them.
-    Brick,
     /// A frame with holes to see through: the glare and the frame. The third color is not
     /// used.
     Glass,
-    /// Rows of round tiles in two colors, and a third for a few of them.
-    Tiles,
-    /// Stripes in two colors, and the stitches along the outer edges.
-    Cloth,
-    /// A smooth metal plate with rivets: the plate, its sheen and rivets, and its dark parts.
-    Plates,
     /// A frame around panes that shine: the frame, the light, and the light at the edges.
     Lamp,
     /// Two colors of boards with a lid, and the lock on the side it faces.
@@ -733,12 +725,21 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
         }
         "unknown variant"
             if expected.contains("`plain`")
-                && ["rock", "dirt", "planks"].contains(&found.trim_matches(['"', '\''])) =>
+                && [
+                    "rock", "dirt", "planks", "brick", "tiles", "cloth", "plates",
+                ]
+                .contains(&found.trim_matches(['"', '\''])) =>
         {
             format!(
                 "{found} is not a pattern any more. This look is made of layers now. Read about them \
                  below \"Layers\" in docs/new-item.md"
             )
+        }
+        // Only the kind of a layer.
+        "unknown variant"
+            if expected.contains("`pebbles`") && found.trim_matches(['"', '\'']) == "stones" =>
+        {
+            format!("{found} is called \"pebbles\" now. Write kind = \"pebbles\"")
         }
         "unknown variant" => format!("{found} is not known. Choose one of: {}", names()),
         "missing field" => {

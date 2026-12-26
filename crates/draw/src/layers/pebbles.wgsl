@@ -1,6 +1,6 @@
 // Small round stones.
 
-fn stones_layer(layer: Layer, place: Place, below: Paint) -> Paint {
+fn pebbles_layer(layer: Layer, place: Place, below: Paint) -> Paint {
     let p = place.p;
     let pixel = place.pixel;
 

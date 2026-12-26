@@ -230,7 +230,7 @@ mod tests {
         let eyes = Vec3::new(16.5, 1.7, 5.5);
         let behind_wall = Vec3::new(16.5, 0.0, 15.5);
         for (pattern, hides) in [
-            (Pattern::Brick, true),
+            (Pattern::Log, true),
             (Pattern::Leaves, true),
             (Pattern::Glass, false),
             (Pattern::Plant, false),
@@ -239,7 +239,7 @@ mod tests {
             assert_eq!(is_shown(&terrain, eyes, behind_wall), !hides, "{pattern:?}");
         }
 
-        let terrain = wall_of(Pattern::Brick);
+        let terrain = wall_of(Pattern::Log);
         assert!(is_shown(&terrain, eyes, Vec3::new(16.5, 0.0, 8.5)));
         // Over the wall.
         assert!(is_shown(&terrain, eyes.with_y(6.0), behind_wall));
