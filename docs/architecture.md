@@ -29,7 +29,7 @@ crates/server/       simulation loop, network, SQLite
 crates/draw/         blocks, light, sky, plants, people and pictures of items, with their shaders
 crates/client/       window, input, session, UI, sound
 crates/bot/          headless client for tests and load
-docs/                these documents
+docs/                these documents, and a guide to make an item for people who do not program
 ```
 
 - Rules that more than one crate needs go in `core`.
@@ -121,7 +121,17 @@ inputs = { ore = 1, coal = 1 }
 - **CI checks the catalog:** every reference exists, no published ID has disappeared, and no
   recipe creates free coin through NPC trades.
 
-Catalog changes take effect when the server restarts.
+Catalog changes take effect when the server restarts. To see an item while changing its file, use
+`cargo preview lantern`, as [Make your own block](new-item.md) shows:
+
+- The window (`crates/client/src/preview.rs`) reads `data/` of the checkout four times a second and
+  makes the item again if a file has changed. `game-draw` draws it with the code for the pictures in
+  the menu, so an item that is not a block looks like it does there.
+- After a mistake, the last good picture stays. A mistake in another file matters only if the item
+  needs that file.
+- It shows neither slopes nor the light that falls on other things.
+- `cargo preview lantern --screenshot lantern.png` draws the window to a file.
+- A test in the same file follows the guide from an empty file to the end. Change both together.
 
 ## Building and inventories
 

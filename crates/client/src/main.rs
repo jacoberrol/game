@@ -2,6 +2,7 @@
 
 mod audio;
 mod bar;
+mod canvas;
 mod hud;
 mod icons;
 mod inventory;
@@ -15,6 +16,7 @@ mod overlay;
 mod page;
 mod players;
 mod prediction;
+mod preview;
 mod screenshot;
 mod server_clock;
 mod session;
@@ -78,7 +80,10 @@ struct Args {
     /// Ask for an invite code, which gives you a login on the server with --name. Only needed once
     #[arg(long, conflicts_with = "solo")]
     invite: bool,
-    /// Draw a fixed scene to a PNG file and exit, without opening a window
+    /// Show an item that turns, and again each time its file in data/items is saved
+    #[arg(long, value_name = "ITEM", conflicts_with_all = ["server", "solo", "sounds"])]
+    preview: Option<String>,
+    /// Draw a fixed scene, or the item of --preview, to a PNG file and exit, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
     /// Save the sound effects as WAV files in a folder and exit, without opening a window
@@ -97,8 +102,12 @@ fn main() -> ExitCode {
     }
     let result = if let Some(folder) = &args.sounds {
         sound::save(folder)
+    } else if let (Some(path), Some(item)) = (&args.screenshot, &args.preview) {
+        screenshot::save_preview(path, item, &args.options)
     } else if let Some(path) = &args.screenshot {
         screenshot::save(path, &args.options)
+    } else if let Some(item) = args.preview {
+        preview::run(item)
     } else {
         play(args)
     };

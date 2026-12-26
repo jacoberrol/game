@@ -31,6 +31,7 @@ use crate::menu::Menu;
 use crate::notices::{Notices, Refusal};
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Page};
+use crate::preview::{self, Preview};
 use crate::storage::StoragePage;
 use crate::world::World;
 
@@ -55,6 +56,7 @@ const SIZE: wgpu::Extent3d = wgpu::Extent3d {
     height: 1080,
     depth_or_array_layers: 1,
 };
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const BYTES_PER_ROW: u32 = SIZE.width * 4;
 // Otherwise rows need padding when copied out of the texture.
 const _: () = assert!(BYTES_PER_ROW.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
@@ -285,6 +287,31 @@ pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Draws what the window of an item's preview shows at first.
+pub fn save_preview(path: &Path, item: &str, options: &Options) -> Result<(), Box<dyn Error>> {
+    let gpu = open_gpu()?;
+    let paper = Paper::new(&gpu);
+    let scene = Scene::new(&gpu, FORMAT);
+    let mut overlay = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
+    let mut preview = Preview::new(item.to_owned(), Path::new(preview::DATA));
+    let context = egui::Context::default();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    // How large the message is, is only known after drawing once.
+    for _ in 0..2 {
+        preview.draw(
+            &gpu,
+            &scene,
+            &context,
+            &mut overlay,
+            &mut encoder,
+            &paper.target,
+            overlay_input(options.scale, Vec::new()),
+            0.0,
+        );
+    }
+    write(path, &paper.finish(&gpu, encoder)?)
+}
+
 /// `picture.png` becomes `picture-07.png`.
 fn numbered(path: &Path, number: u32) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_owned();
@@ -301,11 +328,86 @@ fn write(path: &Path, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("cannot write {}: {error}", path.display()).into())
 }
 
+fn open_gpu() -> Result<Gpu, Box<dyn Error>> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    Gpu::open(&instance, None)
+}
+
+/// What the overlay gets instead of input from a window, with this many pixels for each point.
+fn overlay_input(scale: f32, events: Vec<egui::Event>) -> egui::RawInput {
+    let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32) / scale;
+    let mut input = egui::RawInput {
+        events,
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+        ..Default::default()
+    };
+    let viewport = input.viewports.entry(input.viewport_id).or_default();
+    viewport.native_pixels_per_point = Some(scale);
+    input
+}
+
+/// What a picture is drawn on.
+struct Paper {
+    target: wgpu::Texture,
+    pixels: wgpu::Buffer,
+}
+
+impl Paper {
+    fn new(gpu: &Gpu) -> Self {
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screenshot"),
+            size: SIZE,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let pixels = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot pixels"),
+            size: u64::from(BYTES_PER_ROW * SIZE.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self { target, pixels }
+    }
+
+    /// Runs what `encoder` has drawn and returns the pixels as sRGB with alpha.
+    fn finish(
+        &self,
+        gpu: &Gpu,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let pixels = &self.pixels;
+        encoder.copy_texture_to_buffer(
+            self.target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: pixels,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(BYTES_PER_ROW),
+                    rows_per_image: None,
+                },
+            },
+            SIZE,
+        );
+        gpu.queue.submit([encoder.finish()]);
+
+        // If mapping fails, so does `get_mapped_range`.
+        pixels.map_async(wgpu::MapMode::Read, .., |_| {});
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let image = pixels.get_mapped_range(..)?.to_vec();
+        pixels.unmap();
+        Ok(image)
+    }
+}
+
 /// Everything that is needed to draw a picture.
 struct Studio {
     gpu: Gpu,
-    target: wgpu::Texture,
-    pixels: wgpu::Buffer,
+    paper: Paper,
     terrain: Terrain,
     scene: Scene,
     context: egui::Context,
@@ -325,26 +427,7 @@ struct Studio {
 
 impl Studio {
     fn new(options: &Options) -> Result<Self, Box<dyn Error>> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let gpu = Gpu::open(&instance, None)?;
-        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("screenshot"),
-            size: SIZE,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let pixels = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("screenshot pixels"),
-            size: u64::from(BYTES_PER_ROW * SIZE.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
+        let gpu = open_gpu()?;
         let items = with_more_items(options.recipes);
         let catalog = Catalog::parse(&items)?;
         let mut numbers = ItemNumbers::default();
@@ -439,10 +522,9 @@ impl Studio {
             time: options.time,
             ..clock::Settings::parse(CLOCK)?.test_clock(options.date, None, None)
         };
-        let mut scene = Scene::new(&gpu, target.format());
+        let mut scene = Scene::new(&gpu, FORMAT);
         scene.start_world(&gpu, &world.materials);
-        let mut overlay =
-            egui_wgpu::Renderer::new(&gpu.device, target.format(), Default::default());
+        let mut overlay = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
         let (mut hud, mut page) = (None, None);
         if let Some(progress) = options.building {
             let settings = building::Settings::parse(BUILDING)?;
@@ -502,9 +584,8 @@ impl Studio {
             page,
             events: Vec::new(),
             scale: options.scale,
+            paper: Paper::new(&gpu),
             gpu,
-            target,
-            pixels,
             terrain,
             camera,
             clock,
@@ -562,8 +643,7 @@ impl Studio {
     fn draw(&mut self) -> Result<Vec<u8>, Box<dyn Error>> {
         let Self {
             gpu,
-            target,
-            pixels,
+            paper,
             terrain,
             scene,
             camera,
@@ -587,26 +667,19 @@ impl Studio {
         scene.draw(
             gpu,
             &mut encoder,
-            target,
+            &paper.target,
             camera,
             &Daylight::at(&self.clock),
             players,
         );
-        let screen = egui::vec2(SIZE.width as f32, SIZE.height as f32) / self.scale;
-        let mut input = egui::RawInput {
-            events: std::mem::take(&mut self.events),
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
-            ..Default::default()
-        };
-        let viewport = input.viewports.entry(input.viewport_id).or_default();
-        viewport.native_pixels_per_point = Some(self.scale);
+        let events = std::mem::take(&mut self.events);
         overlay::draw(
             &self.context,
             &mut self.overlay,
             gpu,
             &mut encoder,
-            target,
-            input,
+            &paper.target,
+            overlay_input(self.scale, events),
             &mut Contents {
                 camera,
                 status: Vec::new(),
@@ -616,26 +689,7 @@ impl Studio {
                 page: self.page.as_mut(),
             },
         );
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: pixels,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(BYTES_PER_ROW),
-                    rows_per_image: None,
-                },
-            },
-            SIZE,
-        );
-        gpu.queue.submit([encoder.finish()]);
-
-        // If mapping fails, so does `get_mapped_range`.
-        pixels.map_async(wgpu::MapMode::Read, .., |_| {});
-        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
-        let image = pixels.get_mapped_range(..)?.to_vec();
-        pixels.unmap();
-        Ok(image)
+        paper.finish(gpu, encoder)
     }
 }
 

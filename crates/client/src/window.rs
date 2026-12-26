@@ -3,16 +3,15 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use game_core::movement::{Flight, Input};
 use game_core::position::BlockPos;
-use game_draw::{Camera, Daylight, Gpu, Highlight, Scene};
+use game_draw::{Camera, Daylight, Highlight, Scene};
 use game_proto::TurnDoor;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::LogicalSize;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -22,6 +21,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::audio::Audio;
 use crate::bar::{Bar, BarFile};
+use crate::canvas::{self, Canvas, Frame};
 use crate::hud::Hud;
 use crate::icons::Icons;
 use crate::noise::Noise;
@@ -47,9 +47,7 @@ pub fn run(
     bar: Option<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
-        Box::new(event_loop.owned_display_handle()),
-    ));
+    let instance = canvas::instance(&event_loop);
     let mut app = App {
         instance,
         session: Some(session),
@@ -113,14 +111,16 @@ impl ApplicationHandler for App {
         let Some(game) = &mut self.game else {
             return;
         };
-        let response = game.egui_input.on_window_event(&game.window, &event);
+        let response = game
+            .canvas
+            .egui_input
+            .on_window_event(&game.canvas.window, &event);
         // While the game has the mouse, there is no pointer that could be over the overlay.
         let for_overlay = response.consumed && !game.controls.captured;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                game.resize(size);
-                game.window.request_redraw();
+                game.canvas.resize(size);
             }
             WindowEvent::Focused(false) => game.release_mouse(),
             WindowEvent::MouseInput { state, button, .. } => {
@@ -133,7 +133,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if game.controls.captured => {
-                let scale = game.window.scale_factor();
+                let scale = game.canvas.window.scale_factor();
                 if game.bar.go_on(game.controls.wheel(delta, scale)) {
                     game.hear(vec![Noise::own(Sound::Choose)]);
                 }
@@ -141,7 +141,7 @@ impl ApplicationHandler for App {
             // Repeats of a held key would press it again after the keys were forgotten.
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
-                    let context = game.egui_input.egui_ctx();
+                    let context = game.canvas.egui_input.egui_ctx();
                     let open = game.page.as_ref().map(|page| page.keys(context));
                     let pressed = event.state.is_pressed();
                     match use_of(key, pressed, open, game.controls.captured) {
@@ -168,9 +168,9 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => match game.draw(&self.instance) {
+            WindowEvent::RedrawRequested => match game.draw() {
                 // Presenting waits for the display, so this does not run too fast.
-                Ok(true) => game.window.request_redraw(),
+                Ok(true) => game.canvas.window.request_redraw(),
                 Ok(false) => game.draw_at = Some(Instant::now() + RETRY_DELAY),
                 Err(error) => self.fail(event_loop, error),
             },
@@ -188,14 +188,9 @@ impl ApplicationHandler for App {
 }
 
 struct GameWindow {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
-    gpu: Gpu,
+    canvas: Canvas,
     scene: Scene,
     session: Session,
-    egui_input: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
     camera: Camera,
     controls: Controls,
     solo: bool,
@@ -223,45 +218,13 @@ impl GameWindow {
         let attributes = Window::default_attributes()
             .with_title("Game")
             .with_inner_size(LogicalSize::new(1280, 720));
-        let window = Arc::new(event_loop.create_window(attributes)?);
-        let surface = instance.create_surface(window.clone())?;
-        let gpu = Gpu::open(instance, Some(&surface))?;
-
-        let size = window.inner_size();
-        let mut surface_config = surface
-            .get_default_config(&gpu.adapter, size.width, size.height)
-            .ok_or("the graphics device cannot draw to the window")?;
-        surface_config.present_mode = wgpu::PresentMode::AutoVsync;
-        surface_config.format = surface
-            .get_capabilities(&gpu.adapter)
-            .formats
-            .into_iter()
-            .find(wgpu::TextureFormat::is_srgb)
-            .ok_or("the window does not support sRGB colors")?;
-
-        let egui_input = egui_winit::State::new(
-            egui::Context::default(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            Some(gpu.device.limits().max_texture_dimension_2d as usize),
-        );
+        let canvas = Canvas::open(instance, event_loop, attributes)?;
         let (bar_file, bar) = BarFile::open(bar);
-        let mut game = Self {
+        Ok(Self {
             // Empty until the server sends the world.
-            scene: Scene::new(&gpu, surface_config.format),
+            scene: Scene::new(&canvas.gpu, canvas.format()),
             session,
-            egui_renderer: egui_wgpu::Renderer::new(
-                &gpu.device,
-                surface_config.format,
-                Default::default(),
-            ),
-            window,
-            surface,
-            surface_config,
-            gpu,
-            egui_input,
+            canvas,
             camera: Camera::new(Vec3::ZERO, 0.0, 0.0),
             controls: Controls::default(),
             solo,
@@ -273,39 +236,19 @@ impl GameWindow {
             icons: None,
             draw_at: None,
             frame_rate: FrameRate::new(Instant::now()),
-        };
-        game.resize(size);
-        game.window.request_redraw();
-        Ok(game)
-    }
-
-    fn resize(&mut self, size: PhysicalSize<u32>) {
-        self.surface_config.width = size.width;
-        self.surface_config.height = size.height;
-        self.configure_surface();
-    }
-
-    fn is_empty(&self) -> bool {
-        self.surface_config.width == 0 || self.surface_config.height == 0
-    }
-
-    fn configure_surface(&self) {
-        // A minimized window can have no size, which is not a valid surface.
-        if !self.is_empty() {
-            self.surface
-                .configure(&self.gpu.device, &self.surface_config);
-        }
+        })
     }
 
     fn capture_mouse(&mut self) {
         // Each platform supports only one of these.
         let grabbed = self
+            .canvas
             .window
             .set_cursor_grab(CursorGrabMode::Locked)
-            .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+            .or_else(|_| self.canvas.window.set_cursor_grab(CursorGrabMode::Confined));
         match grabbed {
             Ok(()) => {
-                self.window.set_cursor_visible(false);
+                self.canvas.window.set_cursor_visible(false);
                 self.controls.captured = true;
             }
             Err(error) => eprintln!("cannot capture the mouse: {error}"),
@@ -320,10 +263,10 @@ impl GameWindow {
     }
 
     fn show_cursor(&self) {
-        if let Err(error) = self.window.set_cursor_grab(CursorGrabMode::None) {
+        if let Err(error) = self.canvas.window.set_cursor_grab(CursorGrabMode::None) {
             eprintln!("cannot release the mouse: {error}");
         }
-        self.window.set_cursor_visible(true);
+        self.canvas.window.set_cursor_visible(true);
     }
 
     /// Opens the page of a key, unless the key is for the door or the storage that the player looks
@@ -350,10 +293,10 @@ impl GameWindow {
     /// Takes in news from the server and moves the player. Returns when to do so again.
     fn advance(&mut self, now: Instant) -> Instant {
         if let Some(materials) = self.session.receive() {
-            self.scene.start_world(&self.gpu, &materials);
+            self.scene.start_world(&self.canvas.gpu, &materials);
             if let Some(game) = self.session.game_mut() {
-                let renderer = &mut self.egui_renderer;
-                let icons = Icons::new(&self.gpu, &self.scene, renderer, &game.catalog);
+                let renderer = &mut self.canvas.egui_renderer;
+                let icons = Icons::new(&self.canvas.gpu, &self.scene, renderer, &game.catalog);
                 if let Some(old) = self.icons.replace(icons) {
                     renderer.free_texture(&old.texture);
                 }
@@ -380,7 +323,7 @@ impl GameWindow {
             Change::Nothing => {}
             Change::Opened => self.show_cursor(),
             // The player can be in another window, which must keep the mouse.
-            Change::Closed if self.window.has_focus() => self.capture_mouse(),
+            Change::Closed if self.canvas.window.has_focus() => self.capture_mouse(),
             Change::Closed => {}
         }
         if let Some(look) = self.session.take_first_look() {
@@ -396,7 +339,7 @@ impl GameWindow {
         }
         if self.draw_at.is_some_and(|at| at <= now) {
             self.draw_at = None;
-            self.window.request_redraw();
+            self.canvas.window.request_redraw();
         }
         self.session.next_tick()
     }
@@ -407,26 +350,12 @@ impl GameWindow {
 
     /// Draws a frame. Returns false if the window cannot be drawn now, and true if the next
     /// frame should follow at once.
-    fn draw(&mut self, instance: &wgpu::Instance) -> Result<bool, Box<dyn Error>> {
+    fn draw(&mut self) -> Result<bool, Box<dyn Error>> {
         let now = Instant::now();
-        if self.is_empty() {
-            return Ok(false);
-        }
-        use wgpu::CurrentSurfaceTexture::*;
-        let (frame, outdated) = match self.surface.get_current_texture() {
-            Success(frame) => (frame, false),
-            Suboptimal(frame) => (frame, true),
-            Timeout | Occluded => return Ok(false),
-            Outdated => {
-                self.configure_surface();
-                return Ok(true);
-            }
-            Lost => {
-                self.surface = instance.create_surface(self.window.clone())?;
-                self.configure_surface();
-                return Ok(true);
-            }
-            Validation => return Err("the window surface is not valid".into()),
+        let (frame, outdated) = match self.canvas.frame()? {
+            Frame::Ready { frame, outdated } => (frame, outdated),
+            Frame::Again => return Ok(true),
+            Frame::NotNow => return Ok(false),
         };
         self.frame_rate.add_frame(now);
 
@@ -451,7 +380,12 @@ impl GameWindow {
             daylight = Daylight::at(&clock);
             status.extend(self.time_skip.notice(now));
             status.extend(overlay::clock_lines(&clock));
-            (self.scene).update(&self.gpu, &mut game.terrain, &self.camera, UPLOAD_LIMIT);
+            (self.scene).update(
+                &self.canvas.gpu,
+                &mut game.terrain,
+                &self.camera,
+                UPLOAD_LIMIT,
+            );
             game.walk_others(now);
             for (player, name) in game.others(now) {
                 names.extend(Name::above(&player, name, &self.camera, &game.terrain));
@@ -479,9 +413,13 @@ impl GameWindow {
             }
         }
 
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = self
+            .canvas
+            .gpu
+            .device
+            .create_command_encoder(&Default::default());
         self.scene.draw(
-            &self.gpu,
+            &self.canvas.gpu,
             &mut encoder,
             &frame.texture,
             &self.camera,
@@ -489,12 +427,12 @@ impl GameWindow {
             &players,
         );
         let platform_output = overlay::draw(
-            &self.egui_input.egui_ctx().clone(),
-            &mut self.egui_renderer,
-            &self.gpu,
+            &self.canvas.egui_input.egui_ctx().clone(),
+            &mut self.canvas.egui_renderer,
+            &self.canvas.gpu,
             &mut encoder,
             &frame.texture,
-            self.egui_input.take_egui_input(&self.window),
+            self.canvas.egui_input.take_egui_input(&self.canvas.window),
             &mut Contents {
                 camera: &self.camera,
                 status,
@@ -507,15 +445,11 @@ impl GameWindow {
         self.controls.choose(self.page.as_mut());
         // egui shows the cursor when it changes it, so leave it alone while it is captured.
         if !self.controls.captured {
-            self.egui_input
-                .handle_platform_output(&self.window, platform_output);
+            self.canvas
+                .egui_input
+                .handle_platform_output(&self.canvas.window, platform_output);
         }
-        self.gpu.queue.submit([encoder.finish()]);
-        self.window.pre_present_notify();
-        self.gpu.queue.present(frame);
-        if outdated {
-            self.configure_surface();
-        }
+        self.canvas.show(encoder, frame, outdated);
         Ok(true)
     }
 }

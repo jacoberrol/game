@@ -142,6 +142,8 @@ pub struct PictureView {
     pub ink_width: f32,
     /// Width and height of a picture in pixels.
     pub size: u32,
+    /// The color of what is around the things.
+    pub around: wgpu::Color,
 }
 
 impl PictureView {
@@ -789,8 +791,7 @@ impl Scene {
     }
 
     /// Draws small pictures next to each other, seen from the same place in the light of day.
-    /// What is around them can be seen through. They get no shadows, so this needs no shadow
-    /// maps. `target` must have the format of the scene.
+    /// They get no shadows, so this needs no shadow maps. `target` must have the format of the scene.
     pub(crate) fn draw_pictures(
         &self,
         gpu: &Gpu,
@@ -812,7 +813,7 @@ impl Scene {
         let group = create_view_group(device, &self.view_layout, &buffer, &materials, &dark);
         let [color, depth] =
             [self.format, DEPTH_FORMAT].map(|format| create_target(device, target.size(), format));
-        let mut pass = begin_scene(encoder, &color, &depth, target, wgpu::Color::TRANSPARENT);
+        let mut pass = begin_scene(encoder, &color, &depth, target, view.around);
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, &self.shadow_group, &[]);
         for picture in pictures {
