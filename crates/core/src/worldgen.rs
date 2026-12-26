@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use serde::Deserialize;
 
@@ -102,6 +103,13 @@ const SPAWN_SEARCH: u32 = 64;
 /// How far the edge of a forest wanders from the border of its plots, and how wide its bays are.
 const FOREST_EDGE: f64 = 6.0;
 const FOREST_BAYS: u32 = 8;
+/// How far from spawn the nearest forest is, in blocks: its edge at least and its middle at most.
+const FIRST_FOREST: RangeInclusive<u32> = 100..=200;
+/// Each other forest gets the best of this many random places.
+const FOREST_TRIES: usize = 20;
+/// Forests were once placed like deposits, this many and this many plots wide. Deposits still go
+/// around those places, so that they stay where they are.
+const OLD_FORESTS: (u8, u32) = (12, 2);
 
 /// The world is split into this many quadrants, and each lacks a kind of resource: a deposit, or
 /// wood from forests.
@@ -161,11 +169,19 @@ struct Trees<B> {
 #[serde(deny_unknown_fields)]
 struct Forests {
     count: u8,
-    /// How many plots wide a forest is, along both axes.
-    plots: u8,
+    /// How many plots wide forests are, along both axes. They take turns.
+    plots: Vec<u8>,
     spacing: u8,
     percent: u8,
     regrow_minutes: RegrowMinutes,
+}
+
+impl Forests {
+    /// How many plots wide each forest is.
+    fn widths(&self) -> impl Iterator<Item = u32> {
+        let widths = self.plots.iter().copied().map(u32::from);
+        widths.cycle().take(self.count.into())
+    }
 }
 
 /// How long a tree is gone before it grows back, for each [`Size`].
@@ -283,7 +299,7 @@ impl Settings {
             "tree spacing must be at least 4",
         )?;
         check(
-            (1..=4).contains(&forests.plots),
+            !forests.plots.is_empty() && forests.plots.iter().all(|plots| (1..=4).contains(plots)),
             "forests must be from 1 to 4 plots wide",
         )?;
         check(
@@ -300,7 +316,7 @@ impl Settings {
             (deposits.kinds.iter())
                 .map(|kind| u32::from(kind.count))
                 .sum::<u32>()
-                + u32::from(forests.count) * u32::from(forests.plots).pow(2)
+                + forests.widths().map(|width| width.pow(2)).sum::<u32>()
                 <= 256,
             "deposits and forests must take up at most 256 plots",
         )
@@ -452,6 +468,16 @@ impl Forest {
         plots_from(self.plot, self.plots)
     }
 
+    /// The square of the distance from the middle to a place.
+    fn distance_squared(&self, [x, z]: [u32; 2]) -> u32 {
+        let [middle_x, middle_z] = self.middle();
+        middle_x.abs_diff(x).pow(2) + middle_z.abs_diff(z).pow(2)
+    }
+
+    fn middle(&self) -> [u32; 2] {
+        [self.plot.x(), self.plot.z()].map(|plot| plot * PLOT_SIZE + self.plots * PLOT_SIZE / 2)
+    }
+
     /// How far a column is from the border of the plots, or `None` outside of them.
     fn depth(&self, x: u32, z: u32) -> Option<u32> {
         let width = self.plots * PLOT_SIZE;
@@ -591,7 +617,8 @@ impl WorldGenerator {
         let settings = settings
             .map_blocks(|id| numbers.number(id).ok_or_else(|| MissingNumber(id.clone())))?;
         let spawn = find_spawn(seed, &settings);
-        let (deposits, forests) = place_resources(seed, &settings, spawn);
+        let (deposits, without_forests) = place_deposits(seed, &settings, spawn);
+        let forests = place_forests(seed, &settings, spawn, &deposits, without_forests);
         Ok(Self {
             seed,
             settings,
@@ -1169,28 +1196,25 @@ fn find_spawn<B>(seed: u64, settings: &Settings<B>) -> BlockPos {
         .expect("settings keep the ground below the top of the world")
 }
 
-/// Places all deposits and forests so that no quadrant has every resource.
+/// Places all deposits so that no quadrant has every resource. Also returns the quadrant that
+/// gets no forests.
 ///
-/// Each kind skips one quadrant and forms one cluster in each of the others. There are at
-/// least as many kinds as quadrants, so every quadrant is skipped by some kind.
-fn place_resources(
-    seed: u64,
-    settings: &Settings<u16>,
-    spawn: BlockPos,
-) -> (Vec<Deposit>, Vec<Forest>) {
+/// Each kind skips one quadrant and forms one cluster in each of the others. With the forests,
+/// there are at least as many kinds as quadrants, so every quadrant is skipped by some kind.
+fn place_deposits(seed: u64, settings: &Settings<u16>, spawn: BlockPos) -> (Vec<Deposit>, u32) {
     let mut random = Random::new(seed, Purpose::Deposits, [0; 4]);
     let deposit_width = u32::from(settings.deposits.width);
     let deposit_kinds = settings.deposits.kinds.iter();
     // Without a block, it is the forests.
     let mut kinds: Vec<_> = deposit_kinds
         .map(|kind| (Some(kind.block), kind.count))
-        .chain([(None, settings.forests.count)])
+        .chain([(None, OLD_FORESTS.0)])
         .collect();
     random.shuffle(&mut kinds);
     let mut quadrants = [0, 1, 2, 3];
     random.shuffle(&mut quadrants);
 
-    let (mut deposits, mut forests) = (Vec::new(), Vec::new());
+    let (mut deposits, mut without_forests) = (Vec::new(), 0);
     let mut free = Free {
         spawn,
         spawn_distance: settings.deposits.spawn_distance.into(),
@@ -1198,15 +1222,16 @@ fn place_resources(
     };
     for (position, (block, count)) in kinds.into_iter().enumerate() {
         let skipped = quadrants[position % QUADRANTS];
+        if block.is_none() {
+            without_forests = skipped;
+        }
         let mut remaining = usize::from(count);
         let used = (0..QUADRANTS as u32).filter(|&quadrant| quadrant != skipped);
         for (clusters_left, quadrant) in (1..QUADRANTS).rev().zip(used) {
             let size = remaining.div_ceil(clusters_left);
             remaining -= size;
             let Some(block) = block else {
-                let plots = settings.forests.plots.into();
-                let cluster = cluster(&mut random, quadrant, size, plots, &mut free);
-                forests.extend(cluster.into_iter().map(|plot| Forest { plot, plots }));
+                cluster(&mut random, quadrant, size, OLD_FORESTS.1, &mut free);
                 continue;
             };
             for plot in cluster(&mut random, quadrant, size, 1, &mut free) {
@@ -1220,7 +1245,64 @@ fn place_resources(
             }
         }
     }
-    (deposits, forests)
+    (deposits, without_forests)
+}
+
+/// Places the first forest near spawn, in any quadrant, and spreads the others over all quadrants
+/// but one.
+fn place_forests(
+    seed: u64,
+    settings: &Settings<u16>,
+    spawn: BlockPos,
+    deposits: &[Deposit],
+    skipped: u32,
+) -> Vec<Forest> {
+    let mut random = Random::new(seed, Purpose::Forests, [0; 4]);
+    let quadrants: Vec<_> = (0..QUADRANTS as u32).filter(|&q| q != skipped).collect();
+    let mut taken: HashSet<_> = deposits.iter().map(Deposit::plot).collect();
+    let mut forests: Vec<Forest> = Vec::new();
+    for plots in settings.forests.widths() {
+        let is_free = |forest: &Forest, distance: u32| {
+            forest.plots().all(|plot| {
+                !taken.contains(&plot) && plot_distance_squared(plot, spawn) >= distance.pow(2)
+            })
+        };
+        let forest = if forests.is_empty() {
+            let corner = PlotPos::new(0, 0).expect("the world has plots");
+            let mut places: Vec<_> = plots_from(corner, WORLD_SIZE / PLOT_SIZE)
+                .map(|plot| Forest { plot, plots })
+                .filter(|forest| {
+                    let distance_squared = forest.distance_squared([spawn.x(), spawn.z()]);
+                    distance_squared <= FIRST_FOREST.end().pow(2)
+                        && is_free(forest, *FIRST_FOREST.start())
+                })
+                .collect();
+            random.shuffle(&mut places);
+            places.pop()
+        } else {
+            let tries: Vec<_> = (0..FOREST_TRIES)
+                .filter_map(|_| {
+                    let quadrant = quadrants[random.below(quadrants.len() as u32) as usize];
+                    let mut place = |start| {
+                        (start * QUADRANT_PLOTS + random.below(QUADRANT_PLOTS + 1 - plots)) as i32
+                    };
+                    let plot = PlotPos::new(place(quadrant % 2), place(quadrant / 2))?;
+                    Some(Forest { plot, plots })
+                })
+                .filter(|forest| is_free(forest, settings.deposits.spawn_distance.into()))
+                .collect();
+            // The one farthest from all others.
+            tries.into_iter().max_by_key(|forest| {
+                let distances = forests.iter().map(|f| f.distance_squared(forest.middle()));
+                distances.min()
+            })
+        };
+        if let Some(forest) = forest {
+            taken.extend(forest.plots());
+            forests.push(forest);
+        }
+    }
+    forests
 }
 
 /// Which plots can still get a resource.
@@ -1294,6 +1376,7 @@ enum Purpose {
     ForestTree,
     ForestEdge,
     OldTree,
+    Forests,
 }
 
 /// Random numbers that depend only on the seed, purpose and place.
