@@ -714,8 +714,8 @@ fn mistakes_in_families_name_the_file_the_line_and_the_item() {
         ),
         (
             "[item.slate]",
-            "[item]\nmarble = 3\n[item.slate]",
-            "line 9: write this item like [item.marble]",
+            "[item]",
+            "line 8: write each item of a family with its ID, like [item.slate_block]",
         ),
         (
             "material = \"metal\"",
@@ -739,8 +739,41 @@ fn mistakes_in_families_name_the_file_the_line_and_the_item() {
     let error = read_family("[item.a.block]", "").unwrap_err().to_string();
     let missing = "stones/family.toml, line 1 (a): \"name\" is missing";
     assert!(error.starts_with(missing), "{error}");
-    let error = read_family("item = 3", "").unwrap_err();
-    assert!(error.problem.contains("like [item.slate_block]"), "{error}");
+    for (family, message) in [
+        (
+            "item = 3",
+            "line 1: write each item of a family with its ID",
+        ),
+        (
+            "light = 3\n[item]",
+            "line 2: write each item of a family with its ID",
+        ),
+        (
+            "name = \"A\"\n[item.a]",
+            "line 1: items cannot share a name",
+        ),
+        (
+            "block = true\n[item.a]\nname = \"A\"\nblock.solid = true",
+            "line 1 (a): true must be a group in { }",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[item.a.recipe]\ncount = 1",
+            "line 3 (a): [item.a.recipe] must be between two brackets: [[item.a.recipe]]",
+        ),
+        // The same line in another item is not the first of the two.
+        (
+            "[item.a]\nlight = 3\n[item.b]\nlight = 3\nlight = 3",
+            "line 5: \"light\" is there twice. Keep only one of them",
+        ),
+        (
+            "[[item.a.recipe]]\n[item.a.recipe.inputs]\n[[item.a.recipe]]\n\
+             [item.a.recipe.inputs]\n[item.a.recipe.inputs]",
+            "line 5: \"inputs\" is there twice, first in line 4",
+        ),
+    ] {
+        let error = read_family(family, "").unwrap_err().to_string();
+        assert!(error.contains(message), "{error}\n{message}");
+    }
 }
 
 #[test]

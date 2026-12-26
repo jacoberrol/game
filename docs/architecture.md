@@ -65,7 +65,7 @@ inputs = { ore = 1, coal = 1 }
   There are no folders in folders.
 - **A file can also be a family,** as `data/items/terrain/deposits.toml` is: lines that its items
   share, and then each item in `[item.<id>]`. The lines of an item win, one by one also inside of
-  groups such as `block.look`. Only `gives` is replaced as a whole. Recipes cannot be shared.
+  groups such as `block.look`. Only `gives` is replaced as a whole. Names and recipes cannot be shared.
 - **Only `crates/core/src/catalog/source.rs` knows folders and families.** `whole_items` turns the
   files into one text for each item, with its category and with what the file left out. The catalog,
   the server and the protocol see only these. Mistakes are looked for before that, while each value

@@ -49,9 +49,16 @@ impl<'a> ItemSource<'a> {
         let mut tables = Vec::new();
         if let Some((key, family)) = shared.get_mut().remove_entry("item") {
             let start = key.span().start;
-            let DeValue::Table(family) = family.into_inner() else {
-                let problem = "write each item of a family like [item.slate_block]";
-                return mistake(Some(start), problem.to_owned());
+            let is_group = |item: &Spanned<DeValue>| item.get_ref().is_table();
+            let family = match family.into_inner() {
+                DeValue::Table(family) if !family.is_empty() && family.values().all(is_group) => {
+                    family
+                }
+                _ => {
+                    let problem =
+                        "write each item of a family with its ID, like [item.slate_block]";
+                    return mistake(Some(start), problem.to_owned());
+                }
             };
             let first = family.keys().map(|id| id.span().start).min();
             if let Some(place) = first.and_then(|first| after(shared.get_ref(), first)) {
@@ -65,19 +72,27 @@ impl<'a> ItemSource<'a> {
                 );
                 return mistake(Some(place), problem);
             }
-            if let Some((recipe, _)) = shared.get_ref().get_key_value("recipe") {
-                let problem = "items cannot share a recipe. Write it below its item, like \
-                               [[item.slate_block.recipe]]";
-                return mistake(Some(recipe.span().start), problem.to_owned());
+            for (own, problem) in [
+                (
+                    "recipe",
+                    "items cannot share a recipe. Write it below its item, like \
+                     [[item.slate_block.recipe]]",
+                ),
+                (
+                    "name",
+                    "items cannot share a name. Write one below each line like [item.slate_block]",
+                ),
+            ] {
+                if let Some((key, _)) = shared.get_ref().get_key_value(own) {
+                    return mistake(Some(key.span().start), problem.to_owned());
+                }
             }
             for (id, item) in family {
-                let (span, start) = (item.span(), id.span().start);
-                let DeValue::Table(mut item) = item.into_inner() else {
-                    let problem = format!("write this item like [item.{}]", id.get_ref());
-                    return mistake(Some(start), problem);
-                };
-                add_missing(&mut item, shared.get_ref());
-                tables.push((id.into_inner().into_owned(), Spanned::new(span, item)));
+                let span = item.span();
+                if let DeValue::Table(mut item) = item.into_inner() {
+                    add_missing(&mut item, shared.get_ref());
+                    tables.push((id.into_inner().into_owned(), Spanned::new(span, item)));
+                }
             }
         } else {
             tables.push((name.to_owned(), shared));
@@ -156,6 +171,8 @@ fn add_missing<'a>(item: &mut DeTable<'a>, shared: &DeTable<'a>) {
                     add_missing(own, shared);
                 }
             }
+            // A mistake such as `block = true`, which then gets its message.
+            (Some(own), _) if own.get_ref().is_table() => *own = value.clone(),
             _ => {}
         }
     }

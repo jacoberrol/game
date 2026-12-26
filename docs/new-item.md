@@ -156,7 +156,8 @@ inputs = { stone = 4 }
 
 - The name behind `item.` is the ID. `cargo preview slate_block` shows that one.
 - The lines of an item win over the shared ones. Slate takes 2 seconds to dig, and granite 1.
-- Items cannot share a recipe.
+- An item can change what its family has, but not take it away.
+- Items cannot share a name or a recipe.
 
 Make a file of its own for an item that is one of a kind, and a family for items that differ only in
 a few lines.
