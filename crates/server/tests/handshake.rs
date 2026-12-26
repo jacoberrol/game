@@ -41,13 +41,20 @@ async fn only_a_matching_hello_is_welcomed() {
 
     server.join().await;
 
-    let mut player = server.connect().await;
-    player.send(hello(PROTOCOL_VERSION + 1, "bot")).await;
-    let reason = format!(
-        "server uses protocol version {PROTOCOL_VERSION}, client uses {}",
-        PROTOCOL_VERSION + 1
-    );
-    assert_eq!(player.receive().await, refused(1008, &reason));
+    for (version, reason) in [
+        (
+            PROTOCOL_VERSION - 1,
+            "This server is newer than your game. Get the new version.",
+        ),
+        (
+            PROTOCOL_VERSION + 1,
+            "Your game is newer than this server. Its owner has to update it.",
+        ),
+    ] {
+        let mut player = server.connect().await;
+        player.send(hello(version, "bot")).await;
+        assert_eq!(player.receive().await, refused(1008, reason));
+    }
 
     let mut player = server.connect().await;
     player.send(ping(1)).await;

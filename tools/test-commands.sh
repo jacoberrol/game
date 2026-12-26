@@ -15,6 +15,7 @@ check() {
   fi
 }
 check play game-client --screenshot
+check "play --server ws://127.0.0.1:7100/play" game-client --screenshot
 check serve game-server --listen
 check solo game-client --seed
 check "preview lantern" game-client --preview

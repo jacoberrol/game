@@ -43,7 +43,8 @@ Or play with others on a server:
     cargo play                # start the game, in another terminal
 
 To let friends join, leave out `--no-login` and [make an invite code](docs/architecture.md#login) for
-each of them. Two computers at home can also
+each of them. Friends without Rust can [play with an app](docs/play.md) for Macs, which `tools/mac-app.sh` makes.
+Two computers at home can also
 [play without codes](docs/architecture.md#playing-at-home).
 
 The server keeps the world in `world.db`. Stop it with Control-C. The architecture document says
@@ -62,6 +63,7 @@ a map of the land around you, where you claim a plot or give one up. Hold space 
 
 - [Make your own block](docs/new-item.md)
 - [Game design](docs/design.md)
+- [Play on a Mac without Rust](docs/play.md)
 - [Architecture](docs/architecture.md)
 - [Run the shared server](docs/deploy.md)
 - [Roadmap](docs/roadmap.md)

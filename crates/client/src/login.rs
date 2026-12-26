@@ -68,6 +68,12 @@ impl Store {
         fs::rename(new, &self.path)
     }
 
+    /// Checks that a login can be kept. A code works only once, so this comes first.
+    pub fn check(&self) -> io::Result<()> {
+        let (_, new) = self.create()?;
+        fs::remove_file(new)
+    }
+
     /// Makes an empty file beside the real one, which nobody else can read from the start.
     fn create(&self) -> io::Result<(File, PathBuf)> {
         if let Some(folder) = self.path.parent() {
@@ -131,10 +137,7 @@ fn choose_from(
             )
             .into());
         }
-        // A code works only once, so find out now whether the token can be kept.
-        let new = store.create().map(|(_, new)| new);
-        new.and_then(fs::remove_file)
-            .map_err(|error| format!("cannot keep a login beside {path}: {error}"))?;
+        (store.check()).map_err(|error| format!("cannot keep a login beside {path}: {error}"))?;
         let code = ask()?.trim().to_owned();
         if code.is_empty() {
             return Err("No invite code was given".into());

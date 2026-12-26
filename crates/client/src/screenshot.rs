@@ -7,6 +7,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use egui::ecolor::{gamma_u8_from_linear_f32, linear_f32_from_gamma_u8};
 use game_core::block::{BlockState, Facing};
 use game_core::building::{self, BlockRules};
 use game_core::catalog::{AIR, Catalog, ItemNumbers};
@@ -16,14 +17,16 @@ use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
 use game_core::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT};
 use game_draw::{
-    Camera, Daylight, Figure, Gpu, Highlight, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
+    Camera, Daylight, Figure, Gpu, Highlight, Model, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
     chunk_positions, columns_in_view,
 };
 use game_proto::Refusal;
 use game_server::{ItemFiles, built_in_items};
-use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
+use glam::{IVec2, IVec3, Vec3, Vec3Swizzles, Vec4};
 use serde::Deserialize;
 
+use crate::app_icon;
+use crate::backdrop::Backdrop;
 use crate::bar::Bar;
 use crate::hud::{self, Hud};
 use crate::icons::Icons;
@@ -34,14 +37,15 @@ use crate::notices::Notices;
 use crate::overlay::{self, Contents, Name};
 use crate::page::{self, Page};
 use crate::preview::{self, Preview};
+use crate::start_page::StartPage;
 use crate::storage::StoragePage;
 use crate::world::World;
 
-const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
-const MOVEMENT: &str = include_str!("../../../data/movement.toml");
+pub const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
+pub const MOVEMENT: &str = include_str!("../../../data/movement.toml");
 const BUILDING: &str = include_str!("../../../data/building.toml");
-const CLOCK: &str = include_str!("../../../data/clock.toml");
-const SEED: u64 = 1;
+pub const CLOCK: &str = include_str!("../../../data/clock.toml");
+pub const SEED: u64 = 1;
 const CLOSE_SCENE: &str = include_str!("close_scene.toml");
 const DOORS_SCENE: &str = include_str!("doors_scene.toml");
 const ROOFS_SCENE: &str = include_str!("roofs_scene.toml");
@@ -221,6 +225,12 @@ pub struct Options {
     /// Show whose land the camera is on, as on entering it
     #[arg(long, requires = "screenshot")]
     entered: bool,
+    /// Draw the page to choose a server
+    #[arg(long, requires = "screenshot")]
+    start: Option<Start>,
+    /// Draw the item of --preview as the icon of the app
+    #[arg(long, requires = "preview")]
+    icon: bool,
     /// Draw a series of 60 files, with their number in the name
     #[arg(long, requires = "screenshot")]
     motion: Option<Motion>,
@@ -245,6 +255,17 @@ enum Group {
     Walking,
     /// A few people in the landscape
     Landscape,
+}
+
+/// What happened before the page to choose a server is shown.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Start {
+    /// Nothing
+    First,
+    /// The player has joined a server
+    Later,
+    /// A server did not let the player in
+    Refused,
 }
 
 fn parse_look(text: &str) -> Result<f32, &'static str> {
@@ -286,6 +307,9 @@ enum Motion {
 }
 
 pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
+    if let Some(start) = options.start {
+        return save_start(path, start, options.scale);
+    }
     let mut studio = Studio::new(options)?;
     if let Some(search) = options.menu.as_ref().or(options.inventory.as_ref()) {
         studio.use_menu(search, options)?;
@@ -295,10 +319,10 @@ pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         studio.draw()?;
     }
     let Some(motion) = options.motion else {
-        return write(path, &studio.draw()?);
+        return write(path, &studio.draw()?, SIZE.width);
     };
     for number in 0..SERIES {
-        write(&numbered(path, number), &studio.draw()?)?;
+        write(&numbered(path, number), &studio.draw()?, SIZE.width)?;
         let Studio { camera, clock, .. } = &mut studio;
         let (sin, cos) = camera.yaw.sin_cos();
         let step = WALK_SPEED / SERIES_RATE;
@@ -314,6 +338,9 @@ pub fn save(path: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
 
 /// Draws what the window of an item's preview shows at first.
 pub fn save_preview(path: &Path, item: &str, options: &Options) -> Result<(), Box<dyn Error>> {
+    if options.icon {
+        return save_icon(path, item);
+    }
     let gpu = open_gpu()?;
     let paper = Paper::new(&gpu);
     let scene = Scene::new(&gpu, FORMAT);
@@ -334,7 +361,64 @@ pub fn save_preview(path: &Path, item: &str, options: &Options) -> Result<(), Bo
             0.0,
         );
     }
-    write(path, &paper.finish(&gpu, encoder)?)
+    write(path, &paper.finish(&gpu, encoder)?, SIZE.width)
+}
+
+/// Draws the window of a player who has not joined a server yet.
+fn save_start(path: &Path, start: Start, scale: f32) -> Result<(), Box<dyn Error>> {
+    let gpu = open_gpu()?;
+    let paper = Paper::new(&gpu);
+    let mut scene = Scene::new(&gpu, FORMAT);
+    let mut overlay = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
+    let mut backdrop = Backdrop::new(&gpu, &mut scene)?;
+    backdrop.grow(Duration::MAX);
+    let mut page = StartPage::sample(start);
+    let context = egui::Context::default();
+    loop {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        backdrop.draw(&gpu, &mut scene, &mut encoder, &paper.target, u64::MAX);
+        if backdrop.terrain.is_complete() {
+            let input = overlay_input(scale, Vec::new());
+            let (overlay, target) = (&mut overlay, &paper.target);
+            overlay::paint(&context, overlay, &gpu, &mut encoder, target, input, |ui| {
+                page.draw(ui, ui.ctx().content_rect());
+            });
+            return write(path, &paper.finish(&gpu, encoder)?, SIZE.width);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        backdrop.terrain.wait();
+    }
+}
+
+/// Draws the icon of the app.
+fn save_icon(path: &Path, item: &str) -> Result<(), Box<dyn Error>> {
+    let catalog = Catalog::parse(&built_in_items())?;
+    let item = catalog.item(item).ok_or("there is no such item")?;
+    let gpu = open_gpu()?;
+    let paper = Paper::new(&gpu);
+    let scene = Scene::new(&gpu, FORMAT);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let around = wgpu::Color::TRANSPARENT;
+    Model::new(&catalog, item).draw(&gpu, &scene, &mut encoder, &paper.target, 0.0, around);
+    let drawn = paper.finish(&gpu, encoder)?;
+    // The item is in the middle.
+    let [left, top] = [SIZE.width, SIZE.height].map(|size| (size - app_icon::SIZE) / 2);
+    let icon = app_icon::draw(|x, y| {
+        let first = ((y + top) * BYTES_PER_ROW + (x + left) * 4) as usize;
+        let [red, green, blue, alpha] = drawn[first..first + 4] else {
+            unreachable!("a pixel has 4 bytes")
+        };
+        let [red, green, blue] = [red, green, blue].map(linear_f32_from_gamma_u8);
+        Vec4::new(red, green, blue, f32::from(alpha) / 255.0)
+    });
+    // Files have colors that are not multiplied by their alpha.
+    let pixels = icon.iter().flat_map(|color| {
+        let [red, green, blue] = [color.x, color.y, color.z]
+            .map(|part| gamma_u8_from_linear_f32(part / color.w.max(1e-6)));
+        [red, green, blue, (color.w * 255.0).round() as u8]
+    });
+    let pixels: Vec<u8> = pixels.collect();
+    write(path, &pixels, app_icon::SIZE)
 }
 
 /// `picture.png` becomes `picture-07.png`.
@@ -348,8 +432,8 @@ fn numbered(path: &Path, number: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn write(path: &Path, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
-    std::fs::write(path, encode_png(pixels)?)
+fn write(path: &Path, pixels: &[u8], width: u32) -> Result<(), Box<dyn Error>> {
+    std::fs::write(path, encode_png(pixels, width)?)
         .map_err(|error| format!("cannot write {}: {error}", path.display()).into())
 }
 
@@ -1000,9 +1084,10 @@ impl BuiltScene {
     }
 }
 
-fn encode_png(pixels: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
+fn encode_png(pixels: &[u8], width: u32) -> Result<Vec<u8>, png::EncodingError> {
+    let height = pixels.len() as u32 / 4 / width;
     let mut file = Vec::new();
-    let mut encoder = png::Encoder::new(&mut file, SIZE.width, SIZE.height);
+    let mut encoder = png::Encoder::new(&mut file, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     let mut writer = encoder.write_header()?;

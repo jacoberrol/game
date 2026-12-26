@@ -174,17 +174,17 @@ impl Logins {
             let (happened, answer) = match failure {
                 Failure::NoLogin => {
                     return broken_rule(
-                        "this server needs an invite code. Ask its owner for one, and join with --invite",
+                        "this server needs an invite code. Ask its owner for one",
                     );
                 }
                 Failure::TakenName => {
                     return broken_rule(
-                        "this name is taken. Choose another one with --name. The invite code still works",
+                        "this name is taken. Choose another one. The invite code still works",
                     );
                 }
                 Failure::OtherName => {
                     return broken_rule(
-                        "this invite code is only for the name that its owner chose. Join with that --name",
+                        "this invite code is only for the name that its owner chose. Join with that name",
                     );
                 }
                 Failure::UnclearName => {

@@ -284,15 +284,18 @@ pub fn draw_header(ui: &mut Ui, area: Rect, title: &str, note: &str, search: &mu
 
     let text = Rect::from_min_max(field.min + vec2(33.0, 5.0), field.max - vec2(10.0, 4.0));
     let hint = egui::RichText::new("Search").color(PALE_INK);
-    let edit = TextEdit::singleline(search)
-        .id(search_field())
+    ui.put(text, text_field(search, search_field()).hint_text(hint));
+    field.bottom() + 8.0
+}
+
+/// One line to write into, without anything around it.
+pub fn text_field(text: &mut String, id: Id) -> TextEdit<'_> {
+    TextEdit::singleline(text)
+        .id(id)
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::ZERO)
         .font(FontId::proportional(16.0))
         .align(Align2::LEFT_CENTER)
-        .hint_text(hint);
-    ui.put(text, edit);
-    field.bottom() + 8.0
 }
 
 /// Shows something in a place that may be too small for it.
@@ -506,6 +509,16 @@ fn layout(painter: &Painter, text: &str, style: Style, room: f32) -> std::sync::
     let mut job = LayoutJob::simple_singleline(text.to_owned(), font, style.color);
     job.wrap = TextWrapping::truncate_at_width(room.max(0.0));
     painter.layout_job(job)
+}
+
+/// Text on as many lines as it needs, to be painted by the caller.
+pub fn wrap(painter: &Painter, text: &str, style: Style, room: f32) -> std::sync::Arc<Galley> {
+    painter.layout(
+        text.to_owned(),
+        FontId::proportional(style.size),
+        style.color,
+        room,
+    )
 }
 
 pub fn width(painter: &Painter, text: &str, style: Style) -> f32 {

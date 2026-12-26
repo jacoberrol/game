@@ -354,7 +354,7 @@ async fn run_player(
         let _ = door.joins.send(join);
     } else {
         return Err(broken_rule(
-            "this server needs no invite code. Join without --invite",
+            "this server needs no invite code. Join without one",
         ));
     }
     // The simulation queues the welcome before it accepts, so no pong can come first.
@@ -443,10 +443,11 @@ async fn pass_on_messages(
 /// The player's name, or why they cannot join.
 fn check_hello(hello: &Hello) -> Result<String, CloseFrame> {
     if hello.protocol_version != PROTOCOL_VERSION {
-        return Err(broken_rule(format!(
-            "server uses protocol version {PROTOCOL_VERSION}, client uses {}",
-            hello.protocol_version
-        )));
+        return Err(broken_rule(if hello.protocol_version < PROTOCOL_VERSION {
+            "This server is newer than your game. Get the new version."
+        } else {
+            "Your game is newer than this server. Its owner has to update it."
+        }));
     }
     let name = hello.name.trim();
     name::check(name).map_err(broken_rule)?;
