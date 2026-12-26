@@ -8,6 +8,9 @@ here, so that each one judges for itself.
 
 ## Choose
 
+First look at the last run on Windows, and make an issue of a failure that has none:
+`gh run list --workflow windows.yml --branch main --limit 1`.
+
 Use the issue numbers given. Otherwise list them:
 
     gh issue list -l ready --author jacoberrol --json number,title,labels,milestone
