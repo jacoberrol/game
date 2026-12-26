@@ -31,13 +31,18 @@ const LOOK_TIME: Duration = Duration::from_millis(250);
 /// How long the item takes to turn around once.
 const TURN_TIME: f32 = 12.0;
 
-/// Makes a file for a new block, and returns how to open it.
-pub fn create(id: &str, data: &Path) -> Result<String, String> {
+fn check_id(id: &str) -> Result<(), String> {
     let is_allowed = |char: char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '_';
     if id.is_empty() || !id.chars().all(is_allowed) {
         let rule = "An ID has only small letters, digits and _, such as glow_stone";
         return Err(format!("\"{id}\" cannot be an ID. {rule}"));
     }
+    Ok(())
+}
+
+/// Makes a file for a new block, and returns how to open it.
+pub fn create(id: &str, data: &Path) -> Result<String, String> {
+    check_id(id)?;
     let mut name = id.replace('_', " ");
     name[..1].make_ascii_uppercase();
     let text = format!(
@@ -314,6 +319,7 @@ impl Preview {
 /// Reads the items that have no mistakes. If the one with this ID has one, that is the error.
 fn catalog_with(id: &str, files: &ItemFiles) -> Result<Catalog, String> {
     if !files.iter().any(|(file, _)| file == id) {
+        check_id(id)?;
         return Err(format!(
             "There is no file data/items/{id}.toml yet. Make one with: cargo preview --new {id}"
         ));
@@ -451,6 +457,9 @@ mod tests {
         for wrong in ["", "Glow", "glow stone", "glow-stone", "../glow", "glöw"] {
             let error = create(wrong, folder.path()).unwrap_err();
             assert!(error.contains("only small letters, digits and _"));
+            // Without `--new`, it is not suggested either.
+            let preview = Preview::new(wrong.to_owned(), folder.path());
+            assert_eq!(preview.message, Some(error));
         }
         assert_eq!(count(), ITEMS.len());
 
