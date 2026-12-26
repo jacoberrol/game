@@ -1,0 +1,4 @@
+name = "Stone"
+category = "resource"
+material = "stone"
+raw = true

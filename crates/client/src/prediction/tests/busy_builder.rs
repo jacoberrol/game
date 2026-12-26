@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 
 use game_core::building::{self, BlockRules};
-use game_core::catalog::{AIR, Catalog, ItemNumbers};
+use game_core::catalog::{AIR, Catalog, ITEMS, ItemNumbers};
 
 use super::*;
 use crate::world::World;
-use crate::world::tests::{BUILDING, ITEMS, RECIPES};
+use crate::world::tests::BUILDING;
 
 /// Milliseconds between two steps of the server. Positions go out in every other one.
 const STEP: u64 = TICK.as_millis() as u64;
@@ -157,11 +157,11 @@ struct Rules {
 
 impl Rules {
     fn new() -> Self {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let entries = (numbers.entries()).map(|(number, id)| (number, id.to_owned()));
-        let world = World::parse(ITEMS, RECIPES, MOVEMENT, entries).unwrap();
+        let world = World::parse(ITEMS, MOVEMENT, entries).unwrap();
         let building = building::Settings::parse(BUILDING).unwrap();
         let building = BlockRules::new(building, &world.catalog, &world.numbers);
         Self { world, building }

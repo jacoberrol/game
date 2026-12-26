@@ -1,0 +1,14 @@
+name = "Stone brick"
+category = "building"
+material = "stone"
+block.solid = true
+block.dig = { seconds = 1.0, gives = { stone_brick = 1 } }
+
+[block.look]
+pattern = "brick"
+colors = ["#c8bfae", "#d9d1c0", "#938b82"]
+rounding = 0.04
+
+[[recipe]]
+count = 4
+inputs = { stone = 4 }

@@ -656,10 +656,10 @@ mod tests {
     use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
     use game_draw::Camera;
     use game_proto::{
-        BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, PlayerList, Pong, Positions,
-        ServerMessage, Welcome, server_message,
+        BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, ItemFile, PlayerList, Pong,
+        Positions, ServerMessage, Welcome, server_message,
     };
-    use game_server::{CatalogText, ClockOptions, Config, Logins, WorldFile};
+    use game_server::{ClockOptions, Config, Logins, WorldFile, built_in_items};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::{JoinHandle, JoinSet};
@@ -679,7 +679,7 @@ mod tests {
     use crate::sound::Sound;
     use crate::storage;
     use crate::window::Controls;
-    use crate::world::tests::{BUILDING, ITEMS, MOVEMENT, RECIPES};
+    use crate::world::tests::{BUILDING, MOVEMENT, item_files};
     use prost::Message as _;
 
     mod slow_line;
@@ -1346,8 +1346,7 @@ mod tests {
                 day_length: 10.0,
                 ..Default::default()
             }),
-            items: ITEMS.to_owned(),
-            recipes: RECIPES.to_owned(),
+            items: item_files(),
             movement: MOVEMENT.to_owned(),
             building: BUILDING.to_owned(),
             item_numbers: [(1, "thing".to_owned())].into(),
@@ -1637,15 +1636,14 @@ mod tests {
         let give = "INSERT INTO inventories SELECT 'maker', number, 7 FROM items WHERE id = ?";
         assert_eq!(file.execute(give, [&raw]).unwrap(), 1);
         file.close().unwrap();
-        let mut catalog = CatalogText::default();
-        catalog.items += "[[item]]\nid = \"brand_new\"\nname = \"Brand new thing\"\n\
-                          category = \"surprises\"\ntexture = \"none\"\n\
-                          block = { solid = true, dig = { seconds = 0.5 } }\n";
-        catalog.recipes += &format!(
-            "[[recipe]]\noutput = {{ item = \"brand_new\", count = 3 }}\n\
-             inputs = {{ {raw} = 2 }}\n"
+        let mut items = built_in_items();
+        let text = format!(
+            "name = \"Brand new thing\"\ncategory = \"surprises\"\n\
+             block = {{ solid = true, dig = {{ seconds = 0.5 }} }}\n\
+             [[recipe]]\ncount = 3\ninputs = {{ {raw} = 2 }}"
         );
-        let file = WorldFile::open_with_catalog(&world, None, catalog).unwrap();
+        items.push(("brand_new".to_owned(), text));
+        let file = WorldFile::open_with_items(&world, None, items).unwrap();
         let (address, stop) = start_server_with(file).await;
         let mut session = join(address, "maker");
         play_until(&mut session, "land", can_walk).await;
@@ -1894,13 +1892,15 @@ mod tests {
         file.execute(fill, [settings.carry_limit()]).unwrap();
         file.close().unwrap();
         // Everything takes so long to dig that a message for each time would fade in between.
-        let mut catalog = CatalogText::default();
+        let mut items = built_in_items();
         for seconds in ["0.5", "2.5", "3.0"] {
             let slow = "dig = { seconds = 2.6";
             let before = format!("dig = {{ seconds = {seconds}");
-            catalog.items = catalog.items.replace(&before, slow);
+            for (_, text) in &mut items {
+                *text = text.replace(&before, slow);
+            }
         }
-        let file = WorldFile::open_with_catalog(&world, None, catalog).unwrap();
+        let file = WorldFile::open_with_items(&world, None, items).unwrap();
         let (address, stop) = start_server_with(file).await;
         let mut session = join(address, "full");
         play_until(&mut session, "land", can_walk).await;
@@ -2689,7 +2689,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut player = accept_async(stream).await.unwrap();
             let bad = server_message::Message::Welcome(Welcome {
-                items: "wrong ".repeat(500_000),
+                items: vec![ItemFile {
+                    id: "wrong".to_owned(),
+                    text: "wrong ".repeat(500_000),
+                }],
                 ..Default::default()
             });
             player.send(frame(bad)).await.unwrap();
@@ -2701,7 +2704,7 @@ mod tests {
         play_until(&mut session, "losing the connection", lost).await;
 
         let details = &session.message(Instant::now()).unwrap().lines[0];
-        assert!(details.contains("invalid items"), "{details}");
+        assert!(details.contains("wrong.toml, line 1"), "{details}");
         assert!(details.chars().count() < 320, "{}", details.len());
     }
 

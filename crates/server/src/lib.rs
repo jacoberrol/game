@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use game_core::catalog::{Catalog, CatalogError};
+use game_core::catalog::ITEMS;
 use game_core::name;
 use game_proto::{
     ClientMessage, Hello, MAX_CLIENT_MESSAGE_SIZE, MAX_SERVER_MESSAGE_SIZE, PROTOCOL_VERSION, Pong,
@@ -69,27 +69,13 @@ const FAILED_LOGIN_DELAY: Duration = Duration::from_secs(1);
 
 type Socket = WebSocketStream<TcpStream>;
 
-/// The text of the files with all items and recipes.
-#[derive(Clone, Debug)]
-pub struct CatalogText {
-    pub items: String,
-    pub recipes: String,
-}
+/// The ID and the text of the file of each item.
+pub type ItemFiles = Vec<(String, String)>;
 
-impl Default for CatalogText {
-    /// The files in `data/`, which are built in.
-    fn default() -> Self {
-        Self {
-            items: include_str!("../../../data/items.toml").to_owned(),
-            recipes: include_str!("../../../data/recipes.toml").to_owned(),
-        }
-    }
-}
-
-impl CatalogText {
-    fn parse(&self) -> Result<Catalog, CatalogError> {
-        Catalog::parse(&self.items, &self.recipes)
-    }
+/// The files in `data/items/`, which are built in.
+pub fn built_in_items() -> ItemFiles {
+    let files = ITEMS.iter();
+    files.map(|&(id, text)| (id.into(), text.into())).collect()
 }
 
 pub struct Config {
@@ -99,8 +85,8 @@ pub struct Config {
     pub logins: Option<Logins>,
     /// What a world without a file is generated from.
     pub seed: u64,
-    /// The items and recipes of a world without a file.
-    pub catalog: CatalogText,
+    /// The items of a world without a file.
+    pub items: ItemFiles,
     pub clock: ClockOptions,
     /// Whether this is a solo game, where players can fly.
     pub solo: bool,
@@ -123,7 +109,7 @@ impl Default for Config {
             world: None,
             logins: None,
             seed: saving::DEFAULT_SEED,
-            catalog: CatalogText::default(),
+            items: built_in_items(),
             clock: ClockOptions::default(),
             solo: false,
             everything: false,

@@ -228,12 +228,13 @@ fn arrange(mesh: &Mesh, pieces: &[Placed]) -> Mesh {
 
 #[cfg(test)]
 mod tests {
+    use game_core::catalog::ITEMS;
+
     use super::*;
-    use crate::looks::tests::{ITEMS, RECIPES};
 
     #[test]
     fn every_item_has_a_picture_of_its_own() {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let pictures: Vec<_> = (catalog.items().iter())
             .map(|item| (&item.id, format!("{:?}", layers(&catalog, item))))
             .collect();

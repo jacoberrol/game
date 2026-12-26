@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use game_core::catalog::{AIR, Catalog, ItemNumbers};
+use game_core::catalog::{AIR, Catalog, ITEMS, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::position::{BlockPos, ChunkPos, LocalPos};
 use game_core::worldgen::{MissingNumber, Settings, SettingsError, WorldGenerator};
 
-const ITEMS: &str = include_str!("../../../data/items.toml");
-const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 
 const DEPOSITS: [&str; 5] = [
@@ -19,7 +17,7 @@ const DEPOSITS: [&str; 5] = [
 ];
 
 fn catalog() -> Catalog {
-    Catalog::parse(ITEMS, RECIPES).unwrap()
+    Catalog::parse(ITEMS).unwrap()
 }
 
 fn numbers() -> ItemNumbers {

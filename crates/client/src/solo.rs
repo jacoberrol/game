@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
 
+use game_core::catalog::{Catalog, ITEMS};
 use game_server::{ClockOptions, Config, SavingError, WorldFile};
 use tokio::sync::oneshot;
 
@@ -29,6 +30,8 @@ impl Solo {
         clock: ClockOptions,
         everything: bool,
     ) -> Result<Self, Box<dyn Error>> {
+        // Whoever has just changed an item sees the mistake and nothing else.
+        Catalog::parse(ITEMS)?;
         let world = world.map(|path| WorldFile::open(path, seed)).transpose();
         let mut config = Config {
             world: world.map_err(|error| error.to_string())?,

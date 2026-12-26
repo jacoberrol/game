@@ -24,7 +24,8 @@ use game_core::slope;
 use game_core::worldgen::{self, WorldGenerator};
 use game_proto::input::Action;
 use game_proto::{
-    BlockPosition, OtherPlayer, Positions, StorageContents, Vector, Welcome, server_message,
+    BlockPosition, ItemFile, OtherPlayer, Positions, StorageContents, Vector, Welcome,
+    server_message,
 };
 use prost::bytes::Bytes;
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -35,7 +36,7 @@ pub use self::player::PlayerRequest;
 use crate::clock::WorldClock;
 use crate::saving::{self, PlayerState, Saver, Unsaved};
 use crate::world::{ColumnPos, World};
-use crate::{CatalogText, Config, encode, log};
+use crate::{Config, encode, log};
 
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
@@ -154,11 +155,11 @@ impl Simulation {
     ///
     /// If the catalog or another file in `data/`, which is built in, is invalid.
     fn new(config: Config, joins: Receiver<Join>) -> Self {
-        let (text, seed, numbers, known, storages, readers, saver) = match config.world {
+        let (items, seed, numbers, known, storages, readers, saver) = match config.world {
             Some(file) => {
                 let saver = Saver::start(file.writer);
                 (
-                    file.catalog,
+                    file.items,
                     file.seed,
                     Some(file.numbers),
                     file.players,
@@ -168,12 +169,12 @@ impl Simulation {
                 )
             }
             None => {
-                let text = config.catalog;
                 let (known, storages) = (HashMap::new(), HashMap::new());
-                (text, config.seed, None, known, storages, Vec::new(), None)
+                let (seed, items) = (config.seed, config.items);
+                (items, seed, None, known, storages, Vec::new(), None)
             }
         };
-        let catalog = text.parse().expect("the catalog is valid");
+        let catalog = Catalog::parse(&items).expect("the catalog is valid");
         let numbers = numbers.unwrap_or_else(|| {
             let mut numbers = ItemNumbers::default();
             (numbers.extend(&catalog)).expect("the catalog fits the numbers");
@@ -196,12 +197,11 @@ impl Simulation {
             velocity: [0.0; 3],
             on_ground: true,
         };
-        let CatalogText { items, recipes } = text;
+        let items = items.into_iter();
         let welcome = Welcome {
             player_id: 0,
             spawn: Some(vector(spawn.position)),
-            items,
-            recipes,
+            items: items.map(|(id, text)| ItemFile { id, text }).collect(),
             movement: MOVEMENT.to_owned(),
             item_numbers: (numbers.entries())
                 .map(|(number, id)| (number.into(), id.to_owned()))

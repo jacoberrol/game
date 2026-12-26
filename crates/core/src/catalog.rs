@@ -1,23 +1,28 @@
-//! The items and recipes that exist in the game, read from the text of the files in `data/`.
+//! The items and recipes that exist in the game, read from the text of the files in `data/items/`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU32;
 
 use serde::Deserialize;
+use toml::de::{DeTable, DeValue};
 
 use crate::block::MAX_ITEM_NUMBER;
+
+/// The ID and the text of each file in `data/items/`, built in. They are in the order of the game:
+/// the one of `data/published_ids.txt`.
+pub const ITEMS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/items.rs"));
 
 /// One kind of thing in the game. An item with a `block` behavior can exist in the world.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
-    /// Permanent text ID.
+    /// Permanent text ID, which is the name of its file.
+    #[serde(skip)]
     pub id: String,
     /// Name shown to players.
     pub name: String,
     pub category: String,
-    pub texture: String,
     /// Gathered from the world, not crafted.
     #[serde(default)]
     pub raw: bool,
@@ -26,7 +31,8 @@ pub struct Item {
     pub retired: bool,
     pub block: Option<Block>,
     /// How many blocks far it shines when it is placed, from 1 to [`MAX_LIGHT`].
-    pub light: Option<u8>,
+    // Wide enough for any number that somebody could write, so that the check says what is allowed.
+    pub light: Option<i64>,
     pub tool: Option<Tool>,
     pub storage: Option<Storage>,
     /// Whether players can open and close the block. Closed, nobody can walk through it. Doors of
@@ -38,6 +44,17 @@ pub struct Item {
     pub ladder: bool,
     /// What it sounds like. Without one, it sounds like the default.
     pub material: Option<Material>,
+    #[serde(default)]
+    recipe: Vec<ItemRecipe>,
+}
+
+/// A way to make the item in whose file it is.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemRecipe {
+    /// How many it makes.
+    count: NonZeroU32,
+    inputs: ItemCounts,
 }
 
 /// What an item sounds like when it is dug, placed or walked on.
@@ -203,7 +220,7 @@ pub enum Pattern {
 #[serde(deny_unknown_fields)]
 pub struct Lumps {
     /// On each side, from 1 to 8.
-    pub count: u8,
+    pub count: i64,
     pub color: Color,
 }
 
@@ -230,7 +247,7 @@ impl TryFrom<String> for Color {
             .filter(|digits| digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()));
         let number = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok());
         let [_, r, g, b] = number
-            .ok_or_else(|| format!("color {text:?} is not like \"#rrggbb\""))?
+            .ok_or_else(|| format!("{text:?} {NOT_A_COLOR}. A color is like \"#a5aeb0\""))?
             .to_be_bytes();
         Ok(Self([r, g, b]))
     }
@@ -258,52 +275,38 @@ impl Look {
         // Not a number is in no range.
         let is_part = |part: f32| (0.0..=1.0).contains(&part);
         if self.colors.len() > MAX_COLORS {
-            return Some(("colors", "must be at most 3"));
+            return Some(("colors", "there can be at most 3 colors"));
         } else if !(0.0..=0.4).contains(&self.rounding) {
-            return Some(("rounding", "must be from 0 to 0.4"));
+            return Some(("rounding", "rounding must be from 0 to 0.4"));
         } else if (self.lumps.iter()).any(|lumps| !(1..=8).contains(&lumps.count)) {
-            return Some(("lumps.count", "must be from 1 to 8"));
+            return Some(("lumps.count", "the count of lumps must be from 1 to 8"));
         } else if !is_part(self.tufts) {
-            return Some(("tufts", "must be from 0 to 1"));
+            return Some(("tufts", "tufts must be from 0 to 1"));
         }
         for (name, sprinkle) in [("flowers", &self.flowers), ("autumn", &self.autumn)] {
             let Some(Sprinkle { chance, colors }) = sprinkle else {
                 continue;
             };
             if !is_part(*chance) {
-                return Some((name, "must have a chance from 0 to 1"));
+                return Some((name, "chance must be from 0 to 1"));
             } else if !(1..=MAX_COLORS).contains(&colors.len()) {
-                return Some((name, "must have 1 to 3 colors"));
+                return Some((name, "there must be 1 to 3 colors"));
             }
         }
         None
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
     pub output: RecipeOutput,
     pub inputs: ItemCounts,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecipeOutput {
     pub item: String,
     pub count: NonZeroU32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ItemFile {
-    item: Vec<Item>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecipeFile {
-    recipe: Vec<Recipe>,
 }
 
 /// A validated set of items and recipes.
@@ -315,40 +318,51 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Parses and validates the text of `items.toml` and `recipes.toml`.
-    pub fn parse(items: &str, recipes: &str) -> Result<Self, CatalogError> {
-        let ItemFile { item: items } = toml::from_str(items).map_err(CatalogError::Items)?;
-        let RecipeFile { recipe: recipes } =
-            toml::from_str(recipes).map_err(CatalogError::Recipes)?;
-
-        let mut index = HashMap::new();
-        for (position, item) in items.iter().enumerate() {
-            if index.insert(item.id.clone(), position).is_some() {
-                return Err(CatalogError::DuplicateItem(item.id.clone()));
-            }
-        }
-        let catalog = Self {
-            items,
-            recipes,
-            index,
+    /// Reads and checks the ID and the text of each item's file.
+    pub fn parse(files: &[(impl AsRef<str>, impl AsRef<str>)]) -> Result<Self, CatalogError> {
+        let mut catalog = Self {
+            items: Vec::new(),
+            recipes: Vec::new(),
+            index: HashMap::new(),
         };
-        for item in &catalog.items {
-            if let Some((field, problem)) = catalog.problem(item) {
-                return Err(CatalogError::WrongItem {
-                    item: item.id.clone(),
-                    field,
-                    problem,
+        for (id, text) in files {
+            let (id, text) = (id.as_ref(), text.as_ref());
+            let mut item: Item = toml::from_str(text).map_err(|error| {
+                // What is missing in the whole file has an empty place.
+                let is_missing = error.message().starts_with("missing field");
+                let span = error.span().filter(|span| !is_missing || !span.is_empty());
+                let start = span.map(|span| span.start);
+                let (start, problem) =
+                    unreadable(&error, text).unwrap_or_else(|| (start, explain(&error, text)));
+                CatalogError::new(id, text, start, problem)
+            })?;
+            item.id = id.to_owned();
+            for ItemRecipe { count, inputs } in &item.recipe {
+                let (item, count) = (id.to_owned(), *count);
+                catalog.recipes.push(Recipe {
+                    output: RecipeOutput { item, count },
+                    inputs: inputs.clone(),
                 });
             }
+            let position = catalog.items.len();
+            if catalog.index.insert(id.to_owned(), position).is_some() {
+                let problem = "there are two items with this name".to_owned();
+                return Err(CatalogError::new(id, text, None, problem));
+            }
+            catalog.items.push(item);
         }
-        catalog.check_references()?;
-        catalog.check_inputs_exist()?;
-        catalog.check_inputs_are_raw()?;
+        for (item, (_, text)) in catalog.items.iter().zip(files) {
+            if let Some((path, problem)) = catalog.problem(item) {
+                let text = text.as_ref();
+                let start = start_of(text, &path);
+                return Err(CatalogError::new(&item.id, text, start, problem));
+            }
+        }
         Ok(catalog)
     }
 
-    /// The first wrong field of an item, as a path in its data, and what is wrong with it.
-    fn problem(&self, item: &Item) -> Option<(String, &'static str)> {
+    /// The first wrong field of an item, as a path in its file, and what is wrong with it.
+    fn problem(&self, item: &Item) -> Option<(String, String)> {
         let block = item.block.as_ref();
         let is_solid = block.map(|block| block.solid);
         let look = block.and_then(|block| block.look.as_ref());
@@ -357,81 +371,76 @@ impl Catalog {
         let inside = slopes.map(|slopes| &slopes.inside);
         for (path, look) in [("block.look", look), ("block.slopes.inside", inside)] {
             if let Some((part, problem)) = look.and_then(Look::problem) {
-                return Some((format!("{path}.{part}"), problem));
+                return Some((format!("{path}.{part}"), problem.to_owned()));
+            }
+        }
+        let unknown = |id: &String| {
+            let help = "Items are called like their files in data/items";
+            let is_unknown = self.item(id).is_none();
+            is_unknown.then(|| format!("there is no item called \"{id}\". {help}"))
+        };
+        for id in dig.iter().flat_map(|dig| dig.gives.keys()) {
+            if let Some(problem) = unknown(id) {
+                return Some((format!("block.dig.gives.{id}"), problem));
+            }
+        }
+        for (number, recipe) in item.recipe.iter().enumerate() {
+            let path = format!("recipe.{number}.inputs");
+            // It would make items from nothing.
+            if recipe.inputs.is_empty() {
+                let problem = "a recipe must use something, such as inputs = { wood = 1 }";
+                return Some((path, problem.to_owned()));
+            }
+            for id in recipe.inputs.keys() {
+                if let Some(problem) = unknown(id).or_else(|| self.not_raw(id)) {
+                    return Some((format!("{path}.{id}"), problem));
+                }
             }
         }
         // Not a number is in no range.
         let has_wrong_time = |dig: &Dig| !(dig.seconds > 0.0 && dig.seconds <= 600.0);
-        let (field, problem) = if dig.is_some_and(has_wrong_time) {
-            ("block.dig.seconds", "must be above 0 and at most 600")
-        } else if dig.is_some_and(|dig| dig.gives.keys().any(|id| self.item(id).is_none())) {
-            ("block.dig.gives", "has an unknown item")
+        let (path, problem) = if dig.is_some_and(has_wrong_time) {
+            let problem = "seconds must be more than 0 and at most 600";
+            ("block.dig.seconds", problem)
         } else if (item.tool.iter()).any(|tool| !(1.0..=100.0).contains(&tool.speed)) {
-            ("tool.speed", "must be from 1 to 100")
-        } else if (item.light.iter()).any(|light| !(1..=MAX_LIGHT).contains(light)) {
-            ("light", "must be from 1 to 15")
+            ("tool.speed", "speed must be from 1 to 100")
+        } else if (item.light.iter()).any(|light| !(1..=MAX_LIGHT.into()).contains(light)) {
+            ("light", "light must be from 1 to 15")
         } else if item.storage.is_some() && block.is_none() {
-            ("storage", "must be a block")
+            ("storage", "only a block can be a storage")
         } else if (item.storage.iter()).any(|storage| !(1..=1_000_000).contains(&storage.limit)) {
-            ("storage.limit", "must be from 1 to 1000000")
+            ("storage.limit", "limit must be from 1 to 1000000")
         } else if item.door && is_solid != Some(true) {
-            ("door", "must be a solid block")
+            ("door", "a door must have block.solid = true")
         } else if item.ladder && is_solid != Some(false) {
-            ("ladder", "must be a block that is not solid")
+            ("ladder", "a ladder must have block.solid = false")
         } else if item.door && item.storage.is_some() {
-            ("door", "cannot be a storage")
+            ("door", "a door cannot also be a storage")
         // A slope is drawn as a cube with a part cut off, which must be solid to be walked on.
         } else if slopes.is_some() && is_solid != Some(true) {
-            ("block.slopes", "must be on a solid block")
+            ("block.slopes", "slopes must have block.solid = true")
         } else if slopes.is_some() && look.is_some_and(|look| !look.pattern.is_cube()) {
-            ("block.slopes", "must be on a block that looks like a cube")
+            ("block.slopes", NO_CUBE)
         } else if inside.is_some_and(|inside| !inside.pattern.is_cube()) {
-            ("block.slopes.inside.pattern", "must look like a cube")
+            ("block.slopes.inside.pattern", NO_CUBE)
         } else if slopes.is_some_and(|slopes| !(0.1..=1.0).contains(&slopes.thickness)) {
-            ("block.slopes.thickness", "must be from 0.1 to 1")
+            ("block.slopes.thickness", "thickness must be from 0.1 to 1")
         } else {
             return None;
         };
-        Some((field.to_owned(), problem))
+        Some((path.to_owned(), problem.to_owned()))
     }
 
-    fn check_references(&self) -> Result<(), CatalogError> {
-        for recipe in &self.recipes {
-            for id in recipe.inputs.keys().chain([&recipe.output.item]) {
-                if self.item(id).is_none() {
-                    return Err(CatalogError::UnknownItem {
-                        output: recipe.output.item.clone(),
-                        item: id.clone(),
-                    });
-                }
-            }
+    /// Why recipes cannot use the item, if so. A design rule, not a technical limit. Nothing else
+    /// relies on it.
+    fn not_raw(&self, id: &str) -> Option<String> {
+        if self.item(id).is_some_and(|item| item.raw) {
+            return None;
         }
-        Ok(())
-    }
-
-    /// A recipe without inputs would create items from nothing.
-    fn check_inputs_exist(&self) -> Result<(), CatalogError> {
-        match self.recipes.iter().find(|recipe| recipe.inputs.is_empty()) {
-            Some(recipe) => Err(CatalogError::NoInputs {
-                output: recipe.output.item.clone(),
-            }),
-            None => Ok(()),
-        }
-    }
-
-    /// A design rule, not a technical limit. Nothing else relies on it.
-    fn check_inputs_are_raw(&self) -> Result<(), CatalogError> {
-        for recipe in &self.recipes {
-            for id in recipe.inputs.keys() {
-                if !self.item(id).is_some_and(|item| item.raw) {
-                    return Err(CatalogError::InputNotRaw {
-                        output: recipe.output.item.clone(),
-                        input: id.clone(),
-                    });
-                }
-            }
-        }
-        Ok(())
+        let raw = self.items.iter().filter(|item| item.raw);
+        let raw: Vec<_> = raw.map(|item| item.id.as_str()).collect();
+        let raw = raw.join(", ");
+        Some(format!("a recipe cannot use \"{id}\". It can use: {raw}"))
     }
 
     /// All items in file order, including retired ones.
@@ -455,63 +464,210 @@ impl Catalog {
     }
 }
 
-#[derive(Debug)]
-pub enum CatalogError {
-    /// The items text is not valid TOML or has wrong, missing or unknown fields.
-    Items(toml::de::Error),
-    /// The recipes text is not valid TOML or has wrong, missing or unknown fields.
-    /// This includes counts of zero.
-    Recipes(toml::de::Error),
-    DuplicateItem(String),
-    /// A field of an item breaks a rule.
-    WrongItem {
-        item: String,
-        /// Path in the data of the item, such as `block.dig.seconds`.
-        field: String,
-        problem: &'static str,
-    },
-    UnknownItem {
-        output: String,
-        item: String,
-    },
-    NoInputs {
-        output: String,
-    },
-    InputNotRaw {
-        output: String,
-        input: String,
-    },
+const NOT_A_COLOR: &str = "is not a color";
+const NO_CUBE: &str =
+    "slopes cannot have one of these patterns: leaves, plant, glass, door, ladder";
+
+/// A mistake in the file of an item, explained for people who do not program.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CatalogError {
+    /// The ID of the item, which is the name of its file.
+    pub item: String,
+    /// The number of the line, from 1, and what is in it. Not if something is missing that could be
+    /// in any line.
+    pub line: Option<(usize, String)>,
+    /// What is wrong, and what is allowed.
+    pub problem: String,
+}
+
+impl CatalogError {
+    /// `start` is where the mistake starts in the text, if it is in one place.
+    fn new(item: &str, text: &str, start: Option<usize>, problem: String) -> Self {
+        let line = start.map(|start| {
+            // Something that is missing at the end belongs to the last line with text.
+            let before = text.get(..start.min(text.trim_end().len()));
+            let number = before.unwrap_or_default().matches('\n').count();
+            let line = text.lines().nth(number).unwrap_or_default();
+            (number + 1, line.trim().to_owned())
+        });
+        Self {
+            item: item.to_owned(),
+            line,
+            problem,
+        }
+    }
 }
 
 impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Items(error) => write!(f, "invalid items: {error}"),
-            Self::Recipes(error) => write!(f, "invalid recipes: {error}"),
-            Self::DuplicateItem(id) => write!(f, "item ID \"{id}\" is used twice"),
-            Self::WrongItem {
-                item,
-                field,
-                problem,
-            } => write!(f, "invalid item \"{item}\": {field} {problem}"),
-            Self::UnknownItem { output, item } => {
-                write!(
-                    f,
-                    "recipe for \"{output}\" refers to unknown item \"{item}\""
-                )
-            }
-            Self::NoInputs { output } => write!(f, "recipe for \"{output}\" has no inputs"),
-            Self::InputNotRaw { output, input } => {
-                write!(
-                    f,
-                    "recipe for \"{output}\" uses \"{input}\", which is not raw"
-                )
-            }
+        let Self {
+            item,
+            line,
+            problem,
+        } = self;
+        match line {
+            Some((number, line)) => write!(f, "{item}.toml, line {number}: {problem}\n    {line}"),
+            None => write!(f, "{item}.toml: {problem}"),
         }
     }
 }
 
 impl std::error::Error for CatalogError {}
+
+/// Where the last part of a path such as `block.look.colors` starts that is in the text.
+fn start_of(text: &str, path: &str) -> Option<usize> {
+    let table = DeTable::parse(text).ok()?;
+    let mut value = &DeValue::Table(table.into_inner());
+    let mut start = None;
+    for part in path.split('.') {
+        let next = match value {
+            DeValue::Table(table) => (table.get_key_value(part))
+                .map(|(name, value)| (name.span().start, value.get_ref())),
+            DeValue::Array(list) => (part.parse().ok())
+                .and_then(|number: usize| list.get(number))
+                .map(|value| (value.span().start, value.get_ref())),
+            _ => None,
+        };
+        let Some(next) = next else { break };
+        (start, value) = (Some(next.0), next.1);
+    }
+    start
+}
+
+/// Where the list or group starts that is still open at the end of the text, and its bracket.
+fn open_bracket(text: &str) -> Option<(usize, char)> {
+    let mut open = Vec::new();
+    let mut quote = None;
+    let mut is_line_start = true;
+    let mut chars = text.char_indices();
+    while let Some((start, char)) = chars.next() {
+        match char {
+            '\n' => (quote, is_line_start) = (None, true),
+            '\\' if quote == Some('"') => _ = chars.next(),
+            _ if quote.is_some() => quote = quote.filter(|quote| *quote != char),
+            '"' | '\'' => quote = Some(char),
+            // Comments, and lines like `[block.look]`.
+            '#' | '[' if char == '#' || is_line_start && open.is_empty() => {
+                is_line_start = chars.any(|(_, char)| char == '\n');
+            }
+            '[' | '{' => open.push((start, char)),
+            ']' | '}' => _ = open.pop(),
+            _ => is_line_start &= char.is_whitespace(),
+        }
+    }
+    open.pop()
+}
+
+/// Where the mistake is and how to write it, if the text does not follow the rules of TOML.
+fn unreadable(error: &toml::de::Error, text: &str) -> Option<(Option<usize>, String)> {
+    let is_toml = |text: &str| DeTable::parse(text).is_ok();
+    let message = error.message();
+    if is_toml(text) || message.starts_with("duplicate key") {
+        return None;
+    }
+    let start = error.span().unwrap_or_default().start;
+    let before = text.get(..start).unwrap_or_default();
+    let line_start = before.rfind('\n').map_or(0, |end| end + 1);
+    let line = text[line_start..].lines().next().unwrap_or_default();
+    let value = before[line_start..].rfind('=');
+    let value = value.map_or("", |equals| line[equals + 1..].trim_start());
+    let end = value.char_indices().find(|&(at, char)| match char {
+        // `0,04` is one wrong number, but `4,coal` is a number and what comes next.
+        ',' => !value[at + 1..].starts_with(|next: char| next.is_ascii_digit()),
+        _ => " }]".contains(char),
+    });
+    let value = end.map_or(value, |(end, _)| &value[..end]);
+    let is_number = value.starts_with(|char: char| char.is_ascii_digit() || "+-.".contains(char));
+
+    let (start, problem) = if text.starts_with("{\\rtf") {
+        let problem = "this file is not plain text. Save it as plain text";
+        (start, problem.to_owned())
+    } else if message.starts_with("invalid basic string") {
+        let problem = "a quote \" is missing at the end of the text";
+        (start, problem.to_owned())
+    } else if is_number && !is_toml(&format!("a = {value}")) {
+        let problem = "is not a number. Write numbers like 4 or 0.5, with a point and nothing else";
+        (start, format!("{value} {problem}"))
+    } else if let Some((start, bracket)) = open_bracket(before) {
+        let problem = if bracket == '[' {
+            "this list needs a ] at the end, a , between its parts, and quotes around each color, \
+             such as [\"#a5aeb0\", \"#bac1bf\"]"
+        } else {
+            "this group needs a } at the end, a , between its parts, and in each part a name \
+             without spaces, = and a value, such as { wood = 4, stone = 2 }"
+        };
+        (start, problem.to_owned())
+    } else if line.trim_start().starts_with('[') {
+        let problem = "write it like [block.look] or [[recipe]], with as many ] as [";
+        (start, problem.to_owned())
+    } else {
+        let problem = "a line must look like name = \"Stone\" or light = 4 or raw = true, with \
+                       straight quotes around text";
+        (start, format!("{problem} ({message})"))
+    };
+    Some((Some(start), problem))
+}
+
+/// Says in plain words why the text could not be read. Words that are not known here stay as they
+/// are.
+fn explain(error: &toml::de::Error, text: &str) -> String {
+    let message = error.message();
+    let span = error.span().unwrap_or_default();
+    let found = text.get(span.clone()).unwrap_or_default();
+    let found = found.lines().next().unwrap_or_default();
+    // The names in it are between backticks.
+    let (what, expected) = message.split_once(", expected ").unwrap_or((message, ""));
+    let names = || {
+        let names = expected.trim_start_matches("one of ");
+        names.replace('`', "").replace(" or ", ", ")
+    };
+    let what = what.split(['`', ':']).next().unwrap_or_default().trim();
+    let needed = match expected {
+        "a string" => "text in quotes, such as \"Stone\"",
+        "a boolean" => "true or false, without quotes",
+        "i64" => "a whole number, such as 4",
+        // Only the limit of a storage.
+        "u32" => "a whole number from 1 to 1000000",
+        "a nonzero u32" => "a whole number from 1 to 4294967295",
+        "f32" | "f64" => "a number, such as 0.5",
+        "a sequence" if found.starts_with('[') => "between two brackets: [[recipe]]",
+        "a sequence" => "a list, such as [\"#a5aeb0\", \"#bac1bf\"]",
+        _ => "a group in { }, such as { wood = 4 }",
+    };
+    match what {
+        "unknown field" => {
+            // It is about the whole item if it is known there.
+            let above = toml::from_str::<Item>(&format!("{found} = 0"));
+            let is_known = above.is_err_and(|error| !error.message().starts_with("unknown field"));
+            let hint = if is_known {
+                ". Lines about the whole item must be above the first line that starts with ["
+            } else {
+                ""
+            };
+            format!(
+                "\"{found}\" is not known here. Known are: {}{hint}",
+                names()
+            )
+        }
+        "unknown variant" => format!("{found} is not known. Choose one of: {}", names()),
+        "missing field" => {
+            let name = message.split('`').nth(1).unwrap_or_default();
+            // `solid` is missing in `[block]`, but it is `block.solid` above `[block.look]`.
+            let is_name = found.starts_with(char::is_alphabetic);
+            let name = if is_name {
+                &format!("{found}.{name}")
+            } else {
+                name
+            };
+            format!("\"{name}\" is missing. Write {name} = and then a value")
+        }
+        "invalid type" | "invalid value" => format!("{found} must be {needed}"),
+        "wanted string or table" => format!("{found} must be text in quotes"),
+        "duplicate key" => format!("\"{found}\" is there twice. Keep only one of them"),
+        _ if message.contains(NOT_A_COLOR) => message.to_owned(),
+        _ => format!("this cannot be read: {message}"),
+    }
+}
 
 /// The number for air, which is not an item. Also the only block value for it.
 pub const AIR: u16 = 0;

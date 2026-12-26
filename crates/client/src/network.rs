@@ -416,11 +416,15 @@ fn read_welcome(
     welcome: Welcome,
     outbound: UnboundedSender<client_message::Message>,
 ) -> Result<(Joined, Items), String> {
-    let numbers = (welcome.item_numbers.into_iter())
-        .map(|(number, id)| Ok((u16::try_from(number).map_err(|_| "a block number")?, id)))
+    let files = welcome.item_files();
+    let numbers = (welcome.item_numbers.iter())
+        .map(|(number, id)| {
+            let number = u16::try_from(*number).map_err(|_| "a block number")?;
+            Ok((number, id.clone()))
+        })
         .collect::<Result<BTreeMap<_, _>, &str>>()?;
-    let world = World::parse(&welcome.items, &welcome.recipes, &welcome.movement, numbers)
-        .map_err(|error| error.to_string())?;
+    let world =
+        World::parse(&files, &welcome.movement, numbers).map_err(|error| error.to_string())?;
     let building =
         building::Settings::parse(&welcome.building).map_err(|error| error.to_string())?;
     let items = Items {
@@ -592,7 +596,7 @@ mod tests {
     use server_message::Message;
 
     use super::*;
-    use crate::world::tests::{BUILDING, ITEMS, MOVEMENT, RECIPES};
+    use crate::world::tests::{BUILDING, MOVEMENT, item_files};
 
     const ORIGIN: Option<Vector> = Some(Vector {
         x: 1.0,
@@ -604,8 +608,7 @@ mod tests {
         Welcome {
             player_id: 1,
             spawn: ORIGIN,
-            items: ITEMS.to_owned(),
-            recipes: RECIPES.to_owned(),
+            items: item_files(),
             movement: MOVEMENT.to_owned(),
             item_numbers: [(1, "something new".to_owned())].into(),
             clock: Some(clock()),
@@ -669,7 +672,7 @@ mod tests {
         invalid(|welcome| *welcome = Welcome::default());
         invalid(|welcome| welcome.spawn = None);
         invalid(|welcome| welcome.spawn.as_mut().unwrap().y = f64::NAN);
-        invalid(|welcome| welcome.items = "[[item]]".to_owned());
+        invalid(|welcome| welcome.items[0].text = "raw = true".to_owned());
         invalid(|welcome| welcome.movement = String::new());
         invalid(|welcome| welcome.clock = None);
         invalid(|welcome| welcome.clock.as_mut().unwrap().time = f64::NAN);

@@ -315,10 +315,11 @@ fn draw_tip(painter: &Painter, center: Pos2, direction: Vec2, size: f32, line: S
 
 #[cfg(test)]
 pub mod tests {
+    use game_core::catalog::ITEMS;
+
     use super::*;
     use crate::menu::tests::Page;
     use crate::page;
-    use crate::world::tests::{ITEMS, RECIPES};
 
     /// Clicks a button of an item: on the left or upper side, which puts it in, or on the other.
     pub fn click(page: &mut Page, put_in: bool, item: &str, button: &str) {
@@ -375,7 +376,7 @@ pub mod tests {
 
     #[test]
     fn a_click_moves_1_or_10_or_all_that_fits() {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let [wood, coal] = ["wood", "coal"].map(|id| u32::from(numbers.number(id).unwrap()));
@@ -415,7 +416,7 @@ pub mod tests {
 
     #[test]
     fn a_click_is_never_for_an_item_that_has_just_moved_there() {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut shown = page(&catalog, &[("wood", 1), ("stone", 9)], &[]);
         let at = find_button(&mut shown, true, "Wood", "1");
         shown.button(at, true);
@@ -430,7 +431,7 @@ pub mod tests {
 
     #[test]
     fn a_full_side_takes_nothing_and_an_empty_one_says_so() {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut full = page(&catalog, &[("wood", 1000)], &[("coal", 5000)]);
         for (put_in, name) in [(true, "Wood"), (false, "Coal")] {
             for button in ["1", "10", "All"] {
@@ -450,9 +451,10 @@ pub mod tests {
     #[test]
     fn nothing_overlaps_in_windows_of_all_sizes() {
         let long = "Wood that has a much longer name than all other items";
-        let items = ITEMS.replace("\"Wood\"", &format!("\"{long}\""));
-        assert!(items.contains(long));
-        let catalog = Catalog::parse(&items, RECIPES).unwrap();
+        let items = ITEMS.iter();
+        let items = items.map(|(id, text)| (id, text.replace("\"Wood\"", &format!("\"{long}\""))));
+        let catalog = Catalog::parse(&items.collect::<Vec<_>>()).unwrap();
+        assert_eq!(catalog.item("wood").unwrap().name, long);
         let carried = ["wood", "stone", "ore", "fiber", "coal"].map(|id| (id, 40));
         let stored = ["wood", "stone_brick", "metal_block", "coal"].map(|id| (id, 1240));
         for (wide, high) in [

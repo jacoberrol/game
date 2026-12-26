@@ -171,7 +171,7 @@ fn on_screen(camera: &Camera, point: Vec3, screen: Rect) -> Option<Pos2> {
 
 #[cfg(test)]
 mod tests {
-    use game_core::catalog::{Catalog, ItemNumbers, Pattern};
+    use game_core::catalog::{Catalog, ITEMS, ItemNumbers, Pattern};
     use game_core::chunk::Chunk;
     use game_core::movement::Spaces;
     use game_core::position::LocalPos;
@@ -180,11 +180,10 @@ mod tests {
     use glam::IVec2;
 
     use super::*;
-    use crate::world::tests::{ITEMS, RECIPES};
 
     /// Land with a wall of a block with this pattern, 1 thick and 3 high, at z = 10.
     fn wall_of(pattern: Pattern) -> Terrain {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let pattern_of = |id: &str| Some(catalog.item(id)?.block.as_ref()?.look.as_ref()?.pattern);

@@ -1,0 +1,7 @@
+name = "Extractor"
+category = "machines"
+material = "metal"
+
+[[recipe]]
+count = 1
+inputs = { wood = 40, stone = 40, ore = 60, fiber = 10, coal = 20 }

@@ -1,0 +1,14 @@
+name = "Planks"
+category = "building"
+material = "wood"
+block.solid = true
+block.dig = { seconds = 1.0, gives = { planks = 1 } }
+
+[block.look]
+pattern = "planks"
+colors = ["#dcae74", "#e8c491"]
+rounding = 0.04
+
+[[recipe]]
+count = 4
+inputs = { wood = 1 }

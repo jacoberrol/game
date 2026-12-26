@@ -30,7 +30,7 @@ mod tests {
     use super::*;
     use crate::simulation::STEPS_PER_SAVE;
     use crate::simulation::tests::game::*;
-    use crate::{CatalogText, Config};
+    use crate::{Config, built_in_items};
 
     #[test]
     fn crafting_takes_the_inputs_and_gives_the_output_and_is_told_and_saved() {
@@ -71,13 +71,12 @@ mod tests {
 
     #[test]
     fn crafts_that_are_not_allowed_change_nothing() {
-        let mut catalog = CatalogText::default();
-        catalog.items += "[[item]]\nid = \"old\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"\n\
-                          retired = true\n";
-        catalog.recipes += "[[recipe]]\noutput = { item = \"old\", count = 1 }\n\
-                            inputs = { wood = 1 }\n";
+        let mut items = built_in_items();
+        let old = "name = \"\"\ncategory = \"\"\nretired = true\n\
+                   [[recipe]]\ncount = 1\ninputs = { wood = 1 }";
+        items.push(("old".to_owned(), old.to_owned()));
         let mut game = Game::with(Config {
-            catalog,
+            items,
             ..Config::default()
         });
         let mut client = game.join("Ann");

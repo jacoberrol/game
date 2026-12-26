@@ -198,13 +198,16 @@ mod tests {
 
     /// Blocks `b0` to `b11`, of which the last can be made, and a tool.
     fn catalog() -> Catalog {
-        let item = |id: &str| {
-            format!("[[item]]\nid = \"{id}\"\nname = \"{id}\"\ncategory = \"\"\ntexture = \"\"\n")
+        let item = |id: &str, more: &str| {
+            (
+                id.to_owned(),
+                format!("name = \"{id}\"\ncategory = \"\"\n{more}"),
+            )
         };
-        let blocks = (0..12).map(|n| item(&format!("b{n}")) + "block.solid = true\n");
-        let items = item("tool") + "raw = true\n" + &blocks.collect::<String>();
-        let recipe = "[[recipe]]\noutput = { item = \"b11\", count = 1 }\ninputs = { tool = 1 }\n";
-        Catalog::parse(&items, recipe).unwrap()
+        let mut items = vec![item("tool", "raw = true")];
+        items.extend((0..12).map(|n| item(&format!("b{n}"), "block.solid = true\n")));
+        items[12].1 += "[[recipe]]\ncount = 1\ninputs = { tool = 1 }";
+        Catalog::parse(&items).unwrap()
     }
 
     fn update(bar: &mut Bar, items: &[&str]) {

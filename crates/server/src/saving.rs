@@ -18,7 +18,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::world::GENERATOR_THREADS;
-use crate::{CatalogText, log, simulation};
+use crate::{ItemFiles, built_in_items, log, simulation};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -170,7 +170,7 @@ impl<K: Eq + Hash> Unsaved<K> {
 /// An open world file. No other server can use it until this and everything made from it is
 /// dropped.
 pub struct WorldFile {
-    pub(crate) catalog: CatalogText,
+    pub(crate) items: ItemFiles,
     pub(crate) seed: u64,
     pub(crate) numbers: ItemNumbers,
     pub(crate) players: HashMap<String, PlayerState>,
@@ -251,27 +251,27 @@ impl WorldFile {
     /// Opens the world at `path`, or creates it with `seed`. It is an error if an existing world
     /// has another seed.
     pub fn open(path: &Path, seed: Option<u64>) -> Result<Self, Error> {
-        Self::open_with_catalog(path, seed, CatalogText::default())
+        Self::open_with_items(path, seed, built_in_items())
     }
 
     /// Like [`open`](Self::open), but with other items and recipes. Items that the world does not
     /// know yet are added to it.
-    pub fn open_with_catalog(
+    pub fn open_with_items(
         path: &Path,
         seed: Option<u64>,
-        catalog: CatalogText,
+        items: ItemFiles,
     ) -> Result<Self, Error> {
-        Self::open_with(path, seed, catalog, MIGRATIONS)
+        Self::open_with(path, seed, items, MIGRATIONS)
             .map_err(|error| format!("cannot open the world {}: {error}", path.display()).into())
     }
 
     fn open_with(
         path: &Path,
         seed: Option<u64>,
-        catalog: CatalogText,
+        items: ItemFiles,
         migrations: &[&str],
     ) -> Result<Self, Error> {
-        let items = catalog.parse()?;
+        let catalog = Catalog::parse(&items)?;
         if !path.try_exists()? {
             // SQLite takes an empty file for a new database.
             OpenOptions::new().append(true).create(true).open(path)?;
@@ -302,7 +302,7 @@ impl WorldFile {
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", migrations.len() as i64)?;
         let seed = load_seed(&transaction, version == 0, seed)?;
-        let numbers = load_numbers(&transaction, &items)?;
+        let numbers = load_numbers(&transaction, &catalog)?;
         let players = load_players(&transaction, &numbers)?;
         let storages = load_storages(&transaction, &numbers)?;
         transaction.commit()?;
@@ -311,7 +311,7 @@ impl WorldFile {
             .map(|_| open_reader(&path))
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            catalog,
+            items,
             seed,
             numbers,
             players,
@@ -662,14 +662,11 @@ mod tests {
     const VERSION_4: &str = include_str!("../tests/worlds/version-4.sql");
     const VERSION_5: &str = include_str!("../tests/worlds/version-5.sql");
 
-    fn catalog(ids: &[&str]) -> CatalogText {
-        let item = |id| {
-            format!("[[item]]\nid = \"{id}\"\nname = \"{id}\"\ncategory = \"c\"\ntexture = \"t\"\n")
-        };
-        CatalogText {
-            items: ids.iter().map(item).collect(),
-            recipes: "recipe = []".to_owned(),
-        }
+    fn items(ids: &[&str]) -> ItemFiles {
+        let text = "name = \"\"\ncategory = \"\"";
+        ids.iter()
+            .map(|id| (id.to_string(), text.to_owned()))
+            .collect()
     }
 
     /// A folder with a file made from SQL.
@@ -702,7 +699,7 @@ mod tests {
     fn items_keep_their_numbers_when_the_catalog_changes() {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
-        let open = |ids| WorldFile::open_with(&path, None, catalog(ids), MIGRATIONS).unwrap();
+        let open = |ids| WorldFile::open_with(&path, None, items(ids), MIGRATIONS).unwrap();
         let entries = |world: &WorldFile| -> Vec<_> {
             let entries = world.numbers.entries();
             entries
@@ -970,7 +967,7 @@ mod tests {
             MIGRATIONS[4],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
-        let open = |seed| WorldFile::open_with(&path, seed, catalog(&["stone"]), &newer);
+        let open = |seed| WorldFile::open_with(&path, seed, items(&["stone"]), &newer);
 
         assert_eq!(open(None).unwrap().players.len(), 1);
 
@@ -1004,7 +1001,7 @@ mod tests {
         error(WorldFile::open_with(
             &path,
             None,
-            catalog(&["stone"]),
+            items(&["stone"]),
             &broken,
         ));
 

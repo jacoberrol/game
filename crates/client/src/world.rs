@@ -18,15 +18,14 @@ pub struct World {
 }
 
 impl World {
-    /// Reads the text of the catalog and movement files, which may be untrusted, and the
-    /// item ID of each block number.
+    /// Reads the files of items and the movement file, which may be untrusted, and the item ID
+    /// of each block number.
     pub fn parse(
-        items: &str,
-        recipes: &str,
+        items: &[(impl AsRef<str>, impl AsRef<str>)],
         movement: &str,
         numbers: impl IntoIterator<Item = (u16, String)>,
     ) -> Result<Self, Box<dyn Error>> {
-        let catalog = Catalog::parse(items, recipes)?;
+        let catalog = Catalog::parse(items)?;
         let numbers = ItemNumbers::from_entries(numbers)?;
         let spaces = Spaces::new(&catalog, &numbers);
         let (looks, materials) = looks(&catalog, &numbers, &spaces);
@@ -43,8 +42,18 @@ impl World {
 
 #[cfg(test)]
 pub mod tests {
-    pub const ITEMS: &str = include_str!("../../../data/items.toml");
-    pub const RECIPES: &str = include_str!("../../../data/recipes.toml");
+    use game_core::catalog::ITEMS;
+    use game_proto::ItemFile;
+
     pub const MOVEMENT: &str = include_str!("../../../data/movement.toml");
     pub const BUILDING: &str = include_str!("../../../data/building.toml");
+
+    /// All items, as the server sends them.
+    pub fn item_files() -> Vec<ItemFile> {
+        let file = |&(id, text): &(&str, &str)| ItemFile {
+            id: id.to_owned(),
+            text: text.to_owned(),
+        };
+        ITEMS.iter().map(file).collect()
+    }
 }

@@ -22,7 +22,7 @@ later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
 
 ```
 proto/game.proto     network protocol
-data/                blocks, recipes, world generation, clock, people, economy numbers
+data/                items with their recipes, world generation, clock, people, economy numbers
 crates/core/         chunks, world generation, movement, clock, recipes, economy; no I/O
 crates/proto/        generated protocol code
 crates/server/       simulation loop, network, SQLite
@@ -42,30 +42,24 @@ docs/                these documents
 ## Items and recipes
 
 New items and recipes must be easy to add. The code never names a specific item; it reads
-a catalog from `data/`.
+a catalog from `data/items/`, with one file for each item. The name of the file is its ID.
 
 ```toml
-[[item]]
-id = "lantern"
+# data/items/lantern.toml
 name = "Lantern"
 category = "lighting"
-texture = "lantern"
-block = { solid = true }
+material = "metal"
 light = 12
-
-[[item]]
-id = "stone_brick"
-name = "Stone brick"
-category = "building"
-texture = "stone_brick"
 block.solid = true
-[item.block.look]
-pattern = "brick"
-colors = ["#c8bfae", "#d9d1c0", "#938b82"]
-rounding = 0.04
+block.dig = { seconds = 0.5, gives = { lantern = 1 } }
+
+[block.look]
+pattern = "lamp"
+colors = ["#54484c", "#ffd37a", "#f0a04c"]
+rounding = 0.1
 
 [[recipe]]
-output = { item = "lantern", count = 1 }
+count = 1
 inputs = { ore = 1, coal = 1 }
 ```
 
@@ -105,14 +99,19 @@ inputs = { ore = 1, coal = 1 }
 - **`material`** is what the item sounds like: `earth`, `stone`, `wood`, `metal`, `glass`, `cloth`
   or `leaves`. An item without one sounds like `earth`. How a material sounds is in code, in
   `crates/client/src/sound.rs`.
-- **`texture`** is required but not used. It is left from an earlier look of the game.
 - **The server sends the catalog when a player joins.** New items therefore appear without a
   client update, also in an existing world. A test in `crates/client/src/session.rs` does this.
   The crafting menu, market and workshops are all built from the catalog.
 - **IDs are permanent.** Items have text IDs. Each world saves its own mapping from text ID
   to the compact number stored in chunks, so adding or reordering items never corrupts a
-  save. The protocol uses these numbers, never a fixed list of items. Every ID is listed in
-  `data/published_ids.txt`, and a test fails if one disappears.
+  save. The protocol uses these numbers, never a fixed list of items.
+- **`data/published_ids.txt` lists every ID, in the order of the game:** of the menu, of the recipes
+  and of the numbers in a new world. A new item goes at the end. A test fails for a file without a
+  line and for a line without a file.
+- **The files are built into the server and the tests** by `crates/core/build.rs`, as
+  `game_core::catalog::ITEMS`, so no list of files is in the code.
+- **A mistake in a file is explained in plain words,** with the file, the line and what is allowed.
+  `CatalogError` in `crates/core/src/catalog.rs` does this also for what the TOML reader finds.
 - **Items are retired, not deleted.** A retired item can't be crafted, but existing ones
   still work. The bottom of the world (`bottom` in `data/worldgen.toml`) is retired from the
   start, which keeps it out of the endless inventory of solo players too.
@@ -311,7 +310,7 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
 
 - The first client message must be `Hello` with the server's protocol version, a name of
   1 to 24 characters and, for a server with [logins](#login), an invite code or a token. The server answers with `Welcome`: the player's ID, the spawn point,
-  the text of the catalog, movement and building files, the world's block numbers, the
+  the files of all items, the movement and building files, the world's block numbers, the
   [clock](#clock), what the player carries and where the player looked when leaving.
 - Position updates name the last input they include and hold the player's own exact state,
   so that the client can predict its movement. Everything that this input changed was sent before,

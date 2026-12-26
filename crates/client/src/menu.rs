@@ -356,10 +356,10 @@ fn draw_button(ui: &mut Ui, rect: Rect, text: &str, recipe: u32, is_once: bool) 
 pub mod tests {
     use egui::{Context, Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton};
     use egui::{FontId, RawInput, Shape, TouchPhase};
+    use game_core::catalog::ITEMS;
 
     use super::*;
     use crate::page::{self, is_typing, thousands};
-    use crate::world::tests::{ITEMS, RECIPES};
 
     /// A page without a window.
     pub struct Page {
@@ -505,7 +505,7 @@ pub mod tests {
     }
 
     fn catalog() -> Catalog {
-        Catalog::parse(ITEMS, RECIPES).unwrap()
+        Catalog::parse(ITEMS).unwrap()
     }
 
     /// Where a recipe is in the catalog.
@@ -518,15 +518,11 @@ pub mod tests {
 
     #[test]
     fn categories_come_in_the_order_of_the_items() {
-        let item = |id: &str| {
-            format!("[[item]]\nid = \"{id}\"\nname = \"\"\ncategory = \"{id}\"\ntexture = \"\"\n")
-        };
-        let items = item("first") + &item("second") + &item("ore") + "raw = true\n";
-        let recipe = |id: &str| {
-            format!("[[recipe]]\noutput = {{ item = \"{id}\", count = 1 }}\ninputs.ore = 1\n")
-        };
-        let recipes = recipe("second") + &recipe("first");
-        let catalog = Catalog::parse(&items, &recipes).unwrap();
+        let recipe = "[[recipe]]\ncount = 1\ninputs.ore = 1";
+        let files = [("first", recipe), ("second", recipe), ("ore", "raw = true")];
+        let files =
+            files.map(|(id, more)| (id, format!("name = \"\"\ncategory = \"{id}\"\n{more}")));
+        let catalog = Catalog::parse(&files).unwrap();
         let menu = Menu::new(
             &Icons::not_drawn(&catalog),
             &catalog,
@@ -613,22 +609,17 @@ pub mod tests {
 
     /// Many recipes, and a retired one in front of them.
     fn many() -> Catalog {
-        let mut items = "[[item]]\nid = \"mud\"\nname = \"Mud\"\ncategory = \"earth\"\n\
-                         texture = \"\"\nraw = true\n"
-            .to_owned();
-        let mut recipes = String::new();
+        let mud = "name = \"Mud\"\ncategory = \"earth\"\nraw = true";
+        let mut items = vec![("mud".to_owned(), mud.to_owned())];
         for number in 0..=200 {
-            items += &format!(
-                "[[item]]\nid = \"thing_{number}\"\nname = \"Thing {number}\"\n\
-                 category = \"things\"\ntexture = \"\"\nretired = {}\n",
+            let text = format!(
+                "name = \"Thing {number}\"\ncategory = \"things\"\nretired = {}\n\
+                 [[recipe]]\ncount = 1\ninputs = {{ mud = 1 }}",
                 number == 0
             );
-            recipes += &format!(
-                "[[recipe]]\noutput = {{ item = \"thing_{number}\", count = 1 }}\n\
-                 inputs = {{ mud = 1 }}\n"
-            );
+            items.push((format!("thing_{number}"), text));
         }
-        Catalog::parse(&items, &recipes).unwrap()
+        Catalog::parse(&items).unwrap()
     }
 
     #[test]
@@ -664,10 +655,14 @@ pub mod tests {
     #[test]
     fn nothing_overlaps_in_windows_of_all_sizes() {
         let [long, longer] = ["Wood from far away", "Planks that have a much longer name"];
-        let items = (ITEMS.replace("\"Wood\"", &format!("\"{long}\"")))
-            .replace("\"Planks\"", &format!("\"{longer} than all other items\""));
-        assert!(items.contains(long) && items.contains(longer));
-        let catalog = Catalog::parse(&items, RECIPES).unwrap();
+        let items = ITEMS.iter().map(|(id, text)| {
+            let text = (text.replace("\"Wood\"", &format!("\"{long}\"")))
+                .replace("\"Planks\"", &format!("\"{longer} than all other items\""));
+            (id, text)
+        });
+        let catalog = Catalog::parse(&items.collect::<Vec<_>>()).unwrap();
+        assert_eq!(catalog.item("wood").unwrap().name, long);
+        assert!(catalog.item("planks").unwrap().name.starts_with(longer));
         let carried = [
             ("wood", 34),
             ("stone", 52),

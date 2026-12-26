@@ -19,6 +19,7 @@ use game_draw::{
     Camera, Daylight, Figure, Gpu, Highlight, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
     chunk_positions, columns_in_view,
 };
+use game_server::{ItemFiles, built_in_items};
 use glam::{IVec2, IVec3, Vec3};
 use serde::Deserialize;
 
@@ -33,8 +34,6 @@ use crate::page::{self, Page};
 use crate::storage::StoragePage;
 use crate::world::World;
 
-const ITEMS: &str = include_str!("../../../data/items.toml");
-const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
 const BUILDING: &str = include_str!("../../../data/building.toml");
@@ -346,8 +345,8 @@ impl Studio {
             mapped_at_creation: false,
         });
 
-        let (items, recipes) = with_more_recipes(options.recipes);
-        let catalog = Catalog::parse(&items, &recipes)?;
+        let items = with_more_items(options.recipes);
+        let catalog = Catalog::parse(&items)?;
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog)?;
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog)?;
@@ -355,7 +354,7 @@ impl Studio {
         let entries = numbers
             .entries()
             .map(|(number, id)| (number, id.to_owned()));
-        let world = World::parse(&items, &recipes, MOVEMENT, entries)?;
+        let world = World::parse(&items, MOVEMENT, entries)?;
 
         let spawn = generator.spawn();
         let spawn = Vec3::new(spawn.x() as f32, spawn.y() as f32, spawn.z() as f32) + 0.5;
@@ -708,9 +707,9 @@ fn sample_stored(catalog: &Catalog, limit: u32, total: u32) -> Inventory {
     Inventory::with_items(limit, items).expect("all of them together are a u32")
 }
 
-/// The text of the items and recipes, with some that are made up.
-fn with_more_recipes(count: u32) -> (String, String) {
-    let (mut items, mut recipes) = (ITEMS.to_owned(), RECIPES.to_owned());
+/// The files of all items, and of some with recipes that are made up.
+fn with_more_items(count: u32) -> ItemFiles {
+    let mut items = built_in_items();
     let kinds = [
         "Bench",
         "Fence",
@@ -721,25 +720,18 @@ fn with_more_recipes(count: u32) -> (String, String) {
     for number in 1..=count {
         let kind = kinds[number as usize % kinds.len()];
         let category = ["furniture", "garden", "building"][number as usize % 3];
-        items += &format!(
-            "[[item]]\nid = \"sample_{number}\"\nname = \"{kind} {number}\"\n\
-             category = \"{category}\"\ntexture = \"none\"\n{}",
-            // Some that cannot be placed.
-            if number % 4 == 0 {
-                ""
-            } else {
-                "block.solid = true\n"
-            }
-        );
-        recipes += &format!(
-            "[[recipe]]\noutput = {{ item = \"sample_{number}\", count = {} }}\n\
-             inputs = {{ wood = {}, stone = {} }}\n",
+        // Some cannot be placed.
+        let block = ["", "block.solid = true\n"][usize::from(number % 4 != 0)];
+        let text = format!(
+            "name = \"{kind} {number}\"\ncategory = \"{category}\"\n{block}\
+             [[recipe]]\ncount = {}\ninputs = {{ wood = {}, stone = {} }}",
             number % 4 + 1,
             number % 50 + 1,
             number * 7 % 60 + 1
         );
+        items.push((format!("sample_{number}"), text));
     }
-    (items, recipes)
+    items
 }
 
 /// Twelve people on three steps: from the front, the side and the back.
@@ -898,14 +890,14 @@ fn encode_png(pixels: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
 
 #[cfg(test)]
 mod tests {
-    use game_core::catalog::Pattern;
+    use game_core::catalog::{ITEMS, Pattern};
 
     use super::*;
 
     #[test]
     fn the_built_scenes_use_blocks_that_exist() {
         let mut numbers = ItemNumbers::default();
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         numbers.extend(&catalog).unwrap();
 
         for scene in [CLOSE_SCENE, LINE_UP] {
@@ -949,7 +941,7 @@ mod tests {
                 .iter()
                 .all(|at| matches!(at % CHUNK_SIZE, 0 | 31))
         };
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let is_leaf = |(_, block): &(BlockPos, u16)| {

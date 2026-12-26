@@ -369,11 +369,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use egui::Event;
+    use game_core::catalog::ITEMS;
 
     use super::*;
     use crate::menu::tests::Page;
     use crate::page;
-    use crate::world::tests::{ITEMS, RECIPES};
 
     /// The page and what it is about.
     struct Game {
@@ -400,7 +400,7 @@ mod tests {
         fn carrying(items: &[(&str, u32)]) -> Self {
             let items = items.iter().map(|&(id, count)| (id.to_owned(), count));
             let inventory = Inventory::with_items(1000, items).unwrap();
-            Self::new(Catalog::parse(ITEMS, RECIPES).unwrap(), inventory)
+            Self::new(Catalog::parse(ITEMS).unwrap(), inventory)
         }
 
         fn page(&mut self) -> &mut InventoryPage {
@@ -524,17 +524,17 @@ mod tests {
 
     #[test]
     fn two_hundred_items_can_be_reached_and_read_in_windows_of_all_sizes() {
-        let mut items = String::new();
+        let mut items = Vec::new();
         for number in 0..200 {
             let long = ["", " with a long name"][number % 2];
             let block = ["", "block.solid = true\n"][number / 2 % 2];
-            items += &format!(
-                "[[item]]\nid = \"i{number}\"\nname = \"Item {number}{long}\"\n\
-                 category = \"c{}\"\ntexture = \"\"\n{block}",
+            let text = format!(
+                "name = \"Item {number}{long}\"\ncategory = \"c{}\"\n{block}",
                 number % 7
             );
+            items.push((format!("i{number}"), text));
         }
-        let catalog = Catalog::parse(&items, "recipe = []").unwrap();
+        let catalog = Catalog::parse(&items).unwrap();
         for (wide, high) in [
             (1280.0, 720.0),
             (640.0, 360.0),

@@ -44,7 +44,7 @@ pub struct Builder {
 impl Builder {
     /// Bots with different numbers build differently.
     pub fn new(number: u32, welcome: &Welcome) -> Result<Self, Failure> {
-        let catalog = Catalog::parse(&welcome.items, &welcome.recipes)?;
+        let catalog = Catalog::parse(&welcome.item_files())?;
         let numbers = (welcome.item_numbers.iter())
             .map(|(&number, id)| Ok((u16::try_from(number)?, id.clone())))
             .collect::<Result<Vec<_>, Failure>>()?;
