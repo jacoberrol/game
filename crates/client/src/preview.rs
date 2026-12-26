@@ -21,7 +21,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use crate::canvas::{self, Canvas, Frame};
-use crate::overlay::{self, INK, PAPER};
+use crate::screens::overlay::{self, INK, PAPER};
 
 /// The data folder of the checkout that this program was built from. An app for others has none, and
 /// must not contain a path from the computer that built it. `tools/mac-app.sh` sets the variable.

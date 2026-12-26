@@ -22,14 +22,13 @@ use glam::{DVec2, DVec3, IVec2, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
 
-use crate::land::{Land, Owners};
+use crate::game::noise::{self, Noise, Noises};
+use crate::game::notices::Notices;
+use crate::game::players::Players;
+use crate::game::prediction::{Clock, Prediction};
+use crate::game::server_clock::ServerClock;
 use crate::login::Login;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
-use crate::noise::{self, Noise, Noises};
-use crate::notices::Notices;
-use crate::players::Players;
-use crate::prediction::{Clock, Prediction};
-use crate::server_clock::ServerClock;
 
 pub struct Session {
     url: String,
@@ -132,6 +131,18 @@ impl LandUse {
         }
     }
 }
+
+/// Whose land it is, for the player who looks at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Land {
+    Own,
+    Other,
+    /// Of nobody.
+    Open,
+}
+
+/// Every plot that belongs to someone, counted in plots, with a number for each owner.
+pub type Owners = HashMap<IVec2, (u32, Land)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageUse {
@@ -810,27 +821,27 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message as Frame;
 
     use super::*;
-    use crate::bar::Bar;
-    use crate::icons::Icons;
-    use crate::land;
+    use crate::control::Controls;
+    use crate::game::bar::Bar;
+    use crate::game::notices::Notice;
+    use crate::game::world::tests::{BUILDING, MOVEMENT, item_files};
     use crate::login::Store;
-    use crate::map::Map;
-    use crate::menu::Menu;
-    use crate::menu::tests::Page;
-    use crate::notices::Notice;
-    use crate::page::{self, Change, PageKeys};
+    use crate::screens::icons::Icons;
+    use crate::screens::land;
+    use crate::screens::map::Map;
+    use crate::screens::menu::Menu;
+    use crate::screens::menu::tests::Page;
+    use crate::screens::page::{self, Change, PageKeys};
+    use crate::screens::start_page::StartPage;
+    use crate::screens::storage;
     use crate::solo::Solo;
     use crate::sound::Sound;
-    use crate::start_page::StartPage;
-    use crate::storage;
-    use crate::window::Controls;
-    use crate::world::tests::{BUILDING, MOVEMENT, item_files};
     use prost::Message as _;
 
     mod slow_line;
     mod tls;
 
-    const CLOCK: &str = include_str!("../../../data/clock.toml");
+    const CLOCK: &str = include_str!("../../../../data/clock.toml");
 
     /// Half of the added round trip.
     const DELAY: Duration = Duration::from_millis(40);

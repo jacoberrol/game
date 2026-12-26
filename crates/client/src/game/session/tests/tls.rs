@@ -12,6 +12,7 @@ use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
 use super::*;
+use crate::address;
 
 /// Tells the second copy where to connect.
 const URL: &str = "GAME_TEST_URL";
@@ -55,7 +56,7 @@ fn join_trusting(trusted: &CertifiedKey<KeyPair>, url: &str) -> String {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(trusted.cert.pem().as_bytes()).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "session::tests::tls::second_copy"])
+        .args(["--exact", "game::session::tests::tls::second_copy"])
         .args(["--ignored", "--nocapture"])
         .env(URL, url)
         .env("SSL_CERT_FILE", file.path())
@@ -87,7 +88,7 @@ async fn second_copy() {
 async fn a_player_joins_a_server_with_tls() {
     let certificate = new_certificate();
     let url = start_tls_server(&certificate).await;
-    assert_eq!(network::check_url(&url), Ok(url.clone()));
+    assert_eq!(address::check_url(&url), Ok(url.clone()));
 
     let said = join_trusting(&certificate, &url);
 

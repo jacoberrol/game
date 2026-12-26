@@ -3,7 +3,7 @@
 use egui::{Color32, Rgba};
 use glam::{Vec2, Vec4, vec2};
 
-use crate::overlay::INK;
+use crate::screens::overlay::INK;
 
 /// Width and height of the icon in pixels.
 pub const SIZE: u32 = 1024;

@@ -9,7 +9,10 @@ pub fn error(text: &str) {
     eprintln!("{text}");
     #[cfg(windows)]
     if windows::print(&std::io::stderr(), text).is_err() {
-        windows::show(&crate::start_page::sentence(text), rfd::MessageLevel::Error);
+        windows::show(
+            &crate::screens::start_page::sentence(text),
+            rfd::MessageLevel::Error,
+        );
     }
 }
 

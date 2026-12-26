@@ -54,11 +54,11 @@ mod tests {
     use game_core::clock::Settings;
 
     use super::*;
-    use crate::server_clock::ServerClock;
+    use crate::game::server_clock::ServerClock;
 
     /// At midday on a date, with days of 2 hours.
     fn server(date: &str) -> Clock {
-        let settings = Settings::parse(include_str!("../../../data/clock.toml")).unwrap();
+        let settings = Settings::parse(include_str!("../../../../data/clock.toml")).unwrap();
         settings.test_clock(date.parse().unwrap(), None, None)
     }
 

@@ -19,10 +19,10 @@ use game_draw::{Terrain, colored_look};
 use glam::IVec2;
 use serde::Deserialize;
 
-use crate::explored::{CELL, Explored};
-use crate::land::{Land, Owners};
-use crate::overlay::{INK, PAPER};
-use crate::page::{strong, width, write};
+use crate::game::explored::{CELL, Explored};
+use crate::game::session::{Land, Owners};
+use crate::screens::overlay::{INK, PAPER};
+use crate::screens::page::{strong, width, write};
 
 /// The numbers in `data/map.toml`.
 #[derive(Deserialize)]
@@ -33,7 +33,7 @@ pub struct Settings {
 }
 
 pub static SETTINGS: LazyLock<Settings> = LazyLock::new(|| {
-    toml::from_str(include_str!("../../../data/map.toml")).expect("a test reads it")
+    toml::from_str(include_str!("../../../../data/map.toml")).expect("a test reads it")
 });
 
 const SIZE: i32 = PLOT_SIZE as i32;

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use game_core::random;
 use tokio_tungstenite::tungstenite::http::Uri;
 
-use crate::bar;
+use crate::game::bar;
 
 /// What to join with. It has no `Debug`, because all of it is secret.
 pub enum Login {

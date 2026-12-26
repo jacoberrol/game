@@ -8,11 +8,11 @@ use egui::{
 use game_core::catalog::Catalog;
 use game_core::inventory::Inventory;
 
-use crate::bar::{self, Bar};
-use crate::hud::{self, Slot, WORN, bar_size, paper, place_rect};
-use crate::icons::Icons;
-use crate::overlay::INK;
-use crate::page::{
+use crate::game::bar::{self, Bar};
+use crate::screens::hud::{self, Slot, WORN, bar_size, paper, place_rect};
+use crate::screens::icons::Icons;
+use crate::screens::overlay::INK;
+use crate::screens::page::{
     Groups, PALE_INK, amount, draw_groups, draw_header, draw_line, draw_page, group, plain, scroll,
     strong, total_text, width, write,
 };
@@ -372,8 +372,8 @@ mod tests {
     use game_core::catalog::ITEMS;
 
     use super::*;
-    use crate::menu::tests::Page;
-    use crate::page;
+    use crate::screens::menu::tests::Page;
+    use crate::screens::page;
 
     /// The page and what it is about.
     struct Game {
