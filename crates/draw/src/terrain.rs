@@ -845,6 +845,7 @@ pub mod tests {
             light: 0,
             role: Role::Solid,
             inside: 0,
+            is_wall: true,
         };
         Terrain::new(Looks(vec![look]), VIEW)
     }
@@ -1243,6 +1244,7 @@ pub mod tests {
             light: 0,
             role: Role::Solid,
             inside: 0,
+            is_wall: true,
         };
         let shining = |shape, light| BlockLook {
             light,

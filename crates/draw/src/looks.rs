@@ -86,6 +86,7 @@ fn block_look(look: &Look) -> BlockLook {
         light: 0,
         role: Role::Solid,
         inside: 0,
+        is_wall: !matches!(look.pattern, Pattern::Chest | Pattern::Lamp),
     }
 }
 

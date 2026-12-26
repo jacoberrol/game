@@ -48,6 +48,8 @@ impl Builder<'_> {
         let normal = u.cross(v);
         let kind = Kind::new(pos, look, Side::Ball, [false; 4], Paint::Lumps);
         let count = self.looks.0[usize::from(look)].lumps;
+        // Nothing sticks out where the wall ends below a slope.
+        let room_below = (self.wall_up_to_slope(pos)).and_then(|_| self.room_below(pos + IVec3::Y));
         // Other numbers for each side.
         let place = self.origin + pos + normal * 10_000;
         let (normal, u, v) = (normal.as_vec3(), u.as_vec3(), v.as_vec3());
@@ -58,6 +60,7 @@ impl Builder<'_> {
             let (sin, cos) = (turn * TAU).sin_cos();
             let (out, across) = (u * cos + v * sin, v * cos - u * sin);
             let size = 0.13 + 0.075 * random(1);
+            let start = self.mesh.lengths();
             self.add_ball(
                 kind,
                 pos.as_vec3() + 0.5 + normal * 0.49 + out * (0.24 + 0.09 * random(2)),
@@ -66,6 +69,14 @@ impl Builder<'_> {
                 random(3),
                 |point, facing| (facing, 0.4 + point.z, 0.5 + 0.5 * point.z),
             );
+            let is_cut = room_below.as_ref().is_some_and(|room| {
+                let mut lump = self.mesh.vertices[start[0]..].iter();
+                lump.any(|vertex| room(vertex.position()) < 0.0)
+            });
+            if is_cut {
+                self.mesh.vertices.truncate(start[0]);
+                self.mesh.indices.truncate(start[1]);
+            }
         }
     }
 
