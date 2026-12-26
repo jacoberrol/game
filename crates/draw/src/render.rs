@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
+use std::fmt::Display;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
@@ -48,6 +49,34 @@ const OUTLINE_REACH: f32 = 0.5;
 /// The part of the view distance from where outlines cannot be seen. Also for the shaders.
 const OUTLINE_END: f32 = 0.95;
 
+/// Starts the graphics. On Windows, it uses DirectX 12, which is what the tests there use, unless
+/// `WGPU_BACKEND` chooses something else or no graphics card supports it.
+pub fn instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    if cfg!(windows) && wgpu::Backends::from_env().is_none() {
+        let mut only = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        only.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(only);
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+        // Windows itself always has one that draws on the processor.
+        let is_card =
+            |adapter: &wgpu::Adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu;
+        if adapters.iter().any(is_card) {
+            return instance;
+        }
+    }
+    wgpu::Instance::new(descriptor)
+}
+
+/// What to tell a player whose computer has no graphics that the game can use.
+pub fn cannot_draw(details: impl Display) -> String {
+    let needed = if cfg!(windows) {
+        " It needs DirectX 12. An update of Windows or of the driver for the graphics card can help."
+    } else {
+        ""
+    };
+    format!("The game found no graphics device that it can use.{needed} ({details})")
+}
+
 /// An open graphics device.
 pub struct Gpu {
     pub adapter: wgpu::Adapter,
@@ -65,7 +94,7 @@ impl Gpu {
             compatible_surface: surface,
             ..Default::default()
         }))
-        .map_err(|error| format!("no graphics device: {error}"))?;
+        .map_err(cannot_draw)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
             .map_err(|error| format!("cannot open the graphics device: {error}"))?;
         Ok(Self {

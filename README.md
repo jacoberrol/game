@@ -43,8 +43,8 @@ Or play with others on a server:
     cargo play                # start the game, in another terminal
 
 To let friends join, leave out `--no-login` and [make an invite code](docs/architecture.md#login) for
-each of them. Friends without Rust can [play with an app](docs/play.md) for Macs, which `tools/mac-app.sh` makes.
-Two computers at home can also
+each of them. Friends without Rust can [play with an app](docs/play.md) for Macs, which `tools/mac-app.sh`
+makes, or for Windows, which the workflow `windows` makes. Two computers at home can also
 [play without codes](docs/architecture.md#playing-at-home).
 
 The server keeps the world in `world.db`. Stop it with Control-C. The architecture document says

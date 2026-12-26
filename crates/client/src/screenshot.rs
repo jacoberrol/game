@@ -438,8 +438,8 @@ fn write(path: &Path, pixels: &[u8], width: u32) -> Result<(), Box<dyn Error>> {
 }
 
 fn open_gpu() -> Result<Gpu, Box<dyn Error>> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    let instance = game_draw::instance(descriptor);
     Gpu::open(&instance, None)
 }
 

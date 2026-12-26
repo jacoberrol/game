@@ -1,5 +1,8 @@
 //! The game client.
 
+// Otherwise, a double click would open a terminal too.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app_icon;
 mod audio;
 mod backdrop;
@@ -29,11 +32,13 @@ mod start_page;
 mod start_window;
 mod storage;
 mod strollers;
+mod tell;
 mod time_skip;
 mod window;
 mod world;
 
 use std::error::Error;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -106,24 +111,20 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|answer| tell::exit(&answer));
     if !args.solo && !args.clock.is_empty() {
         let problem = "only a solo game can change the clock; for others, the server does";
-        let error = Args::command().error(ErrorKind::MissingRequiredArgument, problem);
-        error.exit();
+        tell::exit(&Args::command().error(ErrorKind::MissingRequiredArgument, problem));
     }
     if args.server.is_none() && !args.solo && args.name.is_some() {
         let problem = "a name needs --server or --solo; without them, the game asks for it";
-        let error = Args::command().error(ErrorKind::MissingRequiredArgument, problem);
-        error.exit();
+        tell::exit(&Args::command().error(ErrorKind::MissingRequiredArgument, problem));
     }
     let item = match (&args.preview, &args.new) {
         (Some(None), None) | (Some(Some(_)), Some(_)) => {
             let problem = "write one item, such as `cargo preview lantern`, or \
                            `cargo preview --new building/glow_stone` for a new one";
-            Args::command()
-                .error(ErrorKind::MissingRequiredArgument, problem)
-                .exit();
+            tell::exit(&Args::command().error(ErrorKind::MissingRequiredArgument, problem));
         }
         (preview, new) => new.clone().or(preview.clone().flatten()),
     };
@@ -131,12 +132,27 @@ fn main() -> ExitCode {
         match preview::create(id, Path::new(preview::DATA)) {
             Ok(done) => println!("{done}\n"),
             Err(problem) => {
-                eprintln!("{problem}");
+                tell::error(&problem);
                 return ExitCode::FAILURE;
             }
         }
     }
-    let result = if let Some(folder) = &args.sounds {
+    match catch_unwind(AssertUnwindSafe(|| run(args, item))) {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(error)) => {
+            tell::error(&error.to_string());
+            ExitCode::FAILURE
+        }
+        Err(panic) => {
+            tell::error(&tell::mistake(&*panic));
+            // What a program ends with after a panic.
+            ExitCode::from(101)
+        }
+    }
+}
+
+fn run(args: Args, item: Option<String>) -> Result<(), Box<dyn Error>> {
+    if let Some(folder) = &args.sounds {
         sound::save(folder)
     } else if let (Some(path), Some(item)) = (&args.screenshot, &item) {
         screenshot::save_preview(path, item, &args.options)
@@ -146,13 +162,6 @@ fn main() -> ExitCode {
         preview::run(item)
     } else {
         play(args)
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
     }
 }
 
