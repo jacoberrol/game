@@ -253,24 +253,30 @@ impl Pattern {
 }
 
 impl Look {
-    /// What is wrong with the numbers, if anything. They can come from an untrusted server.
-    fn problem(&self) -> Option<&'static str> {
+    /// The first wrong part and what is wrong with it. Looks can come from an untrusted server.
+    fn problem(&self) -> Option<(&'static str, &'static str)> {
         // Not a number is in no range.
         let is_part = |part: f32| (0.0..=1.0).contains(&part);
-        let sprinkles = || self.flowers.iter().chain(&self.autumn);
         if self.colors.len() > MAX_COLORS {
-            Some("it has more than 3 colors")
+            return Some(("colors", "must be at most 3"));
         } else if !(0.0..=0.4).contains(&self.rounding) {
-            Some("rounding must be from 0 to 0.4")
+            return Some(("rounding", "must be from 0 to 0.4"));
         } else if (self.lumps.iter()).any(|lumps| !(1..=8).contains(&lumps.count)) {
-            Some("the count of lumps must be from 1 to 8")
-        } else if !is_part(self.tufts) || sprinkles().any(|s| !is_part(s.chance)) {
-            Some("tufts and chances must be from 0 to 1")
-        } else if sprinkles().any(|s| !(1..=MAX_COLORS).contains(&s.colors.len())) {
-            Some("flowers and autumn need 1 to 3 colors")
-        } else {
-            None
+            return Some(("lumps.count", "must be from 1 to 8"));
+        } else if !is_part(self.tufts) {
+            return Some(("tufts", "must be from 0 to 1"));
         }
+        for (name, sprinkle) in [("flowers", &self.flowers), ("autumn", &self.autumn)] {
+            let Some(Sprinkle { chance, colors }) = sprinkle else {
+                continue;
+            };
+            if !is_part(*chance) {
+                return Some((name, "must have a chance from 0 to 1"));
+            } else if !(1..=MAX_COLORS).contains(&colors.len()) {
+                return Some((name, "must have 1 to 3 colors"));
+            }
+        }
+        None
     }
 }
 
@@ -326,133 +332,67 @@ impl Catalog {
             recipes,
             index,
         };
-        catalog.check_looks()?;
-        catalog.check_digging()?;
-        catalog.check_tools()?;
-        catalog.check_lights()?;
-        catalog.check_storages()?;
-        catalog.check_doors_and_ladders()?;
-        catalog.check_slopes()?;
+        for item in &catalog.items {
+            if let Some((field, problem)) = catalog.problem(item) {
+                return Err(CatalogError::WrongItem {
+                    item: item.id.clone(),
+                    field,
+                    problem,
+                });
+            }
+        }
         catalog.check_references()?;
         catalog.check_inputs_exist()?;
         catalog.check_inputs_are_raw()?;
         Ok(catalog)
     }
 
-    fn check_looks(&self) -> Result<(), CatalogError> {
-        for item in &self.items {
-            let look = item.block.as_ref().and_then(|block| block.look.as_ref());
-            if let Some(problem) = look.and_then(Look::problem) {
-                return Err(CatalogError::Look {
-                    item: item.id.clone(),
-                    problem,
-                });
+    /// The first wrong field of an item, as a path in its data, and what is wrong with it.
+    fn problem(&self, item: &Item) -> Option<(String, &'static str)> {
+        let block = item.block.as_ref();
+        let is_solid = block.map(|block| block.solid);
+        let look = block.and_then(|block| block.look.as_ref());
+        let dig = block.and_then(|block| block.dig.as_ref());
+        let slopes = block.and_then(|block| block.slopes.as_ref());
+        let inside = slopes.map(|slopes| &slopes.inside);
+        for (path, look) in [("block.look", look), ("block.slopes.inside", inside)] {
+            if let Some((part, problem)) = look.and_then(Look::problem) {
+                return Some((format!("{path}.{part}"), problem));
             }
         }
-        Ok(())
-    }
-
-    fn check_digging(&self) -> Result<(), CatalogError> {
-        for item in &self.items {
-            let Some(dig) = item.block.as_ref().and_then(|block| block.dig.as_ref()) else {
-                continue;
-            };
-            // Not a number is in no range.
-            let problem = if !(dig.seconds > 0.0 && dig.seconds <= 600.0) {
-                "seconds must be above 0 and at most 600"
-            } else if dig.gives.keys().any(|id| self.item(id).is_none()) {
-                "it gives an unknown item"
-            } else {
-                continue;
-            };
-            return Err(CatalogError::Dig {
-                item: item.id.clone(),
-                problem,
-            });
-        }
-        Ok(())
-    }
-
-    fn check_tools(&self) -> Result<(), CatalogError> {
-        let is_wrong = |tool: &Tool| !(1.0..=100.0).contains(&tool.speed);
-        match (self.items.iter()).find(|item| item.tool.as_ref().is_some_and(is_wrong)) {
-            Some(item) => Err(CatalogError::Tool {
-                item: item.id.clone(),
-            }),
-            None => Ok(()),
-        }
-    }
-
-    fn check_lights(&self) -> Result<(), CatalogError> {
-        let is_wrong = |light: u8| !(1..=MAX_LIGHT).contains(&light);
-        match (self.items.iter()).find(|item| item.light.is_some_and(is_wrong)) {
-            Some(item) => Err(CatalogError::Light {
-                item: item.id.clone(),
-            }),
-            None => Ok(()),
-        }
-    }
-
-    fn check_storages(&self) -> Result<(), CatalogError> {
-        for item in &self.items {
-            let Some(storage) = &item.storage else {
-                continue;
-            };
-            let problem = if item.block.is_none() {
-                "only a block can be a storage"
-            } else if !(1..=1_000_000).contains(&storage.limit) {
-                "limit must be from 1 to 1000000"
-            } else {
-                continue;
-            };
-            return Err(CatalogError::Storage {
-                item: item.id.clone(),
-                problem,
-            });
-        }
-        Ok(())
-    }
-
-    fn check_doors_and_ladders(&self) -> Result<(), CatalogError> {
-        for item in &self.items {
-            let is_solid = item.block.as_ref().map(|block| block.solid);
-            let problem = if item.door && is_solid != Some(true) {
-                "a door must be a solid block"
-            } else if item.ladder && is_solid != Some(false) {
-                "a ladder must be a block that is not solid"
-            } else if item.door && item.storage.is_some() {
-                "a door cannot be a storage"
-            } else {
-                continue;
-            };
-            return Err(CatalogError::DoorOrLadder {
-                item: item.id.clone(),
-                problem,
-            });
-        }
-        Ok(())
-    }
-
-    /// A slope is drawn as a cube with a part cut off, which must be solid to be walked on.
-    fn check_slopes(&self) -> Result<(), CatalogError> {
-        let is_wrong = |item: &&Item| {
-            item.block.as_ref().is_some_and(|block| {
-                let look = block.look.clone().unwrap_or_default();
-                block.slopes.as_ref().is_some_and(|slopes| {
-                    !block.solid
-                        || !look.pattern.is_cube()
-                        || !slopes.inside.pattern.is_cube()
-                        || slopes.inside.problem().is_some()
-                        || !(0.1..=1.0).contains(&slopes.thickness)
-                })
-            })
+        // Not a number is in no range.
+        let has_wrong_time = |dig: &Dig| !(dig.seconds > 0.0 && dig.seconds <= 600.0);
+        let (field, problem) = if dig.is_some_and(has_wrong_time) {
+            ("block.dig.seconds", "must be above 0 and at most 600")
+        } else if dig.is_some_and(|dig| dig.gives.keys().any(|id| self.item(id).is_none())) {
+            ("block.dig.gives", "has an unknown item")
+        } else if (item.tool.iter()).any(|tool| !(1.0..=100.0).contains(&tool.speed)) {
+            ("tool.speed", "must be from 1 to 100")
+        } else if (item.light.iter()).any(|light| !(1..=MAX_LIGHT).contains(light)) {
+            ("light", "must be from 1 to 15")
+        } else if item.storage.is_some() && block.is_none() {
+            ("storage", "must be a block")
+        } else if (item.storage.iter()).any(|storage| !(1..=1_000_000).contains(&storage.limit)) {
+            ("storage.limit", "must be from 1 to 1000000")
+        } else if item.door && is_solid != Some(true) {
+            ("door", "must be a solid block")
+        } else if item.ladder && is_solid != Some(false) {
+            ("ladder", "must be a block that is not solid")
+        } else if item.door && item.storage.is_some() {
+            ("door", "cannot be a storage")
+        // A slope is drawn as a cube with a part cut off, which must be solid to be walked on.
+        } else if slopes.is_some() && is_solid != Some(true) {
+            ("block.slopes", "must be on a solid block")
+        } else if slopes.is_some() && look.is_some_and(|look| !look.pattern.is_cube()) {
+            ("block.slopes", "must be on a block that looks like a cube")
+        } else if inside.is_some_and(|inside| !inside.pattern.is_cube()) {
+            ("block.slopes.inside.pattern", "must look like a cube")
+        } else if slopes.is_some_and(|slopes| !(0.1..=1.0).contains(&slopes.thickness)) {
+            ("block.slopes.thickness", "must be from 0.1 to 1")
+        } else {
+            return None;
         };
-        match self.items.iter().find(is_wrong) {
-            Some(item) => Err(CatalogError::Slope {
-                item: item.id.clone(),
-            }),
-            None => Ok(()),
-        }
+        Some((field.to_owned(), problem))
     }
 
     fn check_references(&self) -> Result<(), CatalogError> {
@@ -523,37 +463,12 @@ pub enum CatalogError {
     /// This includes counts of zero.
     Recipes(toml::de::Error),
     DuplicateItem(String),
-    /// A number in the look of a block is out of range.
-    Look {
+    /// A field of an item breaks a rule.
+    WrongItem {
         item: String,
+        /// Path in the data of the item, such as `block.dig.seconds`.
+        field: String,
         problem: &'static str,
-    },
-    /// The digging data of a block is wrong.
-    Dig {
-        item: String,
-        problem: &'static str,
-    },
-    /// The speed of a tool is out of range.
-    Tool {
-        item: String,
-    },
-    /// It shines too far, or not at all.
-    Light {
-        item: String,
-    },
-    /// An item cannot be a storage, or not with this limit.
-    Storage {
-        item: String,
-        problem: &'static str,
-    },
-    /// An item cannot be a door or a ladder.
-    DoorOrLadder {
-        item: String,
-        problem: &'static str,
-    },
-    /// A block cannot form slopes.
-    Slope {
-        item: String,
     },
     UnknownItem {
         output: String,
@@ -574,32 +489,11 @@ impl fmt::Display for CatalogError {
             Self::Items(error) => write!(f, "invalid items: {error}"),
             Self::Recipes(error) => write!(f, "invalid recipes: {error}"),
             Self::DuplicateItem(id) => write!(f, "item ID \"{id}\" is used twice"),
-            Self::Look { item, problem } => write!(f, "invalid look of \"{item}\": {problem}"),
-            Self::Dig { item, problem } => {
-                write!(f, "invalid digging data of \"{item}\": {problem}")
-            }
-            Self::Tool { item } => {
-                write!(f, "invalid tool \"{item}\": speed must be from 1 to 100")
-            }
-            Self::Light { item } => {
-                write!(
-                    f,
-                    "invalid light of \"{item}\": it must be from 1 to {MAX_LIGHT}"
-                )
-            }
-            Self::Storage { item, problem } => {
-                write!(f, "invalid storage \"{item}\": {problem}")
-            }
-            Self::DoorOrLadder { item, problem } => {
-                write!(f, "invalid door or ladder \"{item}\": {problem}")
-            }
-            Self::Slope { item } => {
-                write!(
-                    f,
-                    "\"{item}\" cannot form slopes: it must be solid, look like a cube on both sides, and \
-                     have a thickness from 0.1 to 1"
-                )
-            }
+            Self::WrongItem {
+                item,
+                field,
+                problem,
+            } => write!(f, "invalid item \"{item}\": {field} {problem}"),
             Self::UnknownItem { output, item } => {
                 write!(
                     f,
