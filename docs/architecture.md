@@ -202,7 +202,10 @@ Catalog changes take effect when the server restarts. To see an item while chang
   the land or removed them.
 - The shape of a slope follows from blocks up to 2 away, so building at a border can still change the
   edge of a roof beside it. No block of the neighbor changes.
-- The client cannot claim land yet. A bot can, as [below](#playing-on-one-mac).
+- In the client, `Game::owners` has the same by plot, as its player sees it: own land or that of someone
+  else. Someone who allows the player still counts as someone else. The client cannot allow people yet.
+- The client does not know which plots the server refuses. It sends every claim, and the page shows
+  the reason when it is refused.
 
 ## Clock
 
@@ -588,6 +591,11 @@ cargo play --server <url>                          # join from then on
   free, and keys do nothing in the game.
 - The page of a storage (`storage.rs`) opens when the contents arrive, and closes when the server
   says so or the connection is lost.
+- The page for land (`land.rs`) stands at one side, so that the world can still be seen. Its map
+  has a pixel for each block, from the land that the client has. A few plots are drawn in each frame,
+  and again when `Terrain::last_change` says so. Of land that is not here, it shows neither the ground
+  nor the owner.
+- `Sign` in `land.rs` tells whose land the player walked onto, but only when the owner changes.
 - `page.rs` holds whichever page is open, and has what all pages share: the frame, the header with
   the search, categories, scrolling, buttons and text. To add a page, write a file with a struct for
   what it shows and a `draw` function made of these parts, and add it to `Page`. The compiler then
@@ -638,6 +646,9 @@ cargo play --server <url>                          # join from then on
   limit. Without a page, `--pickups 3` and `--full` show the messages over the bar.
 - With `--building`, `--storage storage` shows the page of the item with that ID, and
   `--stored 4988` says how much is in it.
+- `--land 3,1` shows the page for land with made-up owners southeast of spawn. The chosen plot is that
+  many plots from the one of spawn. With `--building`, `--full` adds a refusal, and `--entered` shows
+  the sign for the land where the camera is.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
 

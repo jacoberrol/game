@@ -128,7 +128,7 @@ impl Hud {
 }
 
 /// Tells a player why the server refused something.
-fn reason(why: Refusal) -> &'static str {
+pub fn reason(why: Refusal) -> &'static str {
     match why {
         Refusal::InventoryFull => "Inventory full",
         Refusal::StorageNotEmpty => "This storage is not empty",

@@ -14,20 +14,21 @@ use game_core::clock::{self, Clock, Date};
 use game_core::inventory::Inventory;
 use game_core::position::BlockPos;
 use game_core::worldgen::{self, WorldGenerator};
-use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+use game_core::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT};
 use game_draw::{
     Camera, Daylight, Figure, Gpu, Highlight, PEOPLE, Scene, Terrain, VIEW_DISTANCE, Walk,
     chunk_positions, columns_in_view,
 };
 use game_proto::Refusal;
 use game_server::{ItemFiles, built_in_items};
-use glam::{IVec2, IVec3, Vec3};
+use glam::{IVec2, IVec3, Vec3, Vec3Swizzles};
 use serde::Deserialize;
 
 use crate::bar::Bar;
-use crate::hud::Hud;
+use crate::hud::{self, Hud};
 use crate::icons::Icons;
 use crate::inventory::InventoryPage;
+use crate::land::{Land, LandPage, Owners};
 use crate::menu::Menu;
 use crate::notices::Notices;
 use crate::overlay::{self, Contents, Name};
@@ -207,10 +208,33 @@ pub struct Options {
     #[arg(long, value_name = "PIXELS", requires = "screenshot", default_value_t = 1.0,
         value_parser = parse_scale)]
     scale: f32,
+    /// Show the page for land with made-up owners, where the chosen plot is this many plots from the start
+    #[arg(
+        long,
+        value_name = "X,Z",
+        requires = "screenshot",
+        value_delimiter = ',',
+        num_args = 1,
+        allow_negative_numbers = true
+    )]
+    land: Option<Vec<i32>>,
+    /// Show whose land the camera is on, as on entering it
+    #[arg(long, requires = "screenshot")]
+    entered: bool,
     /// Draw a series of 60 files, with their number in the name
     #[arg(long, requires = "screenshot")]
     motion: Option<Motion>,
 }
+
+/// Made-up land: how many plots from the start, and whose.
+const SAMPLE_LAND: [(IVec2, &str, Land); 6] = [
+    (IVec2::new(1, 0), "Oliver", Land::Other),
+    (IVec2::new(2, 0), "Player", Land::Own),
+    (IVec2::new(3, 0), "Player", Land::Own),
+    (IVec2::new(4, 1), "Oliver", Land::Other),
+    (IVec2::new(4, 0), "Merlin", Land::Other),
+    (IVec2::new(4, -1), "Merlin", Land::Other),
+];
 
 /// Which people to draw, and what they do.
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
@@ -420,6 +444,8 @@ struct Studio {
     name: Option<&'static str>,
     hud: Option<Hud>,
     page: Option<Page>,
+    /// Whose land the player just walked onto.
+    sign: Option<String>,
     /// What the pointer does in the next picture.
     events: Vec<egui::Event>,
     /// Pixels for each point of the overlay.
@@ -456,6 +482,10 @@ impl Studio {
             let camera = Camera::new(spawn + Vec3::Y * 7.5, 2.3, -0.15);
             (camera, HashMap::new())
         };
+        if let Some(&[x, y, z]) = options.from.as_deref() {
+            // Here and not only below, so that the land there is built.
+            camera.position = Vec3::new(x, y, z);
+        }
         let mut terrain = Terrain::new(world.looks, VIEW_DISTANCE);
         // Includes the neighbors of everything in view, also a few steps from here.
         let reach = VIEW_DISTANCE + 2.0 * CHUNK_SIZE as f32;
@@ -518,6 +548,9 @@ impl Studio {
         }
         if let Some(&[x, y, z]) = options.from.as_deref() {
             camera.position = Vec3::new(x, y, z);
+            if options.eye {
+                camera.position.y = on_ground(x, z).y + 1.7;
+            }
         }
         let clock = Clock {
             time: options.time,
@@ -527,6 +560,38 @@ impl Studio {
         scene.start_world(&gpu, &world.materials);
         let mut overlay = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
         let (mut hud, mut page) = (None, None);
+        let mut sign = None;
+        if options.land.is_some() || options.entered {
+            let plot_of = |at: Vec3| (at.xz() / PLOT_SIZE as f32).floor().as_ivec2();
+            let start = plot_of(spawn);
+            let owner = |plot: IVec2| {
+                let found = SAMPLE_LAND.iter().find(|(away, ..)| start + *away == plot);
+                found.map(|(_, owner, _)| *owner)
+            };
+            let number = |name| SAMPLE_LAND.iter().position(|(_, owner, _)| *owner == name);
+            let sample = SAMPLE_LAND.map(|(away, name, land)| {
+                let number = number(name).unwrap_or_default() as u32;
+                (start + away, (number, land))
+            });
+            let sample = Owners::from(sample);
+            if options.entered {
+                sign = Some(match owner(plot_of(camera.position)) {
+                    Some(owner) => format!("Land of {owner}"),
+                    None => "Open land".to_owned(),
+                });
+            }
+            if let Some(&[x, z]) = options.land.as_deref() {
+                let chosen = start + IVec2::new(x, z);
+                page = Some(Page::Land(Box::new(LandPage::sample(
+                    (camera.position, camera.yaw),
+                    (&terrain, &catalog, &numbers),
+                    &sample,
+                    chosen,
+                    owner(chosen),
+                    options.full.then(|| hud::reason(Refusal::PlotApart)),
+                ))));
+            }
+        }
         if let Some(progress) = options.building {
             let settings = building::Settings::parse(BUILDING)?;
             let limit = settings.carry_limit();
@@ -554,9 +619,10 @@ impl Studio {
             let everything = options.everything.then_some(&inventory);
             let bar;
             (hud, bar) = sample_hud(&catalog, &icons, progress, &notices, everything);
-            page = options.menu.as_ref().map(|search| {
-                Page::Crafting(Menu::new(&icons, &catalog, &inventory, search.clone()))
-            });
+            if let Some(search) = &options.menu {
+                let menu = Menu::new(&icons, &catalog, &inventory, search.clone());
+                page = Some(Page::Crafting(menu));
+            }
             if let Some(search) = &options.inventory {
                 let mut open = InventoryPage::new(&icons, &catalog, &inventory, &bar);
                 open.search = search.clone();
@@ -580,6 +646,7 @@ impl Studio {
         Ok(Self {
             scene,
             context: egui::Context::default(),
+            sign,
             overlay,
             hud,
             page,
@@ -688,6 +755,7 @@ impl Studio {
                 names: &names.collect::<Vec<_>>(),
                 hud: self.hud.as_ref(),
                 page: self.page.as_mut(),
+                sign: self.sign.as_deref().map(|text| (text, 1.0)),
             },
         );
         paper.finish(gpu, encoder)

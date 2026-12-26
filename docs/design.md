@@ -223,6 +223,8 @@ Adding an item or recipe should be a data change, as described in
 - A plot can be given up, for a claim by mistake. What stands there stays, also storages with what is
   in them, and is open to all. The home plot can only be given up last, and the next claim is then the
   new home. Giving up a plot in the middle can leave land in two parts.
+- A map around the player shows whose land is where, and that is where plots are claimed and given up.
+  Walking onto land of another owner shows the name for a moment.
 - The numbers are in `data/plots.toml`.
 
 ### Upkeep

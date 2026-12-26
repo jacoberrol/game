@@ -11,16 +11,18 @@ use game_core::clock::Clock as WorldClock;
 use game_core::inventory::Inventory;
 use game_core::movement::{self, Input, Settings, Spaces};
 use game_core::plots::Plots;
-use game_core::position::BlockPos;
+use game_core::position::{BlockPos, PlotPos};
 use game_draw::{Figure, Material, PEOPLE, Terrain, VIEW_DISTANCE, is_in_air, on_slope};
 use game_proto::input::Action;
 use game_proto::{
-    BlockPosition, CloseStorage, Craft, Flight, MoveItems, Place, Refusal, TurnDoor, client_message,
+    BlockPosition, CloseStorage, Craft, Flight, MoveItems, Place, PlotPosition, Refusal, TurnDoor,
+    client_message,
 };
-use glam::{DVec2, DVec3, Vec3};
+use glam::{DVec2, DVec3, IVec2, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
 
+use crate::land::{Land, Owners};
 use crate::login::Login;
 use crate::network::{self, EVENT_QUEUE, Event, Joined, Problem, Update};
 use crate::noise::{self, Noise, Noises};
@@ -84,6 +86,10 @@ pub struct Game {
     id: u32,
     /// What land belongs to whom.
     plots: Plots,
+    /// The same by plot, as this player sees it.
+    owners: Owners,
+    /// Where the player looked in the last tick.
+    yaw: f32,
     outbound: UnboundedSender<client_message::Message>,
     /// How far off the prediction was at each update, in blocks.
     #[cfg(test)]
@@ -102,6 +108,14 @@ pub struct Hands {
     pub storage: Option<StorageUse>,
     /// Which door to open or close once.
     pub door: Option<TurnDoor>,
+    /// What to do once with a plot.
+    pub land: Option<LandUse>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandUse {
+    Claim(PlotPos),
+    GiveUp(PlotPos),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +258,7 @@ impl Session {
                 game.tick(playing, input, hands);
                 (hands.place, hands.craft) = (None, None);
                 (hands.storage, hands.door) = (None, None);
+                hands.land = None;
             }
         }
         due > 0
@@ -327,6 +342,8 @@ impl Game {
             names: HashMap::new(),
             id: joined.id,
             plots: Plots::default(),
+            owners: Owners::new(),
+            yaw: 0.0,
             outbound: joined.outbound,
             #[cfg(test)]
             corrections: Vec::new(),
@@ -336,7 +353,10 @@ impl Game {
 
     fn receive(&mut self, event: Event) {
         match event {
-            Event::PlayerList(names) => self.names = names,
+            Event::PlayerList(names) => {
+                self.names = names;
+                self.find_owners();
+            }
             Event::Column(column, chunks) => self.terrain.insert(column, chunks),
             Event::DropColumns(columns) => {
                 for column in columns {
@@ -387,6 +407,7 @@ impl Game {
                 for (owner, estate) in estates {
                     self.plots.set(owner, estate);
                 }
+                self.find_owners();
             }
             // Handled by the session.
             Event::Positions(_) | Event::Joined(_) | Event::Disconnected { .. } => {}
@@ -425,6 +446,37 @@ impl Game {
                 self.notices.refused(reason, now);
             }
         }
+    }
+
+    /// Brings `owners` up to date.
+    fn find_owners(&mut self) {
+        let own_name = self.names.get(&self.id);
+        let plots = (0..).zip(self.plots.owners()).flat_map(|(number, name)| {
+            let is_own = own_name.is_some_and(|own| own == name);
+            let land = if is_own { Land::Own } else { Land::Other };
+            let estate = self.plots.estate(name).into_iter();
+            estate.flat_map(move |estate| {
+                (estate.plots.iter()).map(move |plot| (plot_place(*plot), (number, land)))
+            })
+        });
+        self.owners = plots.collect();
+    }
+
+    /// Who owns land, also where the player has never been.
+    pub fn owners(&self) -> &Owners {
+        &self.owners
+    }
+
+    /// The name of the owner of a plot.
+    pub fn owner_name(&self, plot: IVec2) -> Option<&str> {
+        let plot = PlotPos::new(plot.x, plot.y)?;
+        self.plots.owner(plot).map(|(name, _)| name)
+    }
+
+    /// Where the player is, and where they looked in the last tick.
+    pub fn place(&self) -> (Vec3, f32) {
+        let position = DVec3::from(self.prediction.body().position);
+        (position.as_vec3(), self.yaw)
     }
 
     /// Whether the land allows the player to change this block. The server decides it again.
@@ -510,6 +562,16 @@ impl Game {
         if let Some(craft) = hands.craft {
             return Some(Action::Craft(craft));
         }
+        if let Some(land) = hands.land {
+            let position = |plot: PlotPos| PlotPosition {
+                x: plot.x() as i32,
+                z: plot.z() as i32,
+            };
+            return Some(match land {
+                LandUse::Claim(plot) => Action::ClaimPlot(position(plot)),
+                LandUse::GiveUp(plot) => Action::GiveUpPlot(position(plot)),
+            });
+        }
         // After what the player chose before closing it.
         if std::mem::take(&mut self.closing) {
             return Some(Action::CloseStorage(CloseStorage {}));
@@ -543,6 +605,7 @@ impl Game {
     }
 
     fn tick(&mut self, playing: bool, input: Input, hands: Hands) {
+        self.yaw = input.yaw as f32;
         let position = DVec3::from(self.prediction.body().position).as_vec3();
         // Missing land would stop the player here and not on the server, so wait for it.
         if !playing || !self.terrain.has_land_around(position) {
@@ -655,6 +718,10 @@ impl Game {
     }
 }
 
+fn plot_place(plot: PlotPos) -> IVec2 {
+    IVec2::new(plot.x() as i32, plot.z() as i32)
+}
+
 pub fn position(pos: BlockPos) -> BlockPosition {
     BlockPosition {
         x: pos.x() as i32,
@@ -690,6 +757,7 @@ mod tests {
     use super::*;
     use crate::bar::Bar;
     use crate::icons::Icons;
+    use crate::land;
     use crate::login::Store;
     use crate::menu::Menu;
     use crate::menu::tests::Page;
@@ -1645,7 +1713,9 @@ mod tests {
             match page {
                 page::Page::Crafting(menu) => menu.search = "new thing".to_owned(),
                 page::Page::Inventory(page) => page.search = "new thing".to_owned(),
-                page::Page::Storage(_) => unreachable!("no key opens it"),
+                page::Page::Storage(_) | page::Page::Land(_) => {
+                    unreachable!("it was not opened")
+                }
             }
         }
         drop(session);
@@ -1830,6 +1900,7 @@ mod tests {
         craft: None,
         storage: None,
         door: None,
+        land: None,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2161,6 +2232,70 @@ mod tests {
         fn waits(&mut self) -> bool {
             self.game().storage.is_some()
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn land_is_claimed_and_given_up_on_its_page() {
+        let address = start_server().await;
+        let ahead = || Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let mut ann = Front::join(address, "Ann", ahead()).await;
+        let mut ben = Front::join(address, "Ben", ahead()).await;
+        let show = |front: &mut Front| {
+            let game = front.session.game_mut().unwrap();
+            front.page = Some(page::Page::new(
+                PageKeys::Land,
+                game,
+                &front.icons,
+                &Bar::default(),
+            ));
+        };
+        // Uses the page as if it was drawn. The plots are counted from the one of the player.
+        let click = |front: &mut Front, x: i32, buttons: &[&str]| {
+            let mut shown = Page::of(front.page.take().unwrap());
+            if x != 0 {
+                land::tests::click_plot(&mut shown, x, 0);
+            }
+            buttons.iter().for_each(|button| shown.click(button));
+            front.page = Some(shown.page);
+        };
+        let shows = |front: &mut Front, text: &str| {
+            let mut shown = Page::of(front.page.take().unwrap());
+            let has = shown.has(text);
+            front.page = Some(shown.page);
+            has
+        };
+        for front in [&mut ann, &mut ben] {
+            show(front);
+            // The map is drawn over a few frames.
+            for _ in 0..20 {
+                front.step();
+            }
+        }
+
+        // Here is where new players start.
+        click(&mut ann, 0, &["Claim"]);
+        let why = "The land around the start stays open to all";
+        ann.until("the refusal", |ann| shows(ann, why)).await;
+        assert!(ann.game().owners().is_empty());
+
+        click(&mut ann, 2, &["Claim"]);
+        ann.until("her land", |ann| shows(ann, "Your land")).await;
+        click(&mut ben, 2, &[]);
+        ben.until("the land of Ann", |ben| shows(ben, "Land of Ann"))
+            .await;
+        // Not beside her land.
+        click(&mut ann, -2, &["Claim"]);
+        ann.until("the refusal", |ann| {
+            shows(ann, "New land must touch your own")
+        })
+        .await;
+
+        click(&mut ann, 2, &["Give up"]);
+        ann.settle().await;
+        assert_eq!(ann.game().owners().len(), 1);
+        click(&mut ann, 0, &["Give up"]);
+        ann.until("open land", |ann| shows(ann, "Open land")).await;
+        ben.until("open land", |ben| shows(ben, "Open land")).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

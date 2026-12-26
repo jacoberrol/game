@@ -57,7 +57,8 @@ Click the window to play. Look with the mouse, walk with W, A, S and D, and jump
 Hold the left button to dig, and click the right one to place the chosen block. The number
 keys and the wheel choose it from the 10 places of the bar. I opens and closes the inventory, where
 you drag what you want into the bar. E opens the storage you look at, or otherwise the crafting menu,
-and closes them again. It also opens and closes doors. Hold space to climb a ladder. Escape gives the mouse back. M switches the sound off and on.
+and closes them again. It also opens and closes doors. L opens and closes
+a map of the land around you, where you claim a plot or give one up. Hold space to climb a ladder. Escape gives the mouse back. M switches the sound off and on.
 
 - [Make your own block](docs/new-item.md)
 - [Game design](docs/design.md)

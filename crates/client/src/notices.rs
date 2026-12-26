@@ -65,20 +65,27 @@ impl Notices {
         self.refusal = Some((why, now));
     }
 
+    /// Why the server last refused something, and how strongly to show that.
+    pub fn refusal(&self, now: Instant) -> Option<(Refusal, f32)> {
+        let (why, at) = self.refusal?;
+        Some((why, strength(at, now))).filter(|(_, strength)| *strength > 0.0)
+    }
+
     /// What to show, and how strongly, from 0 to 1.
     pub fn shown(&self, now: Instant) -> impl Iterator<Item = (Notice<'_>, f32)> {
         let gained = self.gained.iter().map(|Gained { item, count, at }| {
             let count = *count;
             (Notice::Gained { item, count }, *at)
         });
-        let refusal = self.refusal.map(|(why, at)| (Notice::Refused(why), at));
-        (gained.chain(refusal))
-            .map(move |(notice, at)| (notice, strength(at, now)))
+        let refusal = self.refusal(now);
+        (gained.map(move |(notice, at)| (notice, strength(at, now))))
             .filter(|(_, strength)| *strength > 0.0)
+            .chain(refusal.map(|(why, strength)| (Notice::Refused(why), strength)))
     }
 }
 
-fn strength(at: Instant, now: Instant) -> f32 {
+/// How strongly to show what changed at a time, from 0 to 1.
+pub fn strength(at: Instant, now: Instant) -> f32 {
     let fading = now.saturating_duration_since(at).saturating_sub(SHOWN);
     1.0 - (fading.as_secs_f32() / FADING.as_secs_f32()).min(1.0)
 }
