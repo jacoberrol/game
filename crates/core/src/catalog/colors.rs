@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
-use super::{CatalogError, Color, NOT_A_COLOR};
+use super::{CatalogError, Color, NOT_A_COLOR, is_name};
 
 /// Each name and its color, written as `"#rrggbb"`.
 #[derive(Debug)]
@@ -29,8 +29,7 @@ impl Colors {
         for (name, value) in table.into_inner() {
             let start = Some(name.span().start);
             let name = name.into_inner().into_owned();
-            let is_allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-            if name.is_empty() || !name.chars().all(is_allowed) {
+            if !is_name(&name) {
                 let problem = format!(
                     "\"{name}\" cannot be the name of a color. A name has only small letters, \
                      digits and _, such as moss_light"

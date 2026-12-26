@@ -503,6 +503,12 @@ impl Catalog {
     }
 }
 
+/// Whether it can be the name of a color or a layer.
+fn is_name(text: &str) -> bool {
+    let is_allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    !text.is_empty() && text.chars().all(is_allowed)
+}
+
 const NOT_A_COLOR: &str = "is not a color";
 const NO_CUBE: &str =
     "slopes cannot have one of these patterns: leaves, plant, glass, door, ladder";
@@ -671,23 +677,6 @@ fn unreadable(error: &toml::de::Error, text: &str) -> Option<(Option<usize>, Str
     Some((Some(start), problem))
 }
 
-/// The layers for a name that was a pattern once, as they are written in a file.
-fn old_pattern(name: &str) -> Option<&'static str> {
-    Some(match name.trim_matches(['"', '\'']) {
-        "rock" => {
-            "layers.light = { kind = \"patches\", color = 2 }\n    \
-             layers.dark = { kind = \"patches\", color = 3, strength = 0.5, amount = 0.25 }\n    \
-             layers.cracks = { kind = \"cracks\" }"
-        }
-        "dirt" => {
-            "layers.light = { kind = \"patches\", color = 2 }\n    \
-             layers.stones = { kind = \"stones\", color = 3, strength = 0.6 }"
-        }
-        "planks" => "layers.boards = { kind = \"boards\", color = 2 }",
-        _ => return None,
-    })
-}
-
 /// Says in plain words why the text could not be read. Words that are not known here stay as they
 /// are.
 fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
@@ -742,16 +731,16 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
                 names()
             )
         }
-        "unknown variant" => {
-            let is_pattern = expected.contains("`plain`");
-            match old_pattern(found).filter(|_| is_pattern) {
-                // The line itself comes behind it.
-                Some(layers) => {
-                    format!("{found} is made from layers now. Write\n    {layers}\ninstead of")
-                }
-                None => format!("{found} is not known. Choose one of: {}", names()),
-            }
+        "unknown variant"
+            if expected.contains("`plain`")
+                && ["rock", "dirt", "planks"].contains(&found.trim_matches(['"', '\''])) =>
+        {
+            format!(
+                "{found} is not a pattern any more. This look is made of layers now. Read about them \
+                 below \"Layers\" in docs/new-item.md"
+            )
         }
+        "unknown variant" => format!("{found} is not known. Choose one of: {}", names()),
         "missing field" => {
             let name = message.split('`').nth(1).unwrap_or_default();
             // `solid` is missing in `[block]`, but it is `block.solid` above `[block.look]`.

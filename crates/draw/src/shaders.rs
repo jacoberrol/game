@@ -1,6 +1,6 @@
 //! Joins the files of a shader to one text, because WGSL has no way to include others.
 
-use game_core::catalog::{LayerKind, Pattern};
+use game_core::catalog::{LayerKind, MAX_LAYERS, Pattern};
 use wgpu::naga;
 
 use crate::looks::LAYERED;
@@ -139,7 +139,7 @@ impl Source {
 
 /// The names of the numbers of patterns, and functions that call the one of a pattern or layer.
 fn choice() -> String {
-    let mut constants = format!("const LAYERED = {LAYERED}u;\n");
+    let mut constants = format!("const LAYERED = {LAYERED}u;\nconst MAX_LAYERS = {MAX_LAYERS}u;\n");
     let mut cases = String::new();
     for (pattern, name, _) in PATTERNS {
         let number = *pattern as u32;

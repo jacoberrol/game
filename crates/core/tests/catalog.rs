@@ -313,21 +313,108 @@ fn layers_keep_their_order_and_have_limits() {
     assert_wrong(inside, "inside", color);
 }
 
-/// Copying what the message says must work.
+/// The message for the item in a file or family with this text.
+#[track_caller]
+fn mistake_in_file(text: &str) -> String {
+    read_family(text, "").unwrap_err().to_string()
+}
+
 #[test]
-fn a_name_that_was_a_pattern_once_says_which_layers_to_write() {
-    for (name, id) in [("rock", "rock"), ("dirt", "dirt"), ("planks", "planks")] {
-        let line = format!("pattern = \"{name}\"");
-        let error = mistake(&block_with(&line)).to_string();
-        let start = format!("box.toml, line 6: \"{name}\" is made from layers now. Write\n");
-        let rest = error.strip_prefix(&start).expect(&error);
-        let lines = rest.strip_suffix(&format!("\ninstead of\n    {line}"));
-        let catalog = parse(&[("box", &block_with(lines.expect(&error)))]).unwrap();
-        let game = Catalog::parse(&ITEMS).unwrap();
-        assert_eq!(layers(&catalog, "box"), layers(&game, id));
+fn a_name_that_was_a_pattern_once_leads_to_the_guide() {
+    let guide = include_str!("../../../docs/new-item.md");
+    assert!(guide.contains("\n## Layers\n"));
+    for name in ["rock", "dirt", "planks"] {
+        for (before, line, after) in [
+            ("[block.look]\n", "pattern = NAME", ""),
+            ("", "block.look.pattern = NAME", ""),
+            ("", "block.look = { rounding = 0.1, pattern = NAME }", ""),
+            (
+                "[block.slopes]\nthickness = 0.5\n",
+                "inside.pattern = NAME",
+                "",
+            ),
+            (
+                "[item.a]\nname = \"A\"\n",
+                "block.look.pattern = NAME",
+                "\n[item.b]",
+            ),
+        ] {
+            let line = line.replace("NAME", &format!("\"{name}\""));
+            let title = if before.contains("item") {
+                ""
+            } else {
+                "name = \"A\"\n"
+            };
+            let error = mistake_in_file(&format!("{title}{before}{line}{after}"));
+            let problem = format!(
+                "\"{name}\" is not a pattern any more. This look is made of layers now. Read about \
+                 them below \"Layers\" in docs/new-item.md\n    {line}"
+            );
+            assert!(error.ends_with(&problem), "{error}");
+        }
     }
     let material = "\"rock\" is not known. Choose one of: earth";
     assert_wrong("material = \"rock\"", "material", material);
+}
+
+/// In all ways to write them. What the message says to write must work.
+#[test]
+fn mistakes_with_the_names_of_layers_are_explained() {
+    const FAMILY: &str = "[block.look]\nlayers.light = { kind = \"patches\" }\n\
+                          [block.slopes]\nthickness = 0.5\n\
+                          inside.layers.light = { kind = \"patches\" }\n\
+                          [item.a]\nname = \"A\"\n";
+    let one = "name = \"A\"\n";
+    let places = [
+        format!("{FAMILY}block.look.LINE\n"),
+        format!("{FAMILY}[item.a.block.look]\nLINE\n"),
+        format!("{FAMILY}block.look = {{ LINE }}\n"),
+        format!("{FAMILY}block.slopes.inside.LINE\n"),
+        format!("{one}block.look.LINE\n"),
+        format!("{one}[block.look]\nLINE\n"),
+        format!("{one}block.slopes = {{ thickness = 0.5, inside = {{ LINE }} }}\n"),
+    ];
+    let new = "A new layer needs its kind inside the braces, like nope = \
+               { kind = \"patches\", color = 2 }\n";
+    for place in places {
+        let is_family = place.starts_with(FAMILY);
+        for (wrong, right, problem) in [
+            (
+                "layers.nope.amount = 0.2",
+                "layers.nope = { kind = \"patches\", color = 2 }",
+                new,
+            ),
+            (
+                "layers = { nope = { amount = 0.2 } }",
+                "layers = { nope = { kind = \"patches\", color = 2 } }",
+                new,
+            ),
+            (
+                "layers.\"a.b\" = { kind = \"cracks\" }",
+                "layers.light = { kind = \"cracks\" }",
+                "\"a.b\" cannot be the name of a layer. A name has only small letters",
+            ),
+            (
+                "layers = {}",
+                "layers = { light = false }",
+                "Leave out each of them, like layers = { light = false }\n",
+            ),
+        ] {
+            if wrong == "layers = {}" && !is_family {
+                continue;
+            }
+            let good = place.replace("LINE", right);
+            read_family(&good, "").unwrap_or_else(|error| panic!("{error}\n{good}"));
+            let error = mistake_in_file(&place.replace("LINE", wrong));
+            assert!(error.contains(problem), "{error}");
+            assert!(error.lines().last().unwrap().contains(wrong), "{error}");
+            let no_layer = error.contains("the family has no layer nope to change");
+            assert_eq!(no_layer, is_family && problem == new, "{error}");
+        }
+    }
+    // In what the family shares.
+    let error = mistake_in_file(&FAMILY.replacen("light", "\"a.b\"", 1));
+    assert!(error.contains("line 2: \"a.b\" cannot be"), "{error}");
 }
 
 fn dig(catalog: &Catalog, id: &str) -> Option<Dig> {

@@ -8,7 +8,7 @@ struct Material {
     // The three main colors, the color of lumps, three of flowers and three of autumn.
     colors: array<vec4f, 10>,
     pattern: vec4u,
-    layers: array<Layer, 8>,
+    layers: array<Layer, MAX_LAYERS>,
 }
 
 @group(0) @binding(1) var<storage, read> materials: array<Material>;

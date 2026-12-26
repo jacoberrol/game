@@ -7,7 +7,7 @@ use serde::Deserialize;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue, Deserializer};
 
-use super::{Catalog, CatalogError, Colors};
+use super::{Catalog, CatalogError, Colors, is_name};
 
 const SHARED_RECIPE: &str =
     "items cannot share a recipe. Write it below its item, like [[item.slate_block.recipe]]";
@@ -22,7 +22,7 @@ pub struct ItemSource<'a> {
     pub(super) text: &'a str,
     pub(super) category: String,
     pub(super) table: Spanned<DeTable<'a>>,
-    /// A color with an unknown name.
+    /// A color with an unknown name, or a layer that is not like those of the family.
     pub(super) mistake: Option<CatalogError>,
 }
 
@@ -97,6 +97,9 @@ impl<'a> ItemSource<'a> {
                     return mistake(Some(key.span().start), problem.to_owned());
                 }
             }
+            if let Err((start, problem)) = check_layers(shared.get_ref(), None) {
+                return mistake(Some(start), problem);
+            }
             for (id, item) in family {
                 let (span, start) = (item.span(), id.span().start);
                 let DeValue::Table(mut item) = item.into_inner() else {
@@ -107,14 +110,17 @@ impl<'a> ItemSource<'a> {
                     };
                     return mistake(Some(start), problem);
                 };
+                let checked = check_layers(&item, Some(shared.get_ref()));
                 add_missing(&mut item, shared.get_ref());
-                tables.push((id.into_inner().into_owned(), Spanned::new(span, item)));
+                let id = id.into_inner().into_owned();
+                tables.push((id, Spanned::new(span, item), checked));
             }
         } else {
-            tables.push((name.to_owned(), shared));
+            let checked = check_layers(shared.get_ref(), None);
+            tables.push((name.to_owned(), shared, checked));
         }
         let mut sources = Vec::new();
-        for (id, mut table) in tables {
+        for (id, mut table, checked) in tables {
             if let Some((key, _)) = table.get_ref().get_key_value("category") {
                 let problem = format!(
                     "take this line away. The category is the folder of the file, which is \
@@ -123,8 +129,8 @@ impl<'a> ItemSource<'a> {
                 return mistake(Some(key.span().start), problem);
             }
             fill_in(table.get_mut(), &id);
-            let named = colors.replace_names(table.get_mut());
-            let mistake = named
+            let checked = checked.and(colors.replace_names(table.get_mut()));
+            let mistake = checked
                 .err()
                 .map(|(start, problem)| CatalogError::new(&id, file, text, Some(start), problem));
             sources.push(Self {
@@ -179,6 +185,67 @@ fn after(table: &DeTable, place: usize) -> Option<usize> {
         let inside = || after(value.get_ref().as_table()?, place);
         (start > place).then_some(start).or_else(inside)
     })
+}
+
+/// The group at a path such as `block.look`, and where it starts.
+fn find<'a, 'b>(table: &'b DeTable<'a>, path: &str) -> Option<(usize, &'b DeTable<'a>)> {
+    path.split('.').try_fold((0, table), |(_, table), name| {
+        let (name, value) = table.get_key_value(name)?;
+        Some((name.span().start, value.get_ref().as_table()?))
+    })
+}
+
+/// Looks for mistakes in the layers of an item that cannot be seen once it has those of its family.
+/// If there is one, returns where it is and what is wrong.
+fn check_layers(item: &DeTable, family: Option<&DeTable>) -> Result<(), (usize, String)> {
+    for path in ["block.look.layers", "block.slopes.inside.layers"] {
+        let Some((start, layers)) = find(item, path) else {
+            continue;
+        };
+        let shared = family
+            .and_then(|family| find(family, path))
+            .map(|(_, shared)| shared);
+        if let Some((name, _)) = shared.and_then(|shared| shared.iter().next())
+            && layers.is_empty()
+        {
+            let problem = format!(
+                "this does not take away the layers of the family. Leave out each of them, like \
+                 layers = {{ {} = false }}",
+                name.get_ref()
+            );
+            return Err((start, problem));
+        }
+        for (name, layer) in layers {
+            let (start, name) = (name.span().start, name.get_ref());
+            if !is_name(name) {
+                let problem = format!(
+                    "\"{name}\" cannot be the name of a layer. A name has only small letters, digits \
+                     and _, such as light"
+                );
+                return Err((start, problem));
+            }
+            let has_kind = |layer: &DeTable| layer.contains_key("kind");
+            let is_new = shared.is_none_or(|shared| !shared.contains_key(name.as_ref()));
+            if is_new
+                && layer
+                    .get_ref()
+                    .as_table()
+                    .is_some_and(|layer| !has_kind(layer))
+            {
+                let no_layer = if family.is_some() {
+                    format!("the family has no layer {name} to change. ")
+                } else {
+                    String::new()
+                };
+                let problem = format!(
+                    "{no_layer}A new layer needs its kind inside the braces, like {name} = \
+                     {{ kind = \"patches\", color = 2 }}"
+                );
+                return Err((start, problem));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Adds everything to an item that it does not say itself, also inside of its groups. What is shared

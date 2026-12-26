@@ -166,6 +166,7 @@ inputs = { stone = 4 }
 - The lines of an item win over the shared ones. Slate takes 2 seconds to dig, and granite 1.
 - An item can change what its family has, but not take it away. Only a layer can be left out, with
   `false`: granite has no cracks. It also has less of the dark patches.
+- If an item writes a layer of its family with a `kind`, the whole layer is replaced.
 - Items cannot share a name or a recipe.
 
 Make a file of its own for an item that is one of a kind, and a family for items that differ only in
@@ -201,7 +202,8 @@ layers.dark = { kind = "patches", color = 3, strength = 0.5, amount = 0.25 }
 layers.cracks = { kind = "cracks" }
 ```
 
-The name behind `layers.` is up to you. It is only for finding the layer again. `kind` is what is
+The name behind `layers.` is up to you, with only small letters, digits and `_`. It is only for finding
+the layer again. `kind` is what is
 painted:
 
 | Kind | What it is | What you can set |
@@ -212,7 +214,8 @@ painted:
 | `boards` | long boards, each with more or less of the color | `color` |
 
 - `color` is 1, 2 or 3: the first, second or third of the `colors` of the block. Without it, it is
-  the second.
+  the second. A number above the colors that you gave is a shade that the game makes up: 2 is lighter
+  than the first color, and 3 is darker.
 - `strength` is from 0 to 1. With 0.5, half of what is below shines through. Without it, it is 1.
 - `amount` is how much of the block has patches, from 0.1 to 0.9. Without it, it is half of the
   block.

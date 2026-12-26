@@ -187,7 +187,7 @@ pub fn to_linear(Color(channels): Color) -> LinearColor {
 
 #[cfg(test)]
 mod tests {
-    use game_core::catalog::{ITEMS, Item};
+    use game_core::catalog::{ITEMS, Item, Layer, LayerKind, Layers};
 
     use super::*;
 
@@ -235,6 +235,49 @@ mod tests {
     fn a_block_without_look_data_keeps_its_colors() {
         assert_eq!(colors_from_id("mud"), colors_from_id("mud"));
         assert_ne!(colors_from_id("mud"), colors_from_id("mug"));
+    }
+
+    #[test]
+    fn layers_reach_the_shader_in_their_order() {
+        let layer = |kind| Layer {
+            name: String::new(),
+            kind,
+            color: None,
+            strength: None,
+            amount: None,
+        };
+        let look = Look {
+            colors: [10, 20, 30].map(|channel| Color([channel; 3])).to_vec(),
+            layers: Some(Layers(vec![
+                layer(LayerKind::Stones),
+                Layer {
+                    color: Some(3),
+                    strength: Some(0.2),
+                    amount: Some(0.3),
+                    ..layer(LayerKind::Patches)
+                },
+            ])),
+            ..Look::default()
+        };
+        let material = material(&look);
+        assert_eq!(material.pattern[..2], [LAYERED, 2]);
+        let color = |number: usize| <[f32; 3]>::try_from(&material.colors[number][..3]).unwrap();
+        let painted = material.layers.map(|layer| {
+            (
+                layer.kind,
+                layer.color,
+                layer.strength,
+                layer.amount,
+                layer.number,
+            )
+        });
+        assert_eq!(
+            painted[..2],
+            [
+                (LayerKind::Stones as u32, color(1), 1.0, 0.5, 0.0),
+                (LayerKind::Patches as u32, color(2), 0.2, 0.3, 1.0),
+            ]
+        );
     }
 
     #[test]
