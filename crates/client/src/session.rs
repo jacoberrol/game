@@ -819,6 +819,7 @@ mod tests {
     use crate::page::{self, Change, PageKeys};
     use crate::solo::Solo;
     use crate::sound::Sound;
+    use crate::start_page::StartPage;
     use crate::storage;
     use crate::window::Controls;
     use crate::world::tests::{BUILDING, MOVEMENT, item_files};
@@ -1900,11 +1901,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_solo_player_builds_with_everything() {
-        let solo = Solo::start(None, None, ClockOptions::default(), true).unwrap();
-        let mut session =
-            Session::new(solo.url.clone(), "Ann".to_owned(), Login::None, true).unwrap();
-        play_until(&mut session, "land", can_walk).await;
-        Walk::settle(&mut session).await;
+        let folder = tempfile::TempDir::new().unwrap();
+        let page = StartPage::new(folder.path().to_owned());
+        let mut alone = page.play_alone().unwrap();
+        let session = &mut alone.session;
+        play_until(session, "land", can_walk).await;
+        Walk::settle(session).await;
         let down = Input {
             pitch: -1.5,
             ..Input::default()
@@ -1944,8 +1946,8 @@ mod tests {
             place: game.numbers.number("glass"),
             ..Hands::default()
         };
-        hold(&mut session, ahead, place, is_placed).await;
-        hold(&mut session, ahead, DIG, is_gone).await;
+        hold(session, ahead, place, is_placed).await;
+        hold(session, ahead, DIG, is_gone).await;
         assert!(session.game.as_ref().unwrap().inventory.is_endless());
     }
 

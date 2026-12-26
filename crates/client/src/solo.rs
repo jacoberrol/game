@@ -110,15 +110,20 @@ async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use super::*;
 
     #[test]
-    fn a_solo_world_with_a_file_is_saved_and_closed_by_a_stop() {
+    fn a_solo_world_is_only_for_this_computer_and_saved_by_a_stop() {
         let folder = tempfile::TempDir::new().unwrap();
         let path = folder.path().join("world.db");
         let start = |seed| Solo::start(Some(&path), seed, ClockOptions::default(), false);
 
         let solo = start(Some(3)).unwrap();
+        let address = solo.url.strip_prefix("ws://").unwrap();
+        let address: SocketAddr = address.strip_suffix("/play").unwrap().parse().unwrap();
+        assert!(address.ip().is_loopback(), "others can reach {address}");
         assert!(WorldFile::open(&path, None).is_err(), "it is in use");
         solo.stop().unwrap();
 

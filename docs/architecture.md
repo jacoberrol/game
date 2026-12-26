@@ -705,9 +705,14 @@ on Windows. [How the agents work](workflow.md#windows) says when it runs.
   one of its own may not be able to print, but it can always print to a pipe or a file.
 - The client draws with DirectX 12 if a graphics card supports it, and otherwise with what `wgpu` finds.
   `WGPU_BACKEND`, such as `vulkan`, chooses something else.
-- The start is slow, because the compiler that comes with Windows (FXC) compiles the shaders each time.
-  On the runner, that takes about a minute in a release build, nearly all of it for the two fragment
-  shaders of blocks. Debug builds do not optimize the shaders, which is faster.
+- The shaders are compiled at each start, with DXC. It is part of the program, so the program also works
+  outside its folder: the feature `static-dxc` of `wgpu` downloads it, already built, for the build and
+  checks its hash. It is from the end of 2023, newer ones only come as a separate file. `Licenses.txt` in the
+  zip file is `docs/licenses/dxc.txt`, which must fit a new version.
+- If DXC cannot start or the driver does not support shader model 6, the game uses FXC, the compiler of
+  Windows. On the runner, that takes two minutes in a release build instead of 3 to 4 seconds, nearly all of
+  it for the two fragment shaders of blocks. Debug builds do not optimize the shaders, which is faster.
+  `WGPU_DX12_COMPILER=fxc` chooses FXC, and one test does without DXC.
 - The runner has no graphics card. Windows then draws with DirectX 12 on the processor, which shows
   that the shaders compile and what the picture looks like, but nothing about speed or drivers.
 - `crates/client/tests/windows.rs` plays in a real window with the sound switched on, although there is
