@@ -2,8 +2,6 @@
 name: windows
 
 on:
-  push: # TEMPORARY
-    branches: [issue-123-windows]
   schedule:
     # At night in North America.
     - cron: "23 7 * * *"
@@ -23,7 +21,7 @@ jobs:
       tested: ${{ steps.last.outputs.commit == github.sha }}
     steps:
       - id: last
-        if: github.event_name == 'schedule' || github.event_name == 'push'
+        if: github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
