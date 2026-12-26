@@ -164,6 +164,21 @@ impl Noises {
             self.waiting.push(Noise::own(sound));
         }
     }
+
+    /// The server put the player somewhere else. A hole is known here later than there, so by then
+    /// the player can have landed in it already.
+    pub fn corrected(&mut self, before: &Player, after: &Player, gravity: f64, ground: Material) {
+        let depth = before.position[1] - after.position[1];
+        if after.on_ground && depth > 0.0 {
+            let speed = (before.velocity[1].powi(2) + 2.0 * gravity * depth).sqrt();
+            let falling = Player {
+                velocity: [0.0, -speed, 0.0],
+                on_ground: false,
+                ..*before
+            };
+            self.moved(&falling, after, |_| ground);
+        }
+    }
 }
 
 /// What a block sounds like.
@@ -407,6 +422,42 @@ pub mod tests {
             assert!(heard.iter().all(|noise| noise.at.is_none()));
             heard
         }
+    }
+
+    #[test]
+    fn who_is_put_into_a_hole_by_the_server_lands_there_too() {
+        let gravity = Settings::parse(MOVEMENT).unwrap().gravity();
+        let heard = |depth: f64, speed: f64| {
+            let before = Player {
+                position: [5.0, 10.0, 5.0],
+                velocity: [0.0, -speed, 0.0],
+                on_ground: speed == 0.0,
+            };
+            let after = Player {
+                position: [5.0, 10.0 - depth, 5.0],
+                velocity: [0.0; 3],
+                on_ground: true,
+            };
+            let mut noises = Noises::default();
+            noises.corrected(&before, &after, gravity, STONE);
+            noises.take()
+        };
+        let step = [Noise::own(Sound::Step(STONE))];
+        assert_eq!(heard(1.0, 0.0), step);
+        assert_eq!(heard(0.1, 7.0), step);
+        // Up, or down a slope.
+        assert_eq!(heard(-1.0, 0.0), []);
+        assert_eq!(heard(0.1, 0.0), []);
+        // Much like a fall that nobody corrected.
+        let mut someone = Someone::standing();
+        someone.body.position[1] += 4.0;
+        someone.body.on_ground = false;
+        let ([fall], [corrected]) = (&someone.hear(STAND, 60)[..], &heard(4.0, 0.0)[..]) else {
+            panic!("not one sound each");
+        };
+        assert_eq!(corrected.sound, fall.sound);
+        let more = (corrected.volume - fall.volume).abs();
+        assert!(more < 0.1, "{corrected:?} {fall:?}");
     }
 
     const STAND: Input = Input {

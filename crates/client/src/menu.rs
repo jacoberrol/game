@@ -517,6 +517,27 @@ pub mod tests {
     }
 
     #[test]
+    fn categories_come_in_the_order_of_the_items() {
+        let item = |id: &str| {
+            format!("[[item]]\nid = \"{id}\"\nname = \"\"\ncategory = \"{id}\"\ntexture = \"\"\n")
+        };
+        let items = item("first") + &item("second") + &item("ore") + "raw = true\n";
+        let recipe = |id: &str| {
+            format!("[[recipe]]\noutput = {{ item = \"{id}\", count = 1 }}\ninputs.ore = 1\n")
+        };
+        let recipes = recipe("second") + &recipe("first");
+        let catalog = Catalog::parse(&items, &recipes).unwrap();
+        let menu = Menu::new(
+            &Icons::not_drawn(&catalog),
+            &catalog,
+            &bag(9, &[]),
+            String::new(),
+        );
+        let categories = menu.groups.iter().map(|(category, _)| category);
+        assert!(categories.eq(["first", "second"]));
+    }
+
+    #[test]
     fn a_click_makes_it_once_or_as_often_as_possible() {
         let catalog = catalog();
         let recipe = number(&catalog, "glass");

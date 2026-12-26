@@ -62,7 +62,7 @@ impl Audio {
         let started =
             thread::Builder::new().name("sound".into()).spawn(move || {
                 match AudioManager::<DefaultBackend>::new(settings(Default::default())) {
-                    Ok(manager) => play_all(&mut Player::new(manager), &batches),
+                    Ok(manager) => play_all(&mut Player::new(manager, Shelf::new()), &batches),
                     Err(error) => eprintln!("there is no sound: {error}"),
                 }
             });
@@ -124,11 +124,10 @@ struct Player<B: Backend> {
 }
 
 impl<B: Backend> Player<B> {
-    /// Makes all sounds, which takes a moment.
-    fn new(manager: AudioManager<B>) -> Self {
+    fn new(manager: AudioManager<B>, shelf: Shelf) -> Self {
         Self {
             manager,
-            shelf: Shelf::new(),
+            shelf,
             playing: Vec::new(),
             random: Random::from_text("playing"),
         }
@@ -249,12 +248,14 @@ fn make_room<H>(playing: &mut Vec<Playing<H>>, new: &Heard, now: Instant) -> Opt
 }
 
 /// All sounds, ready to play.
+#[derive(Clone)]
 struct Shelf {
     /// The variants of each, and which of them was played last.
     sounds: HashMap<Sound, (Vec<StaticSoundData>, usize)>,
 }
 
 impl Shelf {
+    /// Makes all sounds, which takes a moment.
     fn new() -> Self {
         let make = |sound: Sound| {
             let variant = |number| {
@@ -285,7 +286,7 @@ impl Shelf {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     use game_core::catalog::Material;
     use kira::backend::Renderer;
@@ -425,6 +426,9 @@ mod tests {
         }
     }
 
+    /// Made once for all tests.
+    static SHELF: LazyLock<Shelf> = LazyLock::new(Shelf::new);
+
     struct Recorder {
         player: Player<Tape>,
         renderer: Shared,
@@ -436,7 +440,7 @@ mod tests {
             let manager =
                 AudioManager::new(settings(renderer.clone())).unwrap_or_else(|()| panic!());
             Self {
-                player: Player::new(manager),
+                player: Player::new(manager, SHELF.clone()),
                 renderer,
             }
         }
@@ -582,7 +586,7 @@ mod tests {
 
     #[test]
     fn no_variant_is_played_twice_in_a_row() {
-        let mut shelf = Shelf::new();
+        let mut shelf = SHELF.clone();
         let mut random = Random::from_text("test");
         let mut counts = [0; VARIANTS];
         let mut last = None;

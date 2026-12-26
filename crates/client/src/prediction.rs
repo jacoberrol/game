@@ -171,6 +171,11 @@ mod tests {
             self.pending.len()
         }
 
+        /// The number of the last input that the server has handled, as far as is known here.
+        pub fn last_handled(&self) -> u64 {
+            self.last_number - self.pending.len() as u64
+        }
+
         /// Makes the prediction wrong.
         pub fn misplace(&mut self, change: DVec3) {
             self.body.position = (DVec3::from(self.body.position) + change).into();

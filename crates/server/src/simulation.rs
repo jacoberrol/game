@@ -769,6 +769,33 @@ mod tests {
         assert_eq!(player.body.position, place);
     }
 
+    #[test]
+    fn nobody_moves_before_their_land_is_there() {
+        let mut game = Game::start();
+        let mut client = game.join("Ann");
+        game.load(&mut client);
+        // In the air beside a column that is not there.
+        let own = game.player(&client).column();
+        let next = ColumnPos {
+            x: own.x + 1,
+            ..own
+        };
+        game.simulation.world.retain(|column| column != next);
+        let player = game.player(&client);
+        player.body.position[0] = f64::from(next.x * CHUNK_SIZE as i32) - 0.5;
+        player.body.position[1] += 10.0;
+        player.arriving = true;
+        player.allowance = MAX_ALLOWANCE;
+        let body = player.body;
+
+        client.send(NORTH_EAST);
+        game.simulation.step();
+
+        let player = game.player(&client);
+        assert!(player.arriving);
+        assert_eq!((player.last_input, player.body), (1, body));
+    }
+
     fn fly(up: f64) -> Option<Flight> {
         Some(Flight { up, fast: false })
     }
@@ -905,6 +932,10 @@ mod tests {
         game.give(&slow, &[("wood", 3)]);
         (0..10).for_each(|_| game.simulation.step());
         assert!(slow.changed.is_empty());
+        // Positions do not overtake them, even if there is room for those.
+        slow.messages.try_recv().unwrap();
+        (0..STEPS_PER_POSITIONS).for_each(|_| game.simulation.step());
+        assert_eq!(slow.messages.len(), OUTBOUND_QUEUE - 1);
 
         // The first positions after the pause come after all changes.
         while let Ok(bytes) = slow.messages.try_recv() {

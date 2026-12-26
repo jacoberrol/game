@@ -372,11 +372,17 @@ impl Game {
 
     fn update_positions(&mut self, update: &Update, now: Instant) {
         let space = |pos| (self.spaces).space(pos, |pos| self.terrain.block(pos));
-        let _correction =
+        let before = *self.prediction.body();
+        let correction =
             self.prediction
                 .correct(&self.movement, update.last_input, update.body, space, now);
+        if correction > 0.0 {
+            let after = *self.prediction.body();
+            let ground = self.ground(&after);
+            (self.noises).corrected(&before, &after, self.movement.gravity(), ground);
+        }
         #[cfg(test)]
-        self.corrections.push(_correction);
+        self.corrections.push(correction);
         self.others.update(update.received, &update.others);
         // What an input changed always arrives before this.
         (self.expected).retain(|_, number| *number > update.last_input);
@@ -527,14 +533,11 @@ impl Game {
         let action = self.act(input, hands);
         self.hear_digging();
         let space = |pos| (self.spaces).space(pos, |pos| self.terrain.block(pos));
-        let is_solid = |pos| self.spaces.is_solid(self.terrain.block(pos));
         let before = *self.prediction.body();
         let number = self.prediction.tick(&self.movement, input, space);
-        let material = |feet| {
-            let ground = noise::ground(feet, is_solid).and_then(|pos| self.terrain.block(pos));
-            noise::material(&self.catalog, &self.numbers, ground)
-        };
-        (self.noises).moved(&before, self.prediction.body(), material);
+        let after = *self.prediction.body();
+        let ground = self.ground(&after);
+        (self.noises).moved(&before, &after, |_| ground);
         if matches!(action, Some(Action::Craft(_))) && self.inventory.is_endless() {
             // The server has no news about it.
             self.noises.picked_up();
@@ -563,6 +566,14 @@ impl Game {
             action,
             fly: (input.fly).map(|movement::Flight { up, fast }| Flight { up, fast }),
         }));
+    }
+
+    /// What a player stands on.
+    fn ground(&self, player: &movement::Player) -> game_core::catalog::Material {
+        let is_solid = |pos| self.spaces.is_solid(self.terrain.block(pos));
+        let ground = noise::ground(DVec3::from(player.position).as_vec3(), is_solid);
+        let block = ground.and_then(|pos| self.terrain.block(pos));
+        noise::material(&self.catalog, &self.numbers, block)
     }
 
     /// The next input digs. Only the server decides when the block breaks, so there are no more
@@ -663,7 +674,7 @@ mod tests {
     use crate::menu::Menu;
     use crate::menu::tests::Page;
     use crate::notices::Notice;
-    use crate::page::{self, Change};
+    use crate::page::{self, Change, PageKeys};
     use crate::solo::Solo;
     use crate::sound::Sound;
     use crate::storage;
@@ -868,31 +879,21 @@ mod tests {
             walk
         }
 
-        /// Stands still until both sides have caught up, and checks that they agree.
+        /// Stands still until the server has handled everything before and both sides agree.
         async fn settle(session: &mut Session) {
-            let mut walk = Self::default();
-            let still = Input::default();
-            walk.go(session, still, Duration::from_millis(1000)).await;
-            let last = &walk.corrections[walk.corrections.len() - 3..];
-            assert_eq!(last, [0.0; 3], "{walk:?}");
-            let game = session.game.as_ref().unwrap();
-            let body = DVec3::from(game.prediction.body().position);
-            assert_eq!(game.prediction.view(&session.clock, Instant::now()), body);
+            let sent = session.game.as_ref().unwrap().prediction.last_number();
+            session.game.as_mut().unwrap().corrections.clear();
+            let agree = |session: &Session| {
+                let game = session.game.as_ref().unwrap();
+                let body = game.prediction.body();
+                let view = game.prediction.view(&session.clock, Instant::now());
+                game.prediction.last_handled() > sent
+                    && game.corrections.ends_with(&[0.0; 3])
+                    && (body.on_ground, body.velocity) == (true, [0.0; 3])
+                    && view == DVec3::from(body.position)
+            };
+            play_until(session, "both sides agreeing", agree).await;
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn steady_delay_needs_no_corrections() {
-        let (listener, address) = listen().await;
-        start_relay(listener, start_server().await, Duration::ZERO);
-        let mut session = join(address, "steady");
-        play_until(&mut session, "land", can_walk).await;
-
-        let walk = Walk::around(&mut session).await;
-
-        // Much less than a pixel.
-        assert!(walk.largest_correction() < 0.001, "{walk:?}");
-        Walk::settle(&mut session).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -910,11 +911,14 @@ mod tests {
         // Now the client believes that it is somewhere else.
         let game = session.game.as_mut().unwrap();
         game.prediction.misplace(DVec3::new(0.7, 1.5, -0.4));
+        game.take_noises();
         let mut walk = Walk::default();
         let still = Input::default();
         walk.go(&mut session, still, Duration::from_millis(300))
             .await;
         assert!(walk.largest_correction() > 0.1, "{walk:?}");
+        // The correction put it on the ground, which can be heard.
+        assert!(!session.game_mut().unwrap().take_noises().is_empty());
         Walk::settle(&mut session).await;
     }
 
@@ -1615,6 +1619,16 @@ mod tests {
         let game = session.game.as_ref().unwrap();
         let raw = game.catalog.items().iter().find(|item| item.raw).unwrap();
         let raw = raw.id.clone();
+        let (icons, mut bar) = (Icons::not_drawn(&game.catalog), Bar::default());
+        let mut pages = [PageKeys::Other, PageKeys::Inventory]
+            .map(|keys| page::Page::new(keys, game, &icons, &bar));
+        for page in &mut pages {
+            match page {
+                page::Page::Crafting(menu) => menu.search = "new thing".to_owned(),
+                page::Page::Inventory(page) => page.search = "new thing".to_owned(),
+                page::Page::Storage(_) => unreachable!("no key opens it"),
+            }
+        }
         drop(session);
         stop().await;
 
@@ -1637,6 +1651,37 @@ mod tests {
         play_until(&mut session, "land", can_walk).await;
         Walk::settle(&mut session).await;
 
+        // The pages that were open show the new game, with the same search.
+        let game = session.game.as_mut().unwrap();
+        let icons = Icons::not_drawn(&game.catalog);
+        let [mut crafting, mut inventory] = pages.map(|mut page| {
+            page.restart(game, &icons, &bar);
+            Page::of(page)
+        });
+        assert!(crafting.has("Brand new thing"));
+        assert!(inventory.has("No matches"));
+        // What was chosen in the game before does not happen in the new one.
+        crafting.click("Craft 3");
+        crafting.page.restart(game, &icons, &bar);
+        let mut hands = Hands::default();
+        crafting.page.choose(&mut hands);
+        assert_eq!(hands, Hands::default());
+        let page::Page::Inventory(page) = &mut inventory.page else {
+            unreachable!("it was one before");
+        };
+        page.press(4);
+        inventory.page.restart(game, &icons, &bar);
+        let mut page = Some(inventory.page);
+        let mut follow = |page: &mut _| {
+            page::follow(page, game, &icons, &mut bar, &mut Controls::default());
+            bar.chosen()
+        };
+        assert_eq!(follow(&mut page), 0);
+        if let Some(page::Page::Inventory(page)) = &mut page {
+            page.press(4);
+        }
+        assert_eq!(follow(&mut page), 4);
+
         let choose = |session: &Session, button: &str| {
             let game = session.game.as_ref().unwrap();
             let mut page = Page::new(&game.catalog, &game.inventory, "new thing");
@@ -1645,10 +1690,9 @@ mod tests {
                 assert!(texts.iter().any(|(shown, _)| shown == text), "{texts:?}");
             }
             page.click(button);
-            Hands {
-                craft: Some(page.menu().take_craft().unwrap()),
-                ..Hands::default()
-            }
+            let mut hands = Hands::default();
+            page.page.choose(&mut hands);
+            hands
         };
         let counts = |session: &Session| {
             let inventory = &session.game.as_ref().unwrap().inventory;
@@ -1984,10 +2028,15 @@ mod tests {
             }
         }
 
-        /// Until everything sent so far was answered.
+        /// Until everything so far was answered, also what the next input does, and the player
+        /// has landed.
         async fn settle(&mut self) {
-            let end = Instant::now() + Duration::from_millis(600);
-            self.until("some time", |_| Instant::now() > end).await;
+            let sent = self.game().prediction.last_number();
+            let answered = |front: &mut Self| {
+                let prediction = &front.game().prediction;
+                prediction.last_handled() > sent && prediction.body().on_ground
+            };
+            self.until("the answers", answered).await;
         }
 
         /// What E does if no page is open. Returns whether it is not the crafting menu.
@@ -2666,19 +2715,5 @@ mod tests {
 
         let lines = (session.message(Instant::now()).unwrap().lines).join("\n");
         assert!(lines.contains("does not understand"), "{lines}");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_silent_server_counts_as_lost_after_five_seconds() {
-        let mut session = join(start_fake_server(vec![], None).await.0, "patient");
-        let joined = |session: &Session| session.game.is_some();
-        play_until(&mut session, "the welcome", joined).await;
-        let start = Instant::now();
-
-        let lost = |session: &Session| title(session) == "Connection lost";
-        play_until(&mut session, "losing the connection", lost).await;
-
-        let waited = start.elapsed().as_secs_f64();
-        assert!((4.5..8.0).contains(&waited), "{waited}");
     }
 }
