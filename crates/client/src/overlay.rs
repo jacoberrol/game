@@ -68,8 +68,7 @@ pub fn draw(
     input: egui::RawInput,
     contents: &mut Contents,
 ) -> egui::PlatformOutput {
-    let Gpu { device, queue, .. } = gpu;
-    let mut output = context.run_ui(input, |ui| {
+    paint(context, renderer, gpu, encoder, target, input, |ui| {
         let context = &ui.ctx().clone();
         draw_names(context, contents.camera, contents.names);
         if let Some(page) = &mut contents.page {
@@ -107,8 +106,21 @@ pub fn draw(
                     });
                 });
         }
-    });
+    })
+}
 
+/// Draws what `add` adds over `target` and returns what egui asks of the window.
+pub fn paint(
+    context: &egui::Context,
+    renderer: &mut egui_wgpu::Renderer,
+    gpu: &Gpu,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    input: egui::RawInput,
+    add: impl FnMut(&mut egui::Ui),
+) -> egui::PlatformOutput {
+    let Gpu { device, queue, .. } = gpu;
+    let mut output = context.run_ui(input, add);
     let triangles = context.tessellate(output.shapes, output.pixels_per_point);
     let screen = egui_wgpu::ScreenDescriptor {
         size_in_pixels: [target.width(), target.height()],

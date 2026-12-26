@@ -1,11 +1,13 @@
-//! Pictures of items for the overlay, drawn like the blocks in the world. An item that is not
+//! Pictures of items, drawn like the blocks in the world. An item that is not
 //! a block looks like small pieces of a block that gives it.
+
+use std::f32::consts::TAU;
 
 use game_core::catalog::{Catalog, Item, Look, Pattern};
 use glam::{I16Vec3, IVec3, Mat3, Vec2, Vec3};
 
 use crate::camera::Camera;
-use crate::looks::{colored_look, look_of};
+use crate::looks::{Material, colored_look, look_of};
 use crate::mesh::{self, Looks, MAX_DETAIL, Mesh, Shape, Vertex};
 use crate::render::{Gpu, Picture, PictureView, Scene};
 
@@ -50,37 +52,12 @@ const LADDER: [Placed; 1] = [([0.04, -0.36, 0.15], [0.72; 3], 0.45)];
 /// Draws the pictures of all items of a catalog into one texture, with the pipelines of the scene.
 pub fn draw_items(gpu: &Gpu, scene: &Scene, catalog: &Catalog) -> wgpu::TextureView {
     let items = catalog.items();
-    // The first look is for unknown numbers, and number 0 is air.
-    let mut looks = vec![Look::default()];
-    let mut pictures = Vec::new();
-    let layers: Vec<Vec<_>> = (items.iter())
-        .map(|item| {
-            (layers(catalog, item).into_iter())
-                .map(|(look, pieces)| {
-                    looks.push(look);
-                    (looks.len() as u16 - 1, pieces)
-                })
-                .collect()
-        })
-        .collect();
-    let (shapes, materials): (_, Vec<_>) = looks.iter().map(look_of).unzip();
-    let shapes = Looks(shapes);
-    for (number, layers) in (0..).zip(layers) {
-        let meshes = layers.into_iter().flat_map(|(block, pieces)| {
-            // They look like themselves only from two blocks on.
-            let is_tall = matches!(shapes.shape(block), Some(Shape::Door | Shape::Ladder));
-            let only = |pos| {
-                let is_here = pos == PLACE || is_tall && pos == PLACE + IVec3::Y;
-                Some(if is_here { block } else { 0 })
-            };
-            let meshes = mesh::build(&shapes, ORIGIN, MAX_DETAIL, only);
-            meshes.into_iter().map(|mesh| arrange(&mesh, pieces))
-        });
-        pictures.push(Picture {
-            corner: place(number).map(|pictures| pictures * SIZE),
-            meshes: meshes.collect(),
-        });
-    }
+    let (meshes, materials) = meshes_of(catalog, items);
+    let pictures = (0..).zip(meshes).map(|(number, meshes)| Picture {
+        corner: place(number).map(|pictures| pictures * SIZE),
+        meshes,
+    });
+    let pictures: Vec<_> = pictures.collect();
 
     let format = scene.format();
     // What the overlay reads must not be converted to linear colors.
@@ -99,17 +76,8 @@ pub fn draw_items(gpu: &Gpu, scene: &Scene, catalog: &Catalog) -> wgpu::TextureV
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[plain],
     });
-    let mut camera = Camera::new((ORIGIN + PLACE).as_vec3() + 0.5, -0.72, -0.52);
-    camera.position -= camera.direction() * DISTANCE;
-    let view = PictureView {
-        origin: ORIGIN,
-        camera,
-        zoom: ZOOM,
-        sun: Vec3::new(-0.35, 0.8, 0.6).normalize(),
-        ink_width: 0.0105,
-        size: SIZE,
-    };
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let view = view(SIZE, 0.0);
     scene.draw_pictures(gpu, &mut encoder, &texture, &materials, &view, &pictures);
     gpu.queue.submit([encoder.finish()]);
     texture.create_view(&wgpu::TextureViewDescriptor {
@@ -117,6 +85,121 @@ pub fn draw_items(gpu: &Gpu, scene: &Scene, catalog: &Catalog) -> wgpu::TextureV
         usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
         ..Default::default()
     })
+}
+
+/// One item from close up, as in its picture, but it can turn.
+pub struct Model {
+    picture: Picture,
+    materials: Vec<Material>,
+    zoom: f32,
+}
+
+impl Model {
+    /// The item must be in the catalog.
+    pub fn new(catalog: &Catalog, item: &Item) -> Self {
+        let (mut meshes, materials) = meshes_of(catalog, std::slice::from_ref(item));
+        let picture = Picture {
+            corner: [0; 2],
+            meshes: meshes.pop().unwrap_or_default(),
+        };
+        // Leaves stick out of their block. A little room is for the outline.
+        let zoom = ZOOM * (0.96 / reach(&picture.meshes)).min(1.0);
+        Self {
+            picture,
+            materials,
+            zoom,
+        }
+    }
+
+    /// Replaces everything in `target` with the item in the middle, turned to the left by an angle
+    /// in radians. `around` is the color of what is around it.
+    pub fn draw(
+        &mut self,
+        gpu: &Gpu,
+        scene: &Scene,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        turn: f32,
+        around: wgpu::Color,
+    ) {
+        let (width, height) = (target.width(), target.height());
+        // Leaves room for text above and below.
+        let size = width.min(height) * 7 / 10;
+        self.picture.corner = [(width - size) / 2, (height - size) / 2];
+        let pictures = std::slice::from_ref(&self.picture);
+        let view = PictureView {
+            // Thinner than in small pictures.
+            ink_width: 0.006,
+            zoom: self.zoom,
+            around,
+            ..view(size, turn)
+        };
+        scene.draw_pictures(gpu, encoder, target, &self.materials, &view, pictures);
+    }
+}
+
+/// The meshes of each of the items, and the materials of all of them.
+fn meshes_of(catalog: &Catalog, items: &[Item]) -> (Vec<Vec<Mesh>>, Vec<Material>) {
+    // The first look is for unknown numbers, and number 0 is air.
+    let mut looks = vec![Look::default()];
+    let layers: Vec<Vec<_>> = (items.iter())
+        .map(|item| {
+            (layers(catalog, item).into_iter())
+                .map(|(look, pieces)| {
+                    looks.push(look);
+                    (looks.len() as u16 - 1, pieces)
+                })
+                .collect()
+        })
+        .collect();
+    let (shapes, materials) = looks.iter().map(look_of).unzip();
+    let shapes = Looks(shapes);
+    let meshes = layers.into_iter().map(|layers| {
+        let meshes = layers.into_iter().flat_map(|(block, pieces)| {
+            // They look like themselves only from two blocks on.
+            let is_tall = matches!(shapes.shape(block), Some(Shape::Door | Shape::Ladder));
+            let only = |pos| {
+                let is_here = pos == PLACE || is_tall && pos == PLACE + IVec3::Y;
+                Some(if is_here { block } else { 0 })
+            };
+            let meshes = mesh::build(&shapes, ORIGIN, MAX_DETAIL, only);
+            meshes.into_iter().map(|mesh| arrange(&mesh, pieces))
+        });
+        meshes.collect()
+    });
+    (meshes.collect(), materials)
+}
+
+/// How far the meshes reach from the middle of their picture while they turn around once. The
+/// border is at 1.
+fn reach(meshes: &[Mesh]) -> f32 {
+    let vertices = || meshes.iter().flat_map(|mesh| &mesh.vertices);
+    let reach = (0..32).flat_map(|step| {
+        let to_picture = view(SIZE, step as f32 / 32.0 * TAU)
+            .camera
+            .view_projection(1.0);
+        vertices().map(move |vertex| {
+            let position = I16Vec3::from(vertex.position).as_vec3() / Vertex::STEPS;
+            let place = to_picture.project_point3(ORIGIN.as_vec3() + position);
+            place.truncate().abs().max_element() * ZOOM
+        })
+    });
+    reach.fold(0.0, f32::max)
+}
+
+/// How to look at an item that is turned to the left. The camera and the sun go around it instead.
+fn view(size: u32, turn: f32) -> PictureView {
+    let mut camera = Camera::new((ORIGIN + PLACE).as_vec3() + 0.5, turn - 0.72, -0.52);
+    camera.position -= camera.direction() * DISTANCE;
+    PictureView {
+        origin: ORIGIN,
+        camera,
+        zoom: ZOOM,
+        sun: Mat3::from_rotation_y(-turn) * Vec3::new(-0.35, 0.8, 0.6).normalize(),
+        ink_width: 0.0105,
+        size,
+        around: wgpu::Color::TRANSPARENT,
+    }
 }
 
 fn rows(items: &[Item]) -> u32 {
@@ -231,6 +314,16 @@ mod tests {
     use game_core::catalog::ITEMS;
 
     use super::*;
+
+    #[test]
+    fn items_fit_in_the_window_while_they_turn() {
+        let catalog = Catalog::parse(ITEMS).unwrap();
+        for item in catalog.items() {
+            let model = Model::new(&catalog, item);
+            let reach = reach(&model.picture.meshes) * model.zoom / ZOOM;
+            assert!(reach <= 0.97, "{} reaches to {reach}", item.id);
+        }
+    }
 
     #[test]
     fn every_item_has_a_picture_of_its_own() {

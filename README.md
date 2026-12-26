@@ -32,6 +32,11 @@ A solo game is not saved. To keep the world, name a file for it:
 
     cargo solo --world my-world.db
 
+To make a block of your own, follow [Make your own block](docs/new-item.md). You write a small text
+file, and a window shows the block while you change it:
+
+    cargo preview lantern     # look at an item that exists
+
 Or play with others on a server:
 
     cargo serve --no-login    # start a server that only this computer can reach
@@ -54,6 +59,7 @@ keys and the wheel choose it from the 10 places of the bar. I opens and closes t
 you drag what you want into the bar. E opens the storage you look at, or otherwise the crafting menu,
 and closes them again. It also opens and closes doors. Hold space to climb a ladder. Escape gives the mouse back. M switches the sound off and on.
 
+- [Make your own block](docs/new-item.md)
 - [Game design](docs/design.md)
 - [Architecture](docs/architecture.md)
 - [Run the shared server](docs/deploy.md)

@@ -7,3 +7,4 @@ jobs = 4
 play = "run -p game-client --"
 serve = "run -p game-server --"
 solo = "run -p game-client -- --solo"
+preview = "run -p game-client -- --preview"
