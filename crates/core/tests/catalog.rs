@@ -1,3 +1,9 @@
+#[path = "../item_files.rs"]
+mod item_files;
+
+use std::fs;
+use std::path::Path;
+
 use game_core::catalog::{
     AIR, Catalog, CatalogError, Color, Dig, ITEMS, ItemNumbers, ItemNumbersError, Look, Lumps,
     Material, Pattern, Sprinkle,
@@ -108,6 +114,9 @@ fn the_files_are_those_that_are_listed() {
         new.is_empty(),
         "add these lines at the end of data/published_ids.txt: {new:?}"
     );
+    let twice = (1..listed.len()).find(|&line| listed[..line].contains(&listed[line]));
+    let twice = twice.map(|line| listed[line]);
+    assert_eq!(twice, None, "this line is twice in data/published_ids.txt");
     assert_eq!(ids, listed);
 }
 
@@ -238,7 +247,7 @@ fn parses_digging_and_tools() {
 #[test]
 fn rejects_impossible_digging_and_tools() {
     let seconds = "seconds must be more than 0 and at most 600";
-    let count = "must be a whole number, at least 1";
+    let count = "must be a whole number from 1 to 4294967295";
     for (dig, problem) in [
         ("seconds = 0.0", seconds),
         ("seconds = -1.0", seconds),
@@ -279,7 +288,11 @@ fn storages_are_blocks_with_a_limit() {
     for (wrong, problem) in [
         ("{ limit = 0 }", "limit must be from 1 to 1000000"),
         ("{ limit = 1_000_001 }", "limit must be from 1 to 1000000"),
-        ("{ limit = -1 }", "-1 must be a whole number, at least 1"),
+        (
+            "{ limit = -1 }",
+            "-1 must be a whole number from 1 to 1000000",
+        ),
+        ("{ limit = 5000000000 }", "whole number from 1 to 1000000"),
         ("{}", "\"limit\" is missing"),
         ("{ limit = 5, size = 1 }", "\"size\" is not known"),
     ] {
@@ -397,7 +410,7 @@ fn rejects_duplicate_ids() {
 
 #[test]
 fn rejects_wrong_recipes() {
-    let count = "0 must be a whole number, at least 1";
+    let count = "0 must be a whole number from 1 to 4294967295";
     for (wrong, line, problem) in [
         ("count = 0\ninputs = { mud = 1 }", "count", count),
         ("count = 1\ninputs = { mud = 0 }", "inputs", count),
@@ -443,32 +456,79 @@ fn a_mistake_tells_what_is_wrong_and_where() {
         "box.toml, line 3: \"lihgt\" is not known here. Known are: name, category, raw, retired, \
          block, light, tool, storage, door, ladder, material, recipe\n    lihgt = 3"
     );
-    let quotes = "text in straight quotes, such as \"Stone\"";
+    let line = "a line must look like name = \"Stone\" or light = 4 or raw = true";
+    let number = "is not a number. Write numbers like 4 or 0.5, with a point";
+    let list = "this list needs a ] at the end, a , between its parts, and quotes around each";
+    let group = "this group needs a } at the end, a , between its parts, and in each part a name";
+    let header = "write it like [block.look] or [[recipe]]";
     for (wrong, problem) in [
         ("light = \"a\"", "\"a\" must be a whole number, such as 4"),
         ("raw = \"yes\"", "\"yes\" must be true or false"),
-        ("material = Stone", quotes),
-        ("material = “stone”", quotes),
+        ("material = Stone", line),
+        ("material = “stone”", line),
+        ("material = stone\"", line),
+        ("material: \"stone\"", line),
+        ("raw = True", line),
+        ("raw", line),
+        ("raw = true light = 3", line),
         ("material = \"stone", "a quote \" is missing"),
-        ("raw = True", "must be a number, true, false"),
-        ("raw", "after the name must be = and then a value"),
-        ("raw = true light = 3", "Each name needs its own line"),
+        ("tool.speed = 0,04", number),
+        ("tool.speed = .04", number),
+        ("tool.speed = 1.", number),
+        ("light = 03", number),
+        ("tool = { speed = 4% }", "4% is not a number"),
+        ("colors = [\"#aa3322\", #bb4433]", list),
+        ("colors = [#aa3322]", list),
+        ("colors = [\"#aa3322\"", list),
+        ("colors = [\"#aa3322\" \"#bb4433\"]", list),
+        ("inputs = { wood = 1 stone = 2 }", group),
+        ("inputs = { stone: 4 }", group),
+        ("inputs = { stone brick = 4 }", group),
+        ("inputs = { stone }", group),
+        ("tool = { speed = \"[\", stone }", group),
+        ("inputs = { stone = 4", group),
+        ("[[recipe]", header),
+        ("[block.look", header),
         ("name = \"again\"", "\"name\" is there twice"),
         ("block = 3", "3 must be a group in { }"),
         ("block.look = {}", "\"block.solid\" is missing"),
-        ("tool = { speed = 1.0", "a } is missing"),
-        ("light = 03", "this cannot be read"),
     ] {
-        assert_wrong(&format!("# Before\n{wrong}\n\n"), wrong, problem);
+        // Brackets in comments and text are not open.
+        let text = format!("# [Before\n{wrong}\n\nretired = true\n[[recipe]]");
+        assert_wrong(&text, wrong, problem);
     }
     let below = "block.solid = true\n[block.look]\nlight = 3";
     assert_wrong(below, "light", "above the first line that starts with [");
+    let error = mistake(&block_with("colours = []"));
+    assert!(error.problem.ends_with("flowers, autumn"), "{error}");
+    let rich = Catalog::parse(&[("box", "{\\rtf1 name = \"Box\"")]).unwrap_err();
+    assert!(rich.problem.contains("not plain text"), "{rich}");
     let first = Catalog::parse(&[("box", "nmae = \"Box\"")]).unwrap_err();
     assert_eq!(first.line, Some((1, "nmae = \"Box\"".to_owned())));
     // Something that is missing is in no line.
     let error = Catalog::parse(&[("box", "category = \"test\"")]).unwrap_err();
     assert_eq!((error.line, &*error.item), (None, "box"));
     assert!(error.problem.starts_with("\"name\" is missing"));
+}
+
+#[test]
+fn a_file_with_a_wrong_ending_is_named() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wrong_ending");
+    fs::create_dir_all(folder.join("items")).unwrap();
+    fs::write(folder.join("published_ids.txt"), "").unwrap();
+    for name in [".DS_Store", "box.toml"] {
+        fs::write(folder.join("items").join(name), "").unwrap();
+    }
+    let wrong = folder.join("items/lamp.toml.txt");
+    let _ = fs::remove_file(&wrong);
+    let files = item_files::read(&folder).unwrap();
+    assert_eq!(files, [("box".to_owned(), String::new())]);
+    fs::write(wrong, "").unwrap();
+    let error = item_files::read(&folder).unwrap_err();
+    assert_eq!(
+        error,
+        "the name of data/items/lamp.toml.txt must end with .toml"
+    );
 }
 
 #[test]

@@ -332,7 +332,9 @@ impl Catalog {
                 let is_missing = error.message().starts_with("missing field");
                 let span = error.span().filter(|span| !is_missing || !span.is_empty());
                 let start = span.map(|span| span.start);
-                CatalogError::new(id, text, start, explain(&error, text))
+                let (start, problem) =
+                    unreadable(&error, text).unwrap_or_else(|| (start, explain(&error, text)));
+                CatalogError::new(id, text, start, problem)
             })?;
             item.id = id.to_owned();
             for ItemRecipe { count, inputs } in &item.recipe {
@@ -432,13 +434,12 @@ impl Catalog {
     /// Why recipes cannot use the item, if so. A design rule, not a technical limit. Nothing else
     /// relies on it.
     fn not_raw(&self, id: &str) -> Option<String> {
-        let raw = (self.items.iter())
-            .filter(|item| item.raw)
-            .map(|item| item.id.as_str());
-        if raw.clone().any(|raw| raw == id) {
+        if self.item(id).is_some_and(|item| item.raw) {
             return None;
         }
-        let raw = raw.collect::<Vec<_>>().join(", ");
+        let raw = self.items.iter().filter(|item| item.raw);
+        let raw: Vec<_> = raw.map(|item| item.id.as_str()).collect();
+        let raw = raw.join(", ");
         Some(format!("a recipe cannot use \"{id}\". It can use: {raw}"))
     }
 
@@ -533,6 +534,76 @@ fn start_of(text: &str, path: &str) -> Option<usize> {
     start
 }
 
+/// Where the list or group starts that is still open at the end of the text, and its bracket.
+fn open_bracket(text: &str) -> Option<(usize, char)> {
+    let mut open = Vec::new();
+    let mut quote = None;
+    let mut is_line_start = true;
+    let mut chars = text.char_indices();
+    while let Some((start, char)) = chars.next() {
+        match char {
+            '\n' => (quote, is_line_start) = (None, true),
+            '\\' if quote == Some('"') => _ = chars.next(),
+            _ if quote.is_some() => quote = quote.filter(|quote| *quote != char),
+            '"' | '\'' => quote = Some(char),
+            // Comments, and lines like `[block.look]`.
+            '#' | '[' if char == '#' || is_line_start && open.is_empty() => {
+                is_line_start = chars.any(|(_, char)| char == '\n');
+            }
+            '[' | '{' => open.push((start, char)),
+            ']' | '}' => _ = open.pop(),
+            _ => is_line_start &= char.is_whitespace(),
+        }
+    }
+    open.pop()
+}
+
+/// Where the mistake is and how to write it, if the text does not follow the rules of TOML.
+fn unreadable(error: &toml::de::Error, text: &str) -> Option<(Option<usize>, String)> {
+    let is_toml = |text: &str| DeTable::parse(text).is_ok();
+    let message = error.message();
+    if is_toml(text) || message.starts_with("duplicate key") {
+        return None;
+    }
+    let start = error.span().unwrap_or_default().start;
+    let before = text.get(..start).unwrap_or_default();
+    let line_start = before.rfind('\n').map_or(0, |end| end + 1);
+    let line = text[line_start..].lines().next().unwrap_or_default();
+    let value = before[line_start..].rfind('=');
+    let value = value.map_or("", |equals| line[equals + 1..].trim_start());
+    let value = value.split([' ', '}', ']']).next().unwrap_or_default();
+    let value = value.trim_end_matches(',');
+    let is_number = value.starts_with(|char: char| char.is_ascii_digit() || "+-.".contains(char));
+
+    let (start, problem) = if text.starts_with("{\\rtf") {
+        let problem = "this file is not plain text. Save it as plain text";
+        (start, problem.to_owned())
+    } else if message.starts_with("invalid basic string") {
+        let problem = "a quote \" is missing at the end of the text";
+        (start, problem.to_owned())
+    } else if is_number && !is_toml(&format!("a = {value}")) {
+        let problem = "is not a number. Write numbers like 4 or 0.5, with a point and nothing else";
+        (start, format!("{value} {problem}"))
+    } else if let Some((start, bracket)) = open_bracket(before) {
+        let problem = if bracket == '[' {
+            "this list needs a ] at the end, a , between its parts, and quotes around each color, \
+             such as [\"#a5aeb0\", \"#bac1bf\"]"
+        } else {
+            "this group needs a } at the end, a , between its parts, and in each part a name \
+             without spaces, = and a value, such as { wood = 4, stone = 2 }"
+        };
+        (start, problem.to_owned())
+    } else if line.trim_start().starts_with('[') {
+        let problem = "write it like [block.look] or [[recipe]], with as many ] as [";
+        (start, problem.to_owned())
+    } else {
+        let problem = "a line must look like name = \"Stone\" or light = 4 or raw = true, with \
+                       straight quotes around text";
+        (start, format!("{problem} ({message})"))
+    };
+    Some((Some(start), problem))
+}
+
 /// Says in plain words why the text could not be read. Words that are not known here stay as they
 /// are.
 fn explain(error: &toml::de::Error, text: &str) -> String {
@@ -551,7 +622,9 @@ fn explain(error: &toml::de::Error, text: &str) -> String {
         "a string" => "text in quotes, such as \"Stone\"",
         "a boolean" => "true or false, without quotes",
         "i64" => "a whole number, such as 4",
-        "u32" | "a nonzero u32" => "a whole number, at least 1",
+        // Only the limit of a storage.
+        "u32" => "a whole number from 1 to 1000000",
+        "a nonzero u32" => "a whole number from 1 to 4294967295",
         "f32" | "f64" => "a number, such as 0.5",
         "a sequence" if found.starts_with('[') => "between two brackets: [[recipe]]",
         "a sequence" => "a list, such as [\"#a5aeb0\", \"#bac1bf\"]",
@@ -559,9 +632,10 @@ fn explain(error: &toml::de::Error, text: &str) -> String {
     };
     match what {
         "unknown field" => {
-            let mut before = text.get(..span.start).unwrap_or_default().lines();
-            let below = before.any(|line| line.starts_with('['));
-            let hint = if below {
+            // It is about the whole item if it is known there.
+            let above = toml::from_str::<Item>(&format!("{found} = 0"));
+            let is_known = above.is_err_and(|error| !error.message().starts_with("unknown field"));
+            let hint = if is_known {
                 ". Lines about the whole item must be above the first line that starts with ["
             } else {
                 ""
@@ -585,20 +659,7 @@ fn explain(error: &toml::de::Error, text: &str) -> String {
         }
         "invalid type" | "invalid value" => format!("{found} must be {needed}"),
         "wanted string or table" => format!("{found} must be text in quotes"),
-        "string values must be quoted" | "invalid boolean" => {
-            "after = must be a number, true, false, or text in \
-             straight quotes, such as \"Stone\""
-                .to_owned()
-        }
-        "invalid basic string" => "a quote \" is missing at the end of the text".to_owned(),
-        "key with no value" => "after the name must be = and then a value".to_owned(),
-        "unexpected key or value" => {
-            "there is too much here. Each name needs its own line".to_owned()
-        }
         "duplicate key" => format!("\"{found}\" is there twice. Keep only one of them"),
-        _ if what.starts_with("unclosed") || what.starts_with("missing comma") => {
-            format!("a {} is missing", names())
-        }
         _ if message.contains(NOT_A_COLOR) => message.to_owned(),
         _ => format!("this cannot be read: {message}"),
     }

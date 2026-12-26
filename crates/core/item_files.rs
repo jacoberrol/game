@@ -16,12 +16,12 @@ pub fn read(data: &Path) -> Result<Vec<(String, String)>, String> {
         .map_err(|error| format!("cannot read {}: {error}", folder.display()))?;
     let mut files = Vec::new();
     for path in entries.flatten().map(|entry| entry.path()) {
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "toml")
-            && let Some(id) = path.file_stem().and_then(|name| name.to_str())
-        {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if let Some(id) = name.strip_suffix(".toml") {
             files.push((id.to_owned(), read(&path)?));
+        // Those of the system, such as `.DS_Store`, are hidden.
+        } else if !name.starts_with('.') {
+            return Err(format!("the name of data/items/{name} must end with .toml"));
         }
     }
     files.sort_by_cached_key(|(id, _)| {

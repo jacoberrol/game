@@ -518,15 +518,11 @@ pub mod tests {
 
     #[test]
     fn categories_come_in_the_order_of_the_items() {
-        let item = |id: &str| {
-            format!("[[item]]\nid = \"{id}\"\nname = \"\"\ncategory = \"{id}\"\ntexture = \"\"\n")
-        };
-        let items = item("first") + &item("second") + &item("ore") + "raw = true\n";
-        let recipe = |id: &str| {
-            format!("[[recipe]]\noutput = {{ item = \"{id}\", count = 1 }}\ninputs.ore = 1\n")
-        };
-        let recipes = recipe("second") + &recipe("first");
-        let catalog = Catalog::parse(&items, &recipes).unwrap();
+        let recipe = "[[recipe]]\ncount = 1\ninputs.ore = 1";
+        let files = [("first", recipe), ("second", recipe), ("ore", "raw = true")];
+        let files =
+            files.map(|(id, more)| (id, format!("name = \"\"\ncategory = \"{id}\"\n{more}")));
+        let catalog = Catalog::parse(&files).unwrap();
         let menu = Menu::new(
             &Icons::not_drawn(&catalog),
             &catalog,
