@@ -1068,7 +1068,11 @@ mod tests {
     /// The shader finds the side with the lock of a storage by what the vertices say.
     #[test]
     fn a_cube_shows_its_front_on_the_side_that_it_faces() {
-        let shader = include_str!("scene.wgsl");
+        let shader = [
+            include_str!("scene.wgsl"),
+            include_str!("patterns/chest.wgsl"),
+        ]
+        .concat();
         let after = |start: &str, end: char| {
             let (_, rest) = shader.split_once(start).unwrap();
             rest.split_once(end).unwrap().0

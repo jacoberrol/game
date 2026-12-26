@@ -15,7 +15,7 @@ const GAP: f32 = 0.02;
 /// Where the frame of a door starts and ends, from the middle of the block to its front.
 const FRAME: [f32; 2] = [0.36, 0.53];
 
-/// The paint of a part. The numbers are known to `scene.wgsl`.
+/// The paint of a part. The numbers are known to `patterns/shared.wgsl`.
 #[derive(Clone, Copy)]
 enum Wood {
     /// The first color.

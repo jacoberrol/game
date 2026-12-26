@@ -139,9 +139,9 @@ inputs = { stone = 4, coal = 1 }
 | Pattern | The three colors |
 |---|---|
 | `plain` | the block, light patches, dark dots |
-| `grass` | light and dark green on top, the soil |
+| `grass` | dark and light green on top, the soil |
 | `dirt` | the block, light patches, dark stones |
-| `rock` | the block, light patches, dark patches and cracks |
+| `rock` | the block, light patches, dark patches |
 | `log` | two colors of bark, the wood at the ends |
 | `planks` | two colors of boards |
 | `brick` | two colors of bricks, a third for a few of them |
@@ -155,6 +155,8 @@ inputs = { stone = 4, coal = 1 }
 | `plant` | two colors of leaves, the heads |
 | `door` | two colors of boards, the handle |
 | `ladder` | the rails, the rungs |
+
+How each pattern is painted is in a file with its name in `crates/draw/src/patterns`.
 
 ## Good to know
 
