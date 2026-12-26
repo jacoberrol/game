@@ -3,21 +3,16 @@
 use game_core::inventory::Inventory;
 
 use super::{STEPS_PER_SAVE, Simulation};
-use crate::saving::{self, Changes, PlayerState};
+use crate::saving::{self, Changes, PlayerState, Saver};
 
 impl Simulation {
     /// Hands over what changed in the last second, unless the last write is still going on.
     /// Never waits for the disk.
     pub(super) fn save(&mut self) {
-        let Some(saver) = &mut self.saver else {
-            return;
-        };
-        if let Some(written) = saver.finished() {
-            self.world.unsaved.finish_writing(written);
-            self.unsaved_players.finish_writing(written);
-            self.unsaved_storages.finish_writing(written);
+        if let Some(written) = self.saver.as_mut().and_then(Saver::finished) {
+            self.finish_writing(written);
         }
-        if saver.is_writing() || self.steps < self.next_save {
+        if self.saver.as_ref().is_none_or(Saver::is_writing) || self.steps < self.next_save {
             return;
         }
         self.next_save = self.steps + STEPS_PER_SAVE;
@@ -51,6 +46,13 @@ impl Simulation {
         }
     }
 
+    /// Tells every list in [`start_writing`](Self::start_writing) how the write ended.
+    fn finish_writing(&mut self, written: bool) {
+        self.world.unsaved.finish_writing(written);
+        self.unsaved_players.finish_writing(written);
+        self.unsaved_storages.finish_writing(written);
+    }
+
     pub(super) fn remember(&mut self, name: String, state: PlayerState) {
         if self.known.get(&name) != Some(&state) {
             self.known.insert(name.clone(), state);
@@ -63,10 +65,7 @@ impl Simulation {
         let Some(mut saver) = self.saver.take() else {
             return Ok(());
         };
-        let written = saver.wait().is_ok();
-        self.world.unsaved.finish_writing(written);
-        self.unsaved_players.finish_writing(written);
-        self.unsaved_storages.finish_writing(written);
+        self.finish_writing(saver.wait().is_ok());
         // This also tries again what failed.
         let changes = self.start_writing();
         if !changes.is_empty() {
@@ -274,6 +273,64 @@ mod tests {
         other.execute_batch("DROP TRIGGER full").unwrap();
         game.wait_until_saved();
         assert_eq!(chunks(), 1);
+    }
+
+    /// Of each kind that is saved, the first thing changes once and the second again after that.
+    #[test]
+    fn what_a_failed_write_held_is_in_the_next_one_with_later_changes() {
+        for stopped in [false, true] {
+            let folder = TempDir::new().unwrap();
+            let path = folder.path().join("world.db");
+            let mut game = Game::open(&path);
+            let clients = ["Ann", "Ben"].map(|name| {
+                let mut client = game.join(name);
+                game.load(&mut client);
+                client
+            });
+            game.wait_until_saved();
+            let blocks = [ground(&game), beside(ground(&game), 32, 0, 0)];
+            let change = |game: &mut Game, index: usize, value: u16| {
+                let items = [("wood".to_owned(), value.into())];
+                let contents = Inventory::with_items(0, items).unwrap();
+                let simulation = &mut game.simulation;
+                assert!(simulation.world.set_block(blocks[index], value));
+                simulation.storages.insert(blocks[index], contents);
+                simulation.unsaved_storages.add(blocks[index]);
+                game.player(&clients[index]).look = look(f64::from(value), 0.0);
+            };
+            // Only the first write has this, so it fails and the next one works.
+            let fail = "CREATE TRIGGER fail BEFORE INSERT ON players
+                WHEN NEW.name = 'Ben' AND NEW.yaw = 1
+                BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+            (Connection::open(&path).unwrap())
+                .execute_batch(fail)
+                .unwrap();
+
+            change(&mut game, 0, 1);
+            change(&mut game, 1, 1);
+            game.wait_until("the write", |simulation| {
+                simulation.saver.as_ref().unwrap().is_writing()
+            });
+            if stopped {
+                change(&mut game, 1, 2);
+                game.simulation.stop().unwrap();
+            } else {
+                game.wait_until("a failed write", |simulation| {
+                    simulation.saver.as_ref().unwrap().failures() > 0
+                });
+                change(&mut game, 1, 2);
+                game.wait_until_saved();
+                game.kill();
+            }
+
+            let mut game = Game::open(&path);
+            game.visit("Cid");
+            for (index, name, value) in [(0, "Ann", 1), (1, "Ben", 2)] {
+                assert_eq!(game.simulation.known[name].yaw, f64::from(value));
+                assert_eq!(game.stored(blocks[index]), owned([("wood", value.into())]));
+                assert_eq!(game.block(blocks[index]), value);
+            }
+        }
     }
 
     #[test]
