@@ -750,13 +750,12 @@ impl FrameRate {
 
 #[cfg(test)]
 mod tests {
-    use game_core::catalog::Catalog;
+    use game_core::catalog::{Catalog, ITEMS};
     use game_core::inventory::Inventory;
     use game_proto::Craft;
 
     use super::*;
     use crate::menu::Menu;
-    use crate::world::tests::{ITEMS, RECIPES};
 
     #[test]
     fn keys_move_only_while_the_mouse_is_captured() {
@@ -837,7 +836,7 @@ mod tests {
 
     #[test]
     fn a_player_stops_walking_and_digging_when_a_page_opens() {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let icons = Icons::not_drawn(&catalog);
         let menu = Menu::new(&icons, &catalog, &Inventory::new(9), String::new());
         let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);

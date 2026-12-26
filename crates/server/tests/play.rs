@@ -105,7 +105,7 @@ async fn a_player_gets_everything_needed_to_play() {
     let Ok(Message::Welcome(welcome)) = player.receive().await else {
         panic!("not welcomed");
     };
-    let catalog = Catalog::parse(&welcome.items, &welcome.recipes).unwrap();
+    let catalog = Catalog::parse(&welcome.item_files()).unwrap();
     movement::Settings::parse(&welcome.movement).unwrap();
     let entries =
         (welcome.item_numbers.into_iter()).map(|(number, id)| (u16::try_from(number).unwrap(), id));

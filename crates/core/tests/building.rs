@@ -41,15 +41,11 @@ fn rules() -> BlockRules {
         "block = { solid = false, dig = { seconds = 1.0 } }\nladder = true",
         "block = { solid = true, dig = { seconds = 1.0 } }\nstorage = { limit = 7 }",
     ];
-    let items: String = (NAMES.iter().zip(extra))
+    let items: Vec<_> = (NAMES.iter().zip(extra))
         .filter(|(id, _)| **id != "gone")
-        .map(|(id, extra)| {
-            format!(
-                "[[item]]\nid = \"{id}\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"\n{extra}\n"
-            )
-        })
+        .map(|(id, extra)| (id, format!("name = \"\"\ncategory = \"\"\n{extra}")))
         .collect();
-    let catalog = Catalog::parse(&items, "recipe = []").unwrap();
+    let catalog = Catalog::parse(&items).unwrap();
     let numbers = ItemNumbers::from_entries((1..).zip(NAMES.map(str::to_owned))).unwrap();
     BlockRules::new(settings(), &catalog, &numbers)
 }

@@ -35,7 +35,7 @@ pub fn looks(catalog: &Catalog, numbers: &ItemNumbers, spaces: &Spaces) -> (Look
         let block = catalog.item(id).and_then(|item| item.block.as_ref());
         let look = colored_look(block.and_then(|block| block.look.as_ref()), id);
         let (mut shape, material) = look_of(&look);
-        shape.light = catalog.item(id).and_then(|item| item.light).unwrap_or(0);
+        shape.light = catalog.item(id).and_then(|item| item.light).unwrap_or(0) as u8;
         shape.role = spaces.role(number);
         if let Some(slopes) = block.and_then(|block| block.slopes.as_ref()) {
             shape.inside = (known + insides.len()) as u16;
@@ -79,7 +79,7 @@ fn block_look(look: &Look) -> BlockLook {
             _ => Shape::Cube,
         },
         rounding: look.rounding,
-        lumps: look.lumps.as_ref().map_or(0, |lumps| lumps.count),
+        lumps: look.lumps.as_ref().map_or(0, |lumps| lumps.count as u8),
         tufts: look.tufts,
         flowers: chance(&look.flowers),
         autumn: chance(&look.autumn),
@@ -146,17 +146,14 @@ pub fn to_linear(Color(channels): Color) -> LinearColor {
 }
 
 #[cfg(test)]
-pub mod tests {
-    use game_core::catalog::Item;
+mod tests {
+    use game_core::catalog::{ITEMS, Item};
 
     use super::*;
 
-    pub const ITEMS: &str = include_str!("../../../data/items.toml");
-    pub const RECIPES: &str = include_str!("../../../data/recipes.toml");
-
     #[test]
     fn everything_in_the_catalog_looks_different() {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut entries = vec![(1, "gone".to_owned())];
         entries.extend((2..).zip(catalog.items().iter().map(|item| item.id.clone())));
         let numbers = ItemNumbers::from_entries(entries).unwrap();
@@ -182,13 +179,13 @@ pub mod tests {
 
     #[test]
     fn blocks_shine_as_far_as_their_number_says() {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let (looks, _) = looks(&catalog, &numbers, &Spaces::new(&catalog, &numbers));
         for (number, id) in numbers.entries() {
             let light = catalog.item(id).and_then(|item| item.light);
-            assert_eq!(looks.light(number), light.unwrap_or(0), "{id}");
+            assert_eq!(i64::from(looks.light(number)), light.unwrap_or(0), "{id}");
         }
         assert!(numbers.entries().any(|(number, _)| looks.light(number) > 0));
         assert_eq!(looks.light(game_core::catalog::AIR), 0);

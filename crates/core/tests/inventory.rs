@@ -2,11 +2,9 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use game_core::building::Settings;
-use game_core::catalog::{Catalog, Dig, ItemCounts, Recipe, RecipeOutput};
+use game_core::catalog::{Catalog, Dig, ITEMS, ItemCounts, Recipe, RecipeOutput};
 use game_core::inventory::{Inventory, InventoryError};
 
-const ITEMS: &str = include_str!("../../../data/items.toml");
-const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const BUILDING: &str = include_str!("../../../data/building.toml");
 
 fn counts(items: &[(&str, u32)]) -> ItemCounts {
@@ -44,14 +42,10 @@ fn recipe(inputs: &[(&str, u32)], output: &str, count: u32) -> Recipe {
 
 /// Items with these IDs and extra fields, without recipes.
 fn catalog(items: &[(&str, &str)]) -> Catalog {
-    let text: String = (items.iter())
-        .map(|(id, extra)| {
-            format!(
-                "[[item]]\nid = \"{id}\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"\n{extra}\n"
-            )
-        })
+    let files: Vec<_> = (items.iter())
+        .map(|(id, extra)| (id, format!("name = \"\"\ncategory = \"\"\n{extra}")))
         .collect();
-    Catalog::parse(&text, "recipe = []").unwrap()
+    Catalog::parse(&files).unwrap()
 }
 
 #[test]
@@ -262,7 +256,7 @@ fn only_the_fastest_tool_counts() {
 
 #[test]
 fn random_actions_never_create_or_lose_items() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let catalog = Catalog::parse(ITEMS).unwrap();
     let limit = Settings::parse(BUILDING).unwrap().carry_limit();
     let digs: Vec<_> = (catalog.items().iter())
         .filter_map(|item| item.block.as_ref()?.dig.as_ref())
@@ -371,8 +365,11 @@ fn digging_takes_whole_steps() {
 
 #[test]
 fn an_endless_inventory_has_all_but_retired_items_and_never_changes() {
-    let items = ITEMS.replace("id = \"planks\"", "retired = true\nid = \"planks\"");
-    let catalog = Catalog::parse(&items, RECIPES).unwrap();
+    let files = ITEMS.iter().map(|&(id, text)| match id {
+        "planks" => (id, format!("retired = true\n{text}")),
+        _ => (id, text.to_owned()),
+    });
+    let catalog = Catalog::parse(&files.collect::<Vec<_>>()).unwrap();
     let mut bag = Inventory::endless(&catalog);
     let before = bag.clone();
     let kinds = (catalog.items().iter()).filter(|item| !item.retired);

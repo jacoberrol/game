@@ -49,9 +49,10 @@ message Welcome {
   uint32 player_id = 1;
   // Where the player's feet are.
   Vector spawn = 2;
-  // The text of the server's items.toml, recipes.toml, movement.toml and building.toml.
-  string items = 3;
-  string recipes = 4;
+  reserved 3, 4;
+  // The files of all items that the server has, in its order.
+  repeated ItemFile items = 13;
+  // The text of the server's movement.toml and building.toml.
   string movement = 5;
   string building = 8;
   // The item ID for each block number used in chunks. 0 is air and not listed.
@@ -65,6 +66,13 @@ message Welcome {
   double pitch = 11;
   // The secret to join with from now on. Only in the answer to an invite code.
   string token = 12;
+}
+
+// What one item is, and how to make it.
+message ItemFile {
+  string id = 1;
+  // As in data/items/.
+  string text = 2;
 }
 
 // A moment in the world, and how fast time moves on from there.
@@ -137,7 +145,7 @@ message Place {
 
 // Makes items from what the player carries: all of it or nothing.
 message Craft {
-  // The place of the recipe in the recipes of Welcome, from 0.
+  // The place of the recipe among those in all items of Welcome, from 0.
   uint32 recipe = 1;
   // How many times to craft it at once. Never 0.
   uint32 times = 2;

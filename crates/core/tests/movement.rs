@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use game_core::block::BlockState;
-use game_core::catalog::{AIR, Catalog, ItemNumbers};
+use game_core::catalog::{AIR, Catalog, ITEMS, ItemNumbers};
 use game_core::chunk::Chunk;
 use game_core::movement::{
     self, Flight, Input, Player, Settings, SettingsError, Space, Spaces, fly, raise,
@@ -11,8 +11,6 @@ use game_core::movement::{
 use game_core::position::{BlockPos, ChunkPos};
 use game_core::worldgen::{self, WorldGenerator};
 
-const ITEMS: &str = include_str!("../../../data/items.toml");
-const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
 
@@ -421,7 +419,7 @@ fn deep_inside_solid_nothing_moves() {
 }
 
 fn catalog() -> Catalog {
-    Catalog::parse(ITEMS, RECIPES).unwrap()
+    Catalog::parse(ITEMS).unwrap()
 }
 
 #[test]

@@ -45,7 +45,7 @@ fn block(land: &Land, pos: BlockPos) -> u16 {
 /// Joins to see all land that the bots can reach, and as each bot to see what it carries.
 async fn count_everything(address: &str) -> (Stock, Land) {
     let (mut player, welcome) = Player::welcomed(address, "counter").await;
-    let catalog = Catalog::parse(&welcome.items, &welcome.recipes).unwrap();
+    let catalog = Catalog::parse(&welcome.item_files()).unwrap();
     let numbers = (welcome.item_numbers.into_iter()).map(|(number, id)| (number as u16, id));
     let numbers = ItemNumbers::from_entries(numbers).unwrap();
     let spawn = welcome.spawn.unwrap();

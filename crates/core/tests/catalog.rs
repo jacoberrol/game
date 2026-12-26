@@ -1,68 +1,52 @@
 use game_core::catalog::{
-    AIR, Catalog, CatalogError, Color, Dig, ItemNumbers, ItemNumbersError, Look, Lumps, Material,
-    Pattern, Sprinkle,
+    AIR, Catalog, CatalogError, Color, Dig, ITEMS, ItemNumbers, ItemNumbersError, Look, Lumps,
+    Material, Pattern, Sprinkle,
 };
 use game_core::inventory::Inventory;
 
-const ITEMS: &str = include_str!("../../../data/items.toml");
-const RECIPES: &str = include_str!("../../../data/recipes.toml");
 const PUBLISHED_IDS: &str = include_str!("../../../data/published_ids.txt");
 
-const NO_RECIPES: &str = "recipe = []";
-
-/// Items text with one entry per `(id, extra fields)`.
-fn items(entries: &[(&str, &str)]) -> String {
-    entries
-        .iter()
-        .map(|(id, extra)| {
-            format!(
-                "[[item]]\nid = \"{id}\"\nname = \"{id}\"\ncategory = \"test\"\n\
-                 texture = \"{id}\"\n{extra}\n"
-            )
-        })
-        .collect()
-}
-
-fn recipe(output: &str, count: u32, inputs: &str) -> String {
-    format!(
-        "[[recipe]]\noutput = {{ item = \"{output}\", count = {count} }}\n\
-         inputs = {{ {inputs} }}\n"
-    )
+/// A file for each `(id, everything but the name and the category)`.
+fn parse(items: &[(&str, &str)]) -> Result<Catalog, CatalogError> {
+    let files: Vec<_> = (items.iter())
+        .map(|(id, more)| (id, format!("name = \"{id}\"\ncategory = \"test\"\n{more}")))
+        .collect();
+    Catalog::parse(&files)
 }
 
 fn catalog(ids: &[&str]) -> Catalog {
-    let entries: Vec<_> = ids.iter().map(|id| (*id, "")).collect();
-    Catalog::parse(&items(&entries), NO_RECIPES).unwrap()
+    let items: Vec<_> = ids.iter().map(|id| (*id, "")).collect();
+    parse(&items).unwrap()
 }
 
-/// Parses recipes against a raw item `mud` and a crafted item `brick`.
-fn parse_recipes(recipes: &str) -> Result<Catalog, CatalogError> {
-    Catalog::parse(&items(&[("mud", "raw = true"), ("brick", "")]), recipes)
-}
-
-/// Checks that the error names the item, the field and the rule.
+/// The mistake in the item `box`, next to a raw item `mud`.
 #[track_caller]
-fn assert_wrong(error: &CatalogError, item: &str, problem: &str) {
-    let expected = format!("invalid item \"{item}\": {problem}");
-    assert_eq!(error.to_string(), expected);
+fn mistake(more: &str) -> CatalogError {
+    let error = parse(&[("mud", "raw = true"), ("box", more)]).unwrap_err();
+    assert_eq!(error.item, "box", "{error}");
+    error
 }
 
-fn missing_ids<'a>(published: &'a str, catalog: &Catalog) -> Vec<&'a str> {
-    published
-        .lines()
-        .filter(|id| catalog.item(id).is_none())
-        .collect()
+/// Checks that the item `box` with this text has a mistake in the line with `line`.
+#[track_caller]
+fn assert_wrong(more: &str, line: &str, problem: &str) {
+    let error = mistake(more);
+    let (number, found) = error.line.clone().unwrap();
+    assert!(found.contains(line), "{error}");
+    // After the name and the category.
+    assert_eq!(more.lines().nth(number - 3).unwrap().trim(), found);
+    assert!(error.problem.contains(problem), "{error}");
 }
 
 #[test]
 fn game_data_is_valid() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap_or_else(|error| panic!("{error}"));
+    let catalog = Catalog::parse(ITEMS).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(catalog.items().iter().filter(|item| item.raw).count(), 5);
 }
 
 #[test]
 fn every_block_has_a_look() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let catalog = Catalog::parse(ITEMS).unwrap();
     let missing: Vec<_> = (catalog.items().iter())
         .filter(|item| (item.block.as_ref()).is_some_and(|block| block.look.is_none()))
         .map(|item| item.id.as_str())
@@ -72,7 +56,7 @@ fn every_block_has_a_look() {
 
 #[test]
 fn every_item_has_a_material() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let catalog = Catalog::parse(ITEMS).unwrap();
     for item in catalog.items() {
         assert!(item.material.is_some(), "{} has no material", item.id);
     }
@@ -80,25 +64,22 @@ fn every_item_has_a_material() {
 
 #[test]
 fn materials_are_optional_and_from_a_fixed_list() {
-    let parse = |line: &str| {
-        let catalog = Catalog::parse(&items(&[("a", line)]), NO_RECIPES)?;
-        Ok::<_, CatalogError>(catalog.items()[0].material)
-    };
-    assert_eq!(parse("").unwrap(), None);
+    let material = |line: &str| parse(&[("a", line)]).unwrap().items()[0].material;
+    assert_eq!(material(""), None);
     let names = [
         "earth", "stone", "wood", "metal", "glass", "cloth", "leaves",
     ];
-    let all = names.map(|name| parse(&format!("material = \"{name}\"")).unwrap());
+    let all = names.map(|name| material(&format!("material = \"{name}\"")));
     assert_eq!(all, Material::ALL.map(Some));
-    for wrong in ["\"jelly\"", "\"Stone\"", "1"] {
-        let error = parse(&format!("material = {wrong}")).unwrap_err();
-        assert!(matches!(error, CatalogError::Items(_)), "{error}");
+    for wrong in ["\"jelly\"", "\"Stone\""] {
+        let problem = format!("{wrong} is not known. Choose one of: {}", names.join(", "));
+        assert_wrong(&format!("material = {wrong}"), "material", &problem);
     }
 }
 
 #[test]
 fn every_crafted_item_has_a_recipe() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let catalog = Catalog::parse(ITEMS).unwrap();
     // Terrain blocks, including deposits, are generated with the world.
     let missing: Vec<_> = catalog
         .items()
@@ -109,74 +90,66 @@ fn every_crafted_item_has_a_recipe() {
         .collect();
     assert!(
         missing.is_empty(),
-        "these items have no recipe in data/recipes.toml: {missing:?}"
+        "these items have no recipe: {missing:?}"
     );
 }
 
 #[test]
-fn published_ids_never_disappear() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
-    let missing = missing_ids(PUBLISHED_IDS, &catalog);
+fn the_files_are_those_that_are_listed() {
+    let ids: Vec<_> = ITEMS.iter().map(|(id, _)| *id).collect();
+    let listed: Vec<_> = PUBLISHED_IDS.lines().collect();
+    let missing: Vec<_> = listed.iter().filter(|id| !ids.contains(id)).collect();
     assert!(
         missing.is_empty(),
-        "published IDs are gone from data/items.toml; retire items instead: {missing:?}"
+        "these files are gone from data/items; retire items instead: {missing:?}"
     );
-    let unlisted: Vec<_> = catalog
-        .items()
-        .iter()
-        .map(|item| item.id.as_str())
-        .filter(|id| !PUBLISHED_IDS.lines().any(|published| published == *id))
-        .collect();
+    let new: Vec<_> = ids.iter().filter(|id| !listed.contains(id)).collect();
     assert!(
-        unlisted.is_empty(),
-        "add these IDs to data/published_ids.txt: {unlisted:?}"
+        new.is_empty(),
+        "add these lines at the end of data/published_ids.txt: {new:?}"
     );
-}
-
-#[test]
-fn removed_id_is_reported_missing() {
-    assert_eq!(missing_ids("a\nb\nc\n", &catalog(&["c", "a"])), ["b"]);
+    assert_eq!(ids, listed);
 }
 
 #[test]
 fn parses_behaviors_and_recipes() {
-    let catalog = Catalog::parse(
-        &items(&[
-            ("mud", "raw = true"),
-            ("lamp", "block = { solid = false }\nlight = 7"),
-        ]),
-        &(recipe("lamp", 2, "mud = 3") + &recipe("lamp", 1, "mud = 1")),
-    )
+    let catalog = parse(&[
+        ("mud", "raw = true"),
+        (
+            "lamp",
+            "block = { solid = false }\nlight = 7\n\
+             [[recipe]]\ncount = 2\ninputs = { mud = 3 }\n\
+             [[recipe]]\ncount = 1\ninputs = { mud = 1 }",
+        ),
+    ])
     .unwrap();
 
     let mud = catalog.item("mud").unwrap();
     assert!(mud.raw && mud.block.is_none() && mud.light.is_none());
     let lamp = catalog.item("lamp").unwrap();
     assert!(!lamp.raw && !lamp.block.as_ref().unwrap().solid);
-    assert_eq!(lamp.light, Some(7));
+    assert_eq!((&*lamp.id, lamp.light), ("lamp", Some(7)));
 
     assert_eq!(catalog.recipes().len(), 2);
     let first = &catalog.recipes()[0];
-    assert_eq!(first.output.count.get(), 2);
+    assert_eq!((&*first.output.item, first.output.count.get()), ("lamp", 2));
     assert_eq!(first.inputs["mud"].get(), 3);
 }
 
-fn parse_look(look: &str) -> Result<Option<Look>, CatalogError> {
-    let text = items(&[("mud", &format!("block = {{ solid = true{look} }}"))]);
-    let catalog = Catalog::parse(&text, NO_RECIPES)?;
-    Ok(catalog.item("mud").unwrap().block.clone().unwrap().look)
+/// The text of a block with `look` in lines of their own.
+fn block_with(look: &str) -> String {
+    format!("[block]\nsolid = true\n[block.look]\n{look}")
 }
 
 #[test]
 fn looks_are_optional_and_so_are_their_parts() {
-    assert_eq!(parse_look("").unwrap(), None);
-    assert_eq!(parse_look(", look = {}").unwrap(), Some(Look::default()));
+    let look = |text: &str| {
+        let catalog = parse(&[("box", text)]).unwrap();
+        catalog.items()[0].block.clone().unwrap().look
+    };
+    assert_eq!(look("block.solid = true"), None);
+    assert_eq!(look(&block_with("")), Some(Look::default()));
 
-    let look = parse_look(
-        ", look = { pattern = \"rock\", colors = [\"#0a0B0c\"], rounding = 0.4, tufts = 1.0, \
-         lumps = { count = 8, color = \"#ffffff\" }, \
-         flowers = { chance = 0.5, colors = [\"#000000\", \"#010203\"] } }",
-    );
     let expected = Look {
         pattern: Pattern::Rock,
         colors: vec![Color([10, 11, 12])],
@@ -192,48 +165,48 @@ fn looks_are_optional_and_so_are_their_parts() {
         }),
         autumn: None,
     };
-    assert_eq!(look.unwrap(), Some(expected));
+    let text = "pattern = \"rock\"\ncolors = [\"#0a0B0c\"]\nrounding = 0.4\ntufts = 1.0\n\
+                lumps = { count = 8, color = \"#ffffff\" }\n\
+                flowers = { chance = 0.5, colors = [\"#000000\", \"#010203\"] }";
+    assert_eq!(look(&block_with(text)), Some(expected));
 }
 
 #[test]
 fn rejects_looks_that_cannot_be_drawn() {
-    let color = "\"#ffffff\"";
+    let white = "\"#ffffff\"";
     let rounding = "rounding must be from 0 to 0.4";
-    let count = "lumps.count must be from 1 to 8";
-    for (look, problem) in [
+    let count = "the count of lumps must be from 1 to 8";
+    let chance = "chance must be from 0 to 1";
+    for (wrong, problem) in [
         (
-            &*format!("colors = [{color}, {color}, {color}, {color}]"),
-            "colors must be at most 3",
+            &*format!("colors = [{white}, {white}, {white}, {white}]"),
+            "at most 3 colors",
         ),
         ("rounding = 0.41", rounding),
         ("rounding = -0.1", rounding),
         ("rounding = nan", rounding),
         ("tufts = inf", "tufts must be from 0 to 1"),
-        (&format!("lumps = {{ count = 0, color = {color} }}"), count),
-        (&format!("lumps = {{ count = 9, color = {color} }}"), count),
+        (&format!("lumps = {{ count = 0, color = {white} }}"), count),
         (
-            &format!("flowers = {{ chance = 1.1, colors = [{color}] }}"),
-            "flowers must have a chance from 0 to 1",
+            &format!("lumps = {{ count = 300, color = {white} }}"),
+            count,
         ),
         (
-            "autumn = { chance = 0.1, colors = [] }",
-            "autumn must have 1 to 3 colors",
+            &format!("flowers = {{ chance = 1.1, colors = [{white}] }}"),
+            chance,
         ),
+        ("autumn = { chance = 0.1, colors = [] }", "1 to 3 colors"),
+        ("pattern = \"shiny\"", "Choose one of: plain, grass, dirt"),
+        ("pattern = 1", "1 must be text in quotes"),
+        ("shine = 1", "Known are: pattern, colors, rounding"),
+        ("colors = \"#ffffff\"", "must be a list, such as ["),
+        ("colors = [\"ffffff\"]", "\"ffffff\" is not a color"),
+        ("colors = [\"#fffff\"]", "\"#fffff\" is not a color"),
+        ("colors = [\"#+fffff\"]", "\"#+fffff\" is not a color"),
+        ("colors = [\"#ééé\"]", "A color is like \"#a5aeb0\""),
     ] {
-        let error = parse_look(&format!(", look = {{ {look} }}")).unwrap_err();
-        assert_wrong(&error, "mud", &format!("block.look.{problem}"));
-    }
-    for look in [
-        "pattern = \"shiny\"",
-        "colors = [\"ffffff\"]",
-        "colors = [\"#fffff\"]",
-        "colors = [\"#+fffff\"]",
-        "colors = [\"#ééé\"]",
-        "lumps = { count = 300, color = \"#ffffff\" }",
-        "shine = 1",
-    ] {
-        let error = parse_look(&format!(", look = {{ {look} }}")).unwrap_err();
-        assert!(matches!(error, CatalogError::Items(_)), "{look}: {error}");
+        // With something after it, so that the line is not just the last.
+        assert_wrong(&block_with(&format!("{wrong}\n# The end")), wrong, problem);
     }
 }
 
@@ -243,18 +216,15 @@ fn dig(catalog: &Catalog, id: &str) -> Option<Dig> {
 
 #[test]
 fn parses_digging_and_tools() {
-    let catalog = Catalog::parse(
-        &items(&[
-            (
-                "rock",
-                "block = { solid = true, dig = { seconds = 600, gives = { mud = 2, pick = 1 } } }",
-            ),
-            ("mud", "block = { solid = true, dig = { seconds = 0.1 } }"),
-            ("base", "block = { solid = true }"),
-            ("pick", "tool = { speed = 1.5 }"),
-        ]),
-        NO_RECIPES,
-    )
+    let catalog = parse(&[
+        (
+            "rock",
+            "block = { solid = true, dig = { seconds = 600, gives = { mud = 2, pick = 1 } } }",
+        ),
+        ("mud", "block = { solid = true, dig = { seconds = 0.1 } }"),
+        ("base", "block = { solid = true }"),
+        ("pick", "tool = { speed = 1.5 }"),
+    ])
     .unwrap();
     let rock = dig(&catalog, "rock").unwrap();
     assert_eq!(rock.seconds, 600.0);
@@ -267,114 +237,115 @@ fn parses_digging_and_tools() {
 
 #[test]
 fn rejects_impossible_digging_and_tools() {
-    let parse = |extra: &str| Catalog::parse(&items(&[("mud", extra)]), NO_RECIPES).unwrap_err();
-    let parse_dig = |dig: &str| parse(&format!("block = {{ solid = true, dig = {{ {dig} }} }}"));
-    for seconds in ["0.0", "-1.0", "600.1", "nan"] {
-        let error = parse_dig(&format!("seconds = {seconds}"));
-        let problem = "block.dig.seconds must be above 0 and at most 600";
-        assert_wrong(&error, "mud", problem);
-    }
-    let error = parse_dig("seconds = 1.0, gives = { sand = 1 }");
-    assert_wrong(&error, "mud", "block.dig.gives has an unknown item");
-    for dig in [
-        "gives = { mud = 1 }",
-        "seconds = 1.0, gives = { mud = 0 }",
-        "seconds = 1.0, gives = { mud = -1 }",
-        "seconds = 1.0, gives = { mud = 1.5 }",
-        "seconds = 1.0, speed = 1.0",
+    let seconds = "seconds must be more than 0 and at most 600";
+    let count = "must be a whole number, at least 1";
+    for (dig, problem) in [
+        ("seconds = 0.0", seconds),
+        ("seconds = -1.0", seconds),
+        ("seconds = 600.1", seconds),
+        ("seconds = nan", seconds),
+        ("gives = { mud = 1 }", "\"seconds\" is missing"),
+        ("seconds = \"1\"", "\"1\" must be a number, such as 0.5"),
+        ("seconds = 1.0, gives = { mud = 0 }", count),
+        ("seconds = 1.0, gives = { mud = -1 }", count),
+        ("seconds = 1.0, gives = { mud = 1.5 }", count),
+        ("seconds = 1.0, gives = 1", "1 must be a group in { }"),
+        (
+            "seconds = 1.0, gives = { sand = 1 }",
+            "there is no item called \"sand\"",
+        ),
+        ("seconds = 1.0, speed = 1.0", "Known are: seconds, gives"),
     ] {
-        assert!(matches!(parse_dig(dig), CatalogError::Items(_)), "{dig}");
+        let text = format!("block.solid = true\nblock.dig = {{ {dig} }}\nlight = 3");
+        assert_wrong(&text, "block.dig", problem);
     }
     for speed in ["0.9", "100.1", "nan", "-inf"] {
-        let error = parse(&format!("tool = {{ speed = {speed} }}"));
-        assert_wrong(&error, "mud", "tool.speed must be from 1 to 100");
+        let text = format!("light = 3\n[tool]\nspeed = {speed}");
+        assert_wrong(&text, "speed", "speed must be from 1 to 100");
     }
 }
 
 #[test]
 fn storages_are_blocks_with_a_limit() {
-    let parse = |extra: &str| Catalog::parse(&items(&[("box", extra)]), NO_RECIPES);
-    let block = "block = { solid = true }\n";
+    let block = "block.solid = true\n";
     for limit in [1, 1_000_000] {
-        let catalog = parse(&format!("{block}storage = {{ limit = {limit} }}")).unwrap();
+        let text = format!("{block}storage = {{ limit = {limit} }}");
+        let catalog = parse(&[("box", &text)]).unwrap();
         let storage = catalog.item("box").unwrap().storage.as_ref();
         assert_eq!(storage.unwrap().limit, limit);
     }
-    let error = parse("storage = { limit = 5 }").unwrap_err();
-    assert_wrong(&error, "box", "storage must be a block");
-    for limit in [0, 1_000_001] {
-        let error = parse(&format!("{block}storage = {{ limit = {limit} }}")).unwrap_err();
-        assert_wrong(&error, "box", "storage.limit must be from 1 to 1000000");
-    }
-    for wrong in ["{}", "{ limit = -1 }", "{ limit = 5, size = 1 }"] {
-        let error = parse(&format!("{block}storage = {wrong}")).unwrap_err();
-        assert!(matches!(error, CatalogError::Items(_)), "{wrong}");
+    let no_block = "storage = { limit = 5 }";
+    assert_wrong(no_block, "storage", "only a block can be a storage");
+    for (wrong, problem) in [
+        ("{ limit = 0 }", "limit must be from 1 to 1000000"),
+        ("{ limit = 1_000_001 }", "limit must be from 1 to 1000000"),
+        ("{ limit = -1 }", "-1 must be a whole number, at least 1"),
+        ("{}", "\"limit\" is missing"),
+        ("{ limit = 5, size = 1 }", "\"size\" is not known"),
+    ] {
+        assert_wrong(&format!("{block}storage = {wrong}"), "storage", problem);
     }
 }
 
 #[test]
 fn doors_are_solid_blocks_and_ladders_are_not() {
-    let parse = |extra: &str| Catalog::parse(&items(&[("box", extra)]), NO_RECIPES);
     let solid = "block = { solid = true }\n";
     let free = "block = { solid = false }\n";
-    let door = parse(&format!("{solid}door = true")).unwrap();
+    let door = parse(&[("box", &format!("{solid}door = true"))]).unwrap();
     assert!(door.item("box").unwrap().door);
-    let ladder = parse(&format!("{free}ladder = true")).unwrap();
+    let ladder = parse(&[("box", &format!("{free}ladder = true"))]).unwrap();
     assert!(ladder.item("box").unwrap().ladder);
-    let no_door = "door must be a solid block";
-    let no_ladder = "ladder must be a block that is not solid";
-    for (block, behavior, problem) in [
-        ("", "door = true", no_door),
-        ("", "ladder = true", no_ladder),
-        (free, "door = true", no_door),
-        (solid, "ladder = true", no_ladder),
-        (solid, "door = true\nladder = true", no_ladder),
+    let no_door = "a door must have block.solid = true";
+    let no_ladder = "a ladder must have block.solid = false";
+    for (block, behavior, line, problem) in [
+        ("", "door = true", "door", no_door),
+        ("", "ladder = true", "ladder", no_ladder),
+        (free, "door = true", "door", no_door),
+        (solid, "ladder = true", "ladder", no_ladder),
+        (solid, "door = true\nladder = true", "ladder", no_ladder),
         (
             solid,
             "door = true\nstorage = { limit = 5 }",
-            "door cannot be a storage",
+            "door",
+            "a door cannot also be a storage",
         ),
     ] {
-        let error = parse(&format!("{block}{behavior}")).unwrap_err();
-        assert_wrong(&error, "box", problem);
+        assert_wrong(&format!("{block}{behavior}"), line, problem);
     }
 }
 
 #[test]
 fn only_solid_cubes_form_slopes() {
-    let parse = |block: &str, slopes: &str| {
-        let block = format!("block = {{ slopes = {{ {slopes} }}, {block} }}");
-        Catalog::parse(&items(&[("box", &block)]), NO_RECIPES)
-    };
-    let good = "thickness = 0.5, inside = { pattern = \"planks\" }";
-    let catalog = parse("solid = true", good).unwrap();
+    let text = |block: &str, slopes: &str| format!("[block]\n{block}\n[block.slopes]\n{slopes}");
+    let good = "thickness = 0.5\ninside = { pattern = \"planks\" }";
+    let catalog = parse(&[("box", &text("solid = true", good))]).unwrap();
     let block = catalog.item("box").unwrap().block.as_ref().unwrap();
     assert_eq!(block.slopes.as_ref().unwrap().thickness, 0.5);
-    assert!(parse("solid = true, look = { pattern = \"brick\" }", good).is_ok());
-    let check = |block: &str, slopes: &str, problem: &str| {
-        let error = parse(block, slopes).unwrap_err();
-        assert_wrong(&error, "box", &format!("block.slopes{problem}"));
-    };
-    check("solid = false", good, " must be on a solid block");
-    for pattern in ["leaves", "plant", "glass", "door", "ladder"] {
-        let look = format!("solid = true, look = {{ pattern = \"{pattern}\" }}");
-        check(&look, good, " must be on a block that looks like a cube");
-        let inside = good.replace("planks", pattern);
-        let problem = ".inside.pattern must look like a cube";
-        check("solid = true", &inside, problem);
+    let brick = "solid = true\nlook = { pattern = \"brick\" }";
+    assert!(parse(&[("box", &text(brick, good))]).is_ok());
+
+    let no_cube = "leaves, plant, glass, door, ladder";
+    let no_solid = "slopes must have block.solid = true";
+    assert_wrong(&text("solid = false", good), "[block.slopes]", no_solid);
+    for pattern in no_cube.split(", ") {
+        let block = format!("solid = true\nlook = {{ pattern = \"{pattern}\" }}");
+        assert_wrong(&text(&block, good), "[block.slopes]", no_cube);
+        let slopes = good.replace("planks", pattern);
+        assert_wrong(&text("solid = true", &slopes), "inside", no_cube);
     }
-    let inside = good.replace("pattern = \"planks\"", "rounding = 0.5");
-    let problem = ".inside.rounding must be from 0 to 0.4";
-    check("solid = true", &inside, problem);
+    let slopes = good.replace("pattern = \"planks\"", "rounding = 0.5");
+    let problem = "rounding must be from 0 to 0.4";
+    assert_wrong(&text("solid = true", &slopes), "inside", problem);
     for thickness in ["0.0", "1.1", "nan"] {
         let slopes = good.replace("0.5", thickness);
-        check("solid = true", &slopes, ".thickness must be from 0.1 to 1");
+        let problem = "thickness must be from 0.1 to 1";
+        assert_wrong(&text("solid = true", &slopes), "thickness", problem);
     }
 }
 
 #[test]
 fn only_deposits_and_the_bottom_of_the_world_cannot_be_dug() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let catalog = Catalog::parse(ITEMS).unwrap();
     for item in catalog.items().iter().filter(|item| item.block.is_some()) {
         let is_fixed = item.id.ends_with("_deposit") || item.id == "bedrock";
         assert_eq!(dig(&catalog, &item.id).is_none(), is_fixed, "{}", item.id);
@@ -383,7 +354,7 @@ fn only_deposits_and_the_bottom_of_the_world_cannot_be_dug() {
 
 #[test]
 fn nobody_can_get_the_bottom_of_the_world() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let catalog = Catalog::parse(ITEMS).unwrap();
     assert!((catalog.recipes().iter()).all(|recipe| recipe.output.item != "bedrock"));
     for item in catalog.items() {
         let gives = dig(&catalog, &item.id).map(|dig| dig.gives);
@@ -398,7 +369,7 @@ fn nobody_can_get_the_bottom_of_the_world() {
 /// Otherwise placing and digging would create or lose items.
 #[test]
 fn blocks_that_players_can_get_give_themselves() {
-    let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+    let catalog = Catalog::parse(ITEMS).unwrap();
     let crafted = catalog.recipes().iter().map(|r| r.output.item.clone());
     let dug = (catalog.items().iter())
         .filter_map(|item| dig(&catalog, &item.id))
@@ -416,76 +387,98 @@ fn blocks_that_players_can_get_give_themselves() {
 }
 
 #[test]
-fn rejects_unknown_items_in_recipes() {
-    for text in [recipe("brick", 1, "sand = 1"), recipe("sand", 1, "mud = 1")] {
-        let error = parse_recipes(&text).unwrap_err();
-        assert!(matches!(error, CatalogError::UnknownItem { item, .. } if item == "sand"));
-    }
-}
-
-#[test]
 fn rejects_duplicate_ids() {
-    let error = Catalog::parse(&items(&[("mud", ""), ("mud", "")]), NO_RECIPES).unwrap_err();
-    assert!(matches!(error, CatalogError::DuplicateItem(id) if id == "mud"));
+    let error = parse(&[("mud", ""), ("mud", "")]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "mud.toml: there are two items with this name"
+    );
 }
 
 #[test]
-fn rejects_zero_counts() {
-    for text in [recipe("brick", 0, "mud = 1"), recipe("brick", 1, "mud = 0")] {
-        let error = parse_recipes(&text).unwrap_err();
-        assert!(matches!(error, CatalogError::Recipes(_)));
+fn rejects_wrong_recipes() {
+    let count = "0 must be a whole number, at least 1";
+    for (wrong, line, problem) in [
+        ("count = 0\ninputs = { mud = 1 }", "count", count),
+        ("count = 1\ninputs = { mud = 0 }", "inputs", count),
+        ("count = 1", "[[recipe]]", "\"inputs\" is missing"),
+        ("count = 1\ninputs = {}", "inputs", "must use something"),
+        (
+            "count = 1\ninputs = { mud = 1, sand = 1 }",
+            "inputs",
+            "there is no item called \"sand\"",
+        ),
+        (
+            "count = 1\n[recipe.inputs]\nmud = 1\nbox = 1",
+            "box",
+            "cannot use \"box\". It can use: mud",
+        ),
+        ("time = 3\ncount = 1", "time", "Known are: count, inputs"),
+    ] {
+        // Behind a good one.
+        let good = "[[recipe]]\ncount = 1\ninputs = { mud = 1 }";
+        assert_wrong(&format!("{good}\n[[recipe]]\n{wrong}"), line, problem);
     }
-}
-
-#[test]
-fn rejects_recipes_without_inputs() {
-    let error = parse_recipes(&recipe("brick", 1, "")).unwrap_err();
-    assert!(matches!(error, CatalogError::NoInputs { output } if output == "brick"));
-}
-
-#[test]
-fn rejects_inputs_that_are_not_raw() {
-    let error = parse_recipes(&recipe("brick", 1, "brick = 1")).unwrap_err();
-    assert!(matches!(error, CatalogError::InputNotRaw { input, .. } if input == "brick"));
+    let one = "[recipe]\ncount = 1";
+    assert_wrong(one, "[recipe]", "between two brackets: [[recipe]]");
 }
 
 #[test]
 fn light_reaches_1_to_15_blocks() {
-    let parse =
-        |light: i32| Catalog::parse(&items(&[("lamp", &format!("light = {light}"))]), NO_RECIPES);
     for light in [1, 12, 15] {
-        let lamp = parse(light).unwrap().item("lamp").unwrap().light;
-        assert_eq!(lamp.map(i32::from), Some(light));
+        let catalog = parse(&[("lamp", &format!("light = {light}"))]).unwrap();
+        assert_eq!(catalog.item("lamp").unwrap().light, Some(light));
     }
-    for light in [0, 16, 255] {
-        let error = parse(light).unwrap_err();
-        assert_wrong(&error, "lamp", "light must be from 1 to 15");
+    for light in ["0", "16", "300", "-1"] {
+        let text = format!("light = {light}");
+        assert_wrong(&text, "light", "light must be from 1 to 15");
     }
 }
 
 #[test]
-fn rejects_unknown_fields() {
-    for extra in ["lihgt = 3", "block = { solid = true, light = 3 }"] {
-        let error = Catalog::parse(&items(&[("mud", extra)]), NO_RECIPES).unwrap_err();
-        assert!(matches!(error, CatalogError::Items(_)));
+fn a_mistake_tells_what_is_wrong_and_where() {
+    let error = mistake("lihgt = 3\nraw = true");
+    assert_eq!(
+        error.to_string(),
+        "box.toml, line 3: \"lihgt\" is not known here. Known are: name, category, raw, retired, \
+         block, light, tool, storage, door, ladder, material, recipe\n    lihgt = 3"
+    );
+    let quotes = "text in straight quotes, such as \"Stone\"";
+    for (wrong, problem) in [
+        ("light = \"a\"", "\"a\" must be a whole number, such as 4"),
+        ("raw = \"yes\"", "\"yes\" must be true or false"),
+        ("material = Stone", quotes),
+        ("material = “stone”", quotes),
+        ("material = \"stone", "a quote \" is missing"),
+        ("raw = True", "must be a number, true, false"),
+        ("raw", "after the name must be = and then a value"),
+        ("raw = true light = 3", "Each name needs its own line"),
+        ("name = \"again\"", "\"name\" is there twice"),
+        ("block = 3", "3 must be a group in { }"),
+        ("block.look = {}", "\"block.solid\" is missing"),
+        ("tool = { speed = 1.0", "a } is missing"),
+        ("light = 03", "this cannot be read"),
+    ] {
+        assert_wrong(&format!("# Before\n{wrong}\n\n"), wrong, problem);
     }
-    let text = recipe("brick", 1, "mud = 1") + "time = 3\n";
-    assert!(matches!(
-        parse_recipes(&text).unwrap_err(),
-        CatalogError::Recipes(_)
-    ));
+    let below = "block.solid = true\n[block.look]\nlight = 3";
+    assert_wrong(below, "light", "above the first line that starts with [");
+    let first = Catalog::parse(&[("box", "nmae = \"Box\"")]).unwrap_err();
+    assert_eq!(first.line, Some((1, "nmae = \"Box\"".to_owned())));
+    // Something that is missing is in no line.
+    let error = Catalog::parse(&[("box", "category = \"test\"")]).unwrap_err();
+    assert_eq!((error.line, &*error.item), (None, "box"));
+    assert!(error.problem.starts_with("\"name\" is missing"));
 }
 
 #[test]
 fn retired_item_stays_valid_but_cannot_be_crafted() {
-    let catalog = Catalog::parse(
-        &items(&[
-            ("mud", "raw = true"),
-            ("old", "retired = true"),
-            ("new", ""),
-        ]),
-        &(recipe("old", 1, "mud = 1") + &recipe("new", 1, "mud = 1")),
-    )
+    let recipe = "[[recipe]]\ncount = 1\ninputs = { mud = 1 }";
+    let catalog = parse(&[
+        ("mud", "raw = true"),
+        ("old", &format!("retired = true\n{recipe}")),
+        ("new", recipe),
+    ])
     .unwrap();
     let mut numbers = ItemNumbers::default();
     numbers.extend(&catalog).unwrap();

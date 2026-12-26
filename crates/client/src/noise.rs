@@ -213,11 +213,12 @@ pub mod tests {
     use std::collections::HashMap;
 
     use game_core::block::Facing;
+    use game_core::catalog::ITEMS;
     use game_core::movement::{self, Input, Settings, Space, Spaces};
     use game_core::worldgen::{self, WorldGenerator};
 
     use super::*;
-    use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
+    use crate::world::tests::MOVEMENT;
 
     const STONE: Material = Material::Stone;
 
@@ -303,11 +304,13 @@ pub mod tests {
     #[test]
     fn items_and_blocks_without_a_material_sound_like_the_default() {
         let item = |id: &str, more: &str| {
-            let names = format!("id = \"{id}\"\nname = \"\"\ncategory = \"\"\ntexture = \"\"");
-            format!("[[item]]\n{names}\n{more}\n")
+            (
+                id.to_owned(),
+                format!("name = \"\"\ncategory = \"\"\n{more}"),
+            )
         };
-        let items = item("bell", "material = \"metal\"") + &item("thing", "");
-        let catalog = Catalog::parse(&items, "recipe = []").unwrap();
+        let items = [item("bell", "material = \"metal\""), item("thing", "")];
+        let catalog = Catalog::parse(&items).unwrap();
         let ids = ["bell", "thing", "gone"].map(str::to_owned);
         let numbers = ItemNumbers::from_entries((1..).zip(ids)).unwrap();
 
@@ -594,7 +597,7 @@ pub mod tests {
     /// What someone hears who walks over generated hills, and jumps where a block is in the way.
     pub fn walk_over_hills(seed: u64, yaw: f64, seconds: u32) -> Vec<Noise> {
         const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();

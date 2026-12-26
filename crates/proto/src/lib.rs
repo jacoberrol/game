@@ -5,7 +5,7 @@ use std::fmt;
 include!(concat!(env!("OUT_DIR"), "/game.rs"));
 
 /// Sent in `Hello`. Increase it when a change to `game.proto` breaks older clients.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Largest encoded `ClientMessage` in bytes. The server disconnects a player who sends more.
 pub const MAX_CLIENT_MESSAGE_SIZE: usize = 64 * 1024;
@@ -15,6 +15,14 @@ pub const MAX_SERVER_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
 /// Most blocks in one `ChangedBlocks`. The server sends more in several messages.
 pub const MAX_CHANGED_BLOCKS: usize = 1024;
+
+impl Welcome {
+    /// The ID and the text of the file of each item.
+    pub fn item_files(&self) -> Vec<(&str, &str)> {
+        let files = self.items.iter();
+        files.map(|file| (&*file.id, &*file.text)).collect()
+    }
+}
 
 /// Leaves out the invite code and the token.
 impl fmt::Debug for Hello {

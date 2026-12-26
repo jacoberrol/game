@@ -6,6 +6,7 @@ coal
 grass
 dirt
 rock
+bedrock
 coal_seam
 ore_vein
 log
@@ -30,4 +31,3 @@ storage
 extractor
 workshop
 trade_depot
-bedrock

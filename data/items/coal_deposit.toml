@@ -1,0 +1,10 @@
+name = "Coal deposit"
+category = "terrain"
+material = "earth"
+block.solid = true
+
+[block.look]
+pattern = "dirt"
+colors = ["#c9966a", "#d6aa80", "#a87650"]
+rounding = 0.09
+lumps = { count = 4, color = "#4a4a58" }

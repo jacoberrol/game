@@ -334,14 +334,14 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
 
-    use game_core::catalog::{Catalog, ItemNumbers};
+    use game_core::catalog::{Catalog, ITEMS, ItemNumbers};
     use game_core::movement::{self, Player, Settings, Space, Spaces};
     use game_core::position::BlockPos;
     use game_core::worldgen::{self, WorldGenerator};
     use game_draw::PEOPLE;
 
     use super::*;
-    use crate::world::tests::{ITEMS, MOVEMENT, RECIPES};
+    use crate::world::tests::MOVEMENT;
 
     const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
     /// Blocks a second.
@@ -407,7 +407,7 @@ mod tests {
     /// and then stands still for `wait` seconds. Returns how long each of them then took to be
     /// back for good.
     fn come_back(seed: u64, angle: f64, walk: u32, wait: u32) -> Vec<f64> {
-        let catalog = Catalog::parse(ITEMS, RECIPES).unwrap();
+        let catalog = Catalog::parse(ITEMS).unwrap();
         let mut numbers = ItemNumbers::default();
         numbers.extend(&catalog).unwrap();
         let settings = worldgen::Settings::parse(WORLDGEN, &catalog).unwrap();

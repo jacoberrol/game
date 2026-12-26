@@ -98,7 +98,7 @@ mod tests {
     use super::*;
     use crate::simulation::position;
     use crate::simulation::tests::game::*;
-    use crate::{CatalogText, Config, OUTBOUND_QUEUE, WorldFile};
+    use crate::{Config, OUTBOUND_QUEUE, WorldFile, built_in_items};
 
     #[test]
     fn items_move_both_ways_and_everyone_who_looks_sees_it() {
@@ -394,12 +394,12 @@ mod tests {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
         let start = |behavior: &str| {
-            let mut catalog = CatalogText::default();
+            let mut items = built_in_items();
             let now = "storage = { limit = 5000 }";
-            assert_eq!(catalog.items.matches(now).count(), 1);
-            catalog.items = catalog.items.replace(now, behavior);
+            let (_, text) = (items.iter_mut().find(|(_, text)| text.contains(now))).unwrap();
+            *text = text.replace(now, behavior);
             Game::with(Config {
-                world: Some(WorldFile::open_with_catalog(&path, None, catalog).unwrap()),
+                world: Some(WorldFile::open_with_items(&path, None, items).unwrap()),
                 ..Config::default()
             })
         };
