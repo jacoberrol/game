@@ -689,7 +689,7 @@ fn mistakes_in_families_name_the_file_the_line_and_the_item() {
         (
             "[item.granite]",
             "[item.slate]",
-            "line 19: \"slate\" is there twice, first in line 8",
+            "line 19: \"slate\" is there twice. Keep only one of them",
         ),
         (
             "light = 3",
@@ -753,22 +753,16 @@ fn mistakes_in_families_name_the_file_the_line_and_the_item() {
             "line 1: items cannot share a name",
         ),
         (
-            "block = true\n[item.a]\nname = \"A\"\nblock.solid = true",
-            "line 1 (a): true must be a group in { }",
+            "light = 3\n[item.a]\nname = \"A\"\n[item.a.light]\nhigh = 3",
+            "line 4 (a): [item.a.light] must be a whole number",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[[item.b]]\nname = \"B\"",
+            "line 3: write this item like [item.b]",
         ),
         (
             "[item.a]\nname = \"A\"\n[item.a.recipe]\ncount = 1",
             "line 3 (a): [item.a.recipe] must be between two brackets: [[item.a.recipe]]",
-        ),
-        // The same line in another item is not the first of the two.
-        (
-            "[item.a]\nlight = 3\n[item.b]\nlight = 3\nlight = 3",
-            "line 5: \"light\" is there twice. Keep only one of them",
-        ),
-        (
-            "[[item.a.recipe]]\n[item.a.recipe.inputs]\n[[item.a.recipe]]\n\
-             [item.a.recipe.inputs]\n[item.a.recipe.inputs]",
-            "line 5: \"inputs\" is there twice, first in line 4",
         ),
     ] {
         let error = read_family(family, "").unwrap_err().to_string();

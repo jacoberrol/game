@@ -685,7 +685,7 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
         "u32" => "a whole number from 1 to 1000000",
         "a nonzero u32" => "a whole number from 1 to 4294967295",
         "f32" | "f64" => "a number, such as 0.5",
-        "a sequence" if found.starts_with('[') => &header,
+        "a sequence" if found.ends_with("recipe]") => &header,
         "a sequence" => "a list, such as [\"#a5aeb0\", \"#bac1bf\"]",
         _ => "a group in { }, such as { wood = 4 }",
     };
@@ -718,16 +718,7 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
         }
         "invalid type" | "invalid value" => format!("{found} must be {needed}"),
         "wanted string or table" => format!("{found} must be text in quotes"),
-        "duplicate key" => {
-            // Only for lines such as `[item.slate_block]`. Others can be the same in many items.
-            let number = text[..span.start].matches('\n').count();
-            let line = text.lines().nth(number).unwrap_or_default().trim();
-            let above: Vec<_> = text.lines().take(number).map(str::trim).collect();
-            let first = (above.iter()).rposition(|other| *other == line && line.starts_with('['));
-            let first = first.map(|first| format!(", first in line {}", first + 1));
-            let first = first.unwrap_or_default();
-            format!("\"{found}\" is there twice{first}. Keep only one of them")
-        }
+        "duplicate key" => format!("\"{found}\" is there twice. Keep only one of them"),
         _ if message.contains(NOT_A_COLOR) => message.to_owned(),
         _ => format!("this cannot be read: {message}"),
     }

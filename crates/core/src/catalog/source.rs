@@ -49,9 +49,13 @@ impl<'a> ItemSource<'a> {
         let mut tables = Vec::new();
         if let Some((key, family)) = shared.get_mut().remove_entry("item") {
             let start = key.span().start;
-            let is_group = |item: &Spanned<DeValue>| item.get_ref().is_table();
+            // A list is `[[item.slate_block]]`, which gets its own message.
+            let is_item = |item: &Spanned<DeValue>| {
+                let item = item.get_ref();
+                item.is_table() || item.is_array()
+            };
             let family = match family.into_inner() {
-                DeValue::Table(family) if !family.is_empty() && family.values().all(is_group) => {
+                DeValue::Table(family) if !family.is_empty() && family.values().all(is_item) => {
                     family
                 }
                 _ => {
@@ -88,11 +92,13 @@ impl<'a> ItemSource<'a> {
                 }
             }
             for (id, item) in family {
-                let span = item.span();
-                if let DeValue::Table(mut item) = item.into_inner() {
-                    add_missing(&mut item, shared.get_ref());
-                    tables.push((id.into_inner().into_owned(), Spanned::new(span, item)));
-                }
+                let (span, start) = (item.span(), id.span().start);
+                let DeValue::Table(mut item) = item.into_inner() else {
+                    let problem = format!("write this item like [item.{}]", id.get_ref());
+                    return mistake(Some(start), problem);
+                };
+                add_missing(&mut item, shared.get_ref());
+                tables.push((id.into_inner().into_owned(), Spanned::new(span, item)));
             }
         } else {
             tables.push((name.to_owned(), shared));
@@ -171,8 +177,6 @@ fn add_missing<'a>(item: &mut DeTable<'a>, shared: &DeTable<'a>) {
                     add_missing(own, shared);
                 }
             }
-            // A mistake such as `block = true`, which then gets its message.
-            (Some(own), _) if own.get_ref().is_table() => *own = value.clone(),
             _ => {}
         }
     }
