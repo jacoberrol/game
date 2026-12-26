@@ -3,6 +3,7 @@ material = "earth"
 block.dig = { seconds = 0.5 }
 
 [block.look]
-pattern = "dirt"
 colors = ["caramel", "caramel_light", "caramel_dark"]
 rounding = 0.09
+layers.light = { kind = "patches", color = 2 }
+layers.stones = { kind = "stones", color = 3, strength = 0.6 }

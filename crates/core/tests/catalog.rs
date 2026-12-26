@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use game_core::catalog::{
-    AIR, Catalog, CatalogError, Color, Dig, ITEMS, ItemNumbers, ItemNumbersError, Look, Lumps,
-    Material, Pattern, Sprinkle, whole_items,
+    AIR, Catalog, CatalogError, Color, Dig, ITEMS, ItemNumbers, ItemNumbersError, Layer, LayerKind,
+    Look, Lumps, Material, Pattern, Sprinkle, whole_items,
 };
 use game_core::inventory::Inventory;
 
@@ -162,7 +162,7 @@ fn looks_are_optional_and_so_are_their_parts() {
     assert_eq!(look(&block_with("")), Some(Look::default()));
 
     let expected = Look {
-        pattern: Pattern::Rock,
+        pattern: Some(Pattern::Brick),
         colors: vec![Color([10, 11, 12])],
         rounding: 0.4,
         lumps: Some(Lumps {
@@ -175,8 +175,9 @@ fn looks_are_optional_and_so_are_their_parts() {
             colors: vec![Color([0; 3]), Color([1, 2, 3])],
         }),
         autumn: None,
+        layers: None,
     };
-    let text = "pattern = \"rock\"\ncolors = [\"#0a0B0c\"]\nrounding = 0.4\ntufts = 1.0\n\
+    let text = "pattern = \"brick\"\ncolors = [\"#0a0B0c\"]\nrounding = 0.4\ntufts = 1.0\n\
                 lumps = { count = 8, color = \"#ffffff\" }\n\
                 flowers = { chance = 0.5, colors = [\"#000000\", \"#010203\"] }";
     assert_eq!(look(&block_with(text)), Some(expected));
@@ -207,7 +208,7 @@ fn rejects_looks_that_cannot_be_drawn() {
             chance,
         ),
         ("autumn = { chance = 0.1, colors = [] }", "1 to 3 colors"),
-        ("pattern = \"shiny\"", "Choose one of: plain, grass, dirt"),
+        ("pattern = \"shiny\"", "Choose one of: plain, grass, log"),
         ("pattern = 1", "1 must be text in quotes"),
         ("shine = 1", "Known are: pattern, colors, rounding"),
         ("colors = \"#ffffff\"", "must be a list, such as ["),
@@ -219,6 +220,201 @@ fn rejects_looks_that_cannot_be_drawn() {
         // With something after it, so that the line is not just the last.
         assert_wrong(&block_with(&format!("{wrong}\n# The end")), wrong, problem);
     }
+}
+
+/// The name of each layer of the item, its kind, color, strength and amount.
+type Layers = Vec<(String, LayerKind, Option<u8>, Option<f32>, Option<f32>)>;
+
+fn layers(catalog: &Catalog, id: &str) -> Layers {
+    let block = catalog.item(id).unwrap().block.clone().unwrap();
+    let layers = block.look.unwrap().layers.unwrap().0.into_iter();
+    layers
+        .map(|layer| {
+            let Layer {
+                name,
+                kind,
+                color,
+                strength,
+                amount,
+            } = layer;
+            (name, kind, color, strength, amount)
+        })
+        .collect()
+}
+
+#[test]
+fn layers_keep_their_order_and_have_limits() {
+    use LayerKind::{Boards, Cracks, Patches, Stones};
+    let patches = "layers.a = { kind = \"patches\"";
+    let text = "layers.z = { kind = \"stones\", color = 3, strength = 0 }\n\
+                layers.a = { kind = \"cracks\" }\n\
+                layers.m = { kind = \"patches\", color = 1, strength = 1, amount = 0.9 }\n\
+                layers.b = { kind = \"boards\" }";
+    let catalog = parse(&[("box", &block_with(text))]).unwrap();
+    let expected = [
+        ("z".to_owned(), Stones, Some(3), Some(0.0), None),
+        ("a".to_owned(), Cracks, None, None, None),
+        ("m".to_owned(), Patches, Some(1), Some(1.0), Some(0.9)),
+        ("b".to_owned(), Boards, None, None, None),
+    ];
+    assert_eq!(layers(&catalog, "box"), expected);
+    // A smooth block in one color.
+    let catalog = parse(&[("box", &block_with("layers = {}"))]).unwrap();
+    assert_eq!(layers(&catalog, "box"), []);
+
+    let color = "1, 2 or 3, which is one of the colors of the block";
+    for (wrong, problem) in [
+        (", color = 0 }", &*format!("color must be {color}")),
+        (", color = 4 }", color),
+        (", color = 300 }", color),
+        (", color = \"#ffffff\" }", color),
+        (", strength = 1.1 }", "strength must be from 0 to 1"),
+        (", strength = nan }", "strength must be from 0 to 1"),
+        (", amount = 0.0 }", "amount must be from 0.1 to 0.9"),
+        (", amount = inf }", "amount must be from 0.1 to 0.9"),
+        (", size = 1 }", "Known are: kind, color, strength, amount"),
+    ] {
+        let wrong = format!("{patches}{wrong}");
+        assert_wrong(&block_with(&wrong), &wrong, problem);
+    }
+    for (wrong, problem) in [
+        (
+            "{ kind = \"cracks\", color = 2 }",
+            "cracks have no color. Write only { kind = \"cracks\" }",
+        ),
+        (
+            "{ kind = \"stones\", amount = 0.5 }",
+            "stones have no amount. They have: color, strength",
+        ),
+        ("{ kind = \"boards\", strength = 0.5 }", "They have: color"),
+        (
+            "{ kind = \"rust\" }",
+            "\"rust\" is not known. Choose one of: patches, cracks, stones, boards",
+        ),
+        ("{ color = 2 }", "\"kind\" is missing"),
+        ("false", "Only a layer of the family can be false"),
+        ("3", "3 must be a group such as { kind = \"cracks\" }"),
+    ] {
+        let wrong = format!("layers.a = {wrong}");
+        assert_wrong(&block_with(&wrong), &wrong, problem);
+    }
+    let problem = "3 must be a group of layers, such as layers.cracks";
+    assert_wrong(&block_with("layers = 3"), "layers = 3", problem);
+    let both = "pattern = \"plain\"\nlayers.a = { kind = \"cracks\" }";
+    let problem = "a pattern or layers, but not both";
+    assert_wrong(&block_with(both), "pattern", problem);
+    let line = |number| format!("layers.a{number} = {{ kind = \"cracks\" }}\n");
+    let many = |count| block_with(&(1..=count).map(line).collect::<String>());
+    assert!(parse(&[("box", &many(8))]).is_ok());
+    assert_wrong(&many(10), "layers.a9 ", "there can be at most 8 layers");
+    // The underside of a slope too.
+    let inside = "[block]\nsolid = true\n[block.slopes]\nthickness = 0.5\n\
+                  inside.layers.a = { kind = \"boards\", color = 0 }";
+    assert_wrong(inside, "inside", color);
+}
+
+/// The message for the item in a file or family with this text.
+#[track_caller]
+fn mistake_in_file(text: &str) -> String {
+    read_family(text, "").unwrap_err().to_string()
+}
+
+#[test]
+fn a_name_that_was_a_pattern_once_leads_to_the_guide() {
+    let guide = include_str!("../../../docs/new-item.md");
+    assert!(guide.contains("\n## Layers\n"));
+    for name in ["rock", "dirt", "planks"] {
+        for (before, line, after) in [
+            ("[block.look]\n", "pattern = NAME", ""),
+            ("", "block.look.pattern = NAME", ""),
+            ("", "block.look = { rounding = 0.1, pattern = NAME }", ""),
+            (
+                "[block.slopes]\nthickness = 0.5\n",
+                "inside.pattern = NAME",
+                "",
+            ),
+            (
+                "[item.a]\nname = \"A\"\n",
+                "block.look.pattern = NAME",
+                "\n[item.b]",
+            ),
+        ] {
+            let line = line.replace("NAME", &format!("\"{name}\""));
+            let title = if before.contains("item") {
+                ""
+            } else {
+                "name = \"A\"\n"
+            };
+            let error = mistake_in_file(&format!("{title}{before}{line}{after}"));
+            let problem = format!(
+                "\"{name}\" is not a pattern any more. This look is made of layers now. Read about \
+                 them below \"Layers\" in docs/new-item.md\n    {line}"
+            );
+            assert!(error.ends_with(&problem), "{error}");
+        }
+    }
+    let material = "\"rock\" is not known. Choose one of: earth";
+    assert_wrong("material = \"rock\"", "material", material);
+}
+
+/// In all ways to write them. What the message says to write must work.
+#[test]
+fn mistakes_with_the_names_of_layers_are_explained() {
+    const FAMILY: &str = "[block.look]\nlayers.light = { kind = \"patches\" }\n\
+                          [block.slopes]\nthickness = 0.5\n\
+                          inside.layers.light = { kind = \"patches\" }\n\
+                          [item.a]\nname = \"A\"\n";
+    let one = "name = \"A\"\n";
+    let places = [
+        format!("{FAMILY}block.look.LINE\n"),
+        format!("{FAMILY}[item.a.block.look]\nLINE\n"),
+        format!("{FAMILY}block.look = {{ LINE }}\n"),
+        format!("{FAMILY}block.slopes.inside.LINE\n"),
+        format!("{one}block.look.LINE\n"),
+        format!("{one}[block.look]\nLINE\n"),
+        format!("{one}block.slopes = {{ thickness = 0.5, inside = {{ LINE }} }}\n"),
+    ];
+    let new = "A new layer needs its kind inside the braces, like nope = \
+               { kind = \"patches\", color = 2 }\n";
+    for place in places {
+        let is_family = place.starts_with(FAMILY);
+        for (wrong, right, problem) in [
+            (
+                "layers.nope.amount = 0.2",
+                "layers.nope = { kind = \"patches\", color = 2 }",
+                new,
+            ),
+            (
+                "layers = { nope = { amount = 0.2 } }",
+                "layers = { nope = { kind = \"patches\", color = 2 } }",
+                new,
+            ),
+            (
+                "layers.\"a.b\" = { kind = \"cracks\" }",
+                "layers.light = { kind = \"cracks\" }",
+                "\"a.b\" cannot be the name of a layer. A name has only small letters",
+            ),
+            (
+                "layers = {}",
+                "layers = { light = false }",
+                "Leave out each of them, like layers = { light = false }\n",
+            ),
+        ] {
+            if wrong == "layers = {}" && !is_family {
+                continue;
+            }
+            let good = place.replace("LINE", right);
+            read_family(&good, "").unwrap_or_else(|error| panic!("{error}\n{good}"));
+            let error = mistake_in_file(&place.replace("LINE", wrong));
+            assert!(error.contains(problem), "{error}");
+            assert!(error.lines().last().unwrap().contains(wrong), "{error}");
+            let no_layer = error.contains("the family has no layer nope to change");
+            assert_eq!(no_layer, is_family && problem == new, "{error}");
+        }
+    }
+    // In what the family shares.
+    let error = mistake_in_file(&FAMILY.replacen("light", "\"a.b\"", 1));
+    assert!(error.contains("line 2: \"a.b\" cannot be"), "{error}");
 }
 
 fn dig(catalog: &Catalog, id: &str) -> Option<Dig> {
@@ -332,7 +528,7 @@ fn doors_are_solid_blocks_and_ladders_are_not() {
 #[test]
 fn only_solid_cubes_form_slopes() {
     let text = |block: &str, slopes: &str| format!("[block]\n{block}\n[block.slopes]\n{slopes}");
-    let good = "thickness = 0.5\ninside = { pattern = \"planks\" }";
+    let good = "thickness = 0.5\ninside = { pattern = \"brick\" }";
     let catalog = parse(&[("box", &text("solid = true", good))]).unwrap();
     let block = catalog.item("box").unwrap().block.as_ref().unwrap();
     assert_eq!(block.slopes.as_ref().unwrap().thickness, 0.5);
@@ -345,10 +541,10 @@ fn only_solid_cubes_form_slopes() {
     for pattern in no_cube.split(", ") {
         let block = format!("solid = true\nlook = {{ pattern = \"{pattern}\" }}");
         assert_wrong(&text(&block, good), "[block.slopes]", no_cube);
-        let slopes = good.replace("planks", pattern);
+        let slopes = good.replace("brick", pattern);
         assert_wrong(&text("solid = true", &slopes), "inside", no_cube);
     }
-    let slopes = good.replace("pattern = \"planks\"", "rounding = 0.5");
+    let slopes = good.replace("pattern = \"brick\"", "rounding = 0.5");
     let problem = "rounding must be from 0 to 0.4";
     assert_wrong(&text("solid = true", &slopes), "inside", problem);
     for thickness in ["0.0", "1.1", "nan"] {
@@ -503,7 +699,7 @@ fn a_mistake_tells_what_is_wrong_and_where() {
     let below = "block.solid = true\n[block.look]\nlight = 3";
     assert_wrong(below, "light", "above lines like [block.look]");
     let error = mistake(&block_with("colours = []"));
-    assert!(error.problem.ends_with("flowers, autumn"), "{error}");
+    assert!(error.problem.ends_with("autumn, layers"), "{error}");
     let rich = Catalog::parse(&[("box", "{\\rtf1 name = \"Box\"")]).unwrap_err();
     assert!(rich.problem.contains("not plain text"), "{rich}");
     let first = Catalog::parse(&[("box", "nmae = \"Box\"")]).unwrap_err();
@@ -565,7 +761,7 @@ const FAMILY: &str = "\
 material = \"stone\"
 block.dig = { seconds = 1.0, gives = { mud = 1 } }
 [block.look]
-pattern = \"rock\"
+pattern = \"brick\"
 rounding = 0.1
 lumps = { count = 2, color = \"#000000\" }
 
@@ -629,7 +825,7 @@ fn items_of_a_family_share_what_they_do_not_say_themselves() {
     let [first, second] = [first.look.unwrap(), second.look.unwrap()];
     assert_eq!(
         (first.pattern, second.pattern),
-        (Pattern::Rock, Pattern::Rock)
+        (Some(Pattern::Brick), Some(Pattern::Brick))
     );
     assert_eq!((first.rounding, second.rounding), (0.2, 0.1));
     let [first, second] = [first.lumps.unwrap(), second.lumps.unwrap()];
@@ -639,6 +835,48 @@ fn items_of_a_family_share_what_they_do_not_say_themselves() {
     );
     assert_eq!(catalog.recipes().len(), 1);
     assert_eq!(catalog.recipes()[0].output.item, "slate");
+}
+
+#[test]
+fn an_item_can_change_leave_out_and_add_a_layer_of_its_family() {
+    use LayerKind::{Cracks, Patches, Stones};
+    let family = "\
+[block.look]
+layers.light = { kind = \"patches\", color = 2 }
+layers.dark = { kind = \"patches\", color = 3, strength = 0.5 }
+layers.cracks = { kind = \"cracks\" }
+[item.same]
+name = \"Same\"
+[item.other]
+name = \"Other\"
+block.look.layers.stones = { kind = \"stones\" }
+block.look.layers.dark.amount = 0.2
+block.look.layers.light = false
+[item.new]
+name = \"New\"
+block.look.layers.dark = { kind = \"stones\" }
+";
+    let light = ("light".to_owned(), Patches, Some(2), None, None);
+    let dark = |amount| ("dark".to_owned(), Patches, Some(3), Some(0.5), amount);
+    let cracks = ("cracks".to_owned(), Cracks, None, None, None);
+    let stones = |name: &str| (name.to_owned(), Stones, None, None, None);
+    let catalog = read_family(family, "").unwrap();
+    assert_eq!(
+        layers(&catalog, "same"),
+        [light.clone(), dark(None), cracks.clone()]
+    );
+    // What changes keeps its place, and what is added comes last.
+    assert_eq!(
+        layers(&catalog, "other"),
+        [dark(Some(0.2)), cracks.clone(), stones("stones")]
+    );
+    // One with a kind is new, so it has nothing from the one before.
+    assert_eq!(layers(&catalog, "new"), [light, stones("dark"), cracks]);
+
+    let wrong = family.replace("layers.light = false", "layers.lihgt = false");
+    let error = read_family(&wrong, "").unwrap_err().to_string();
+    let line = "stones/family.toml, line 11 (other): false must be a group";
+    assert!(error.starts_with(line), "{error}");
 }
 
 #[test]

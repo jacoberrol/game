@@ -5,6 +5,8 @@ material = "stone"
 retired = true
 
 [block.look]
-pattern = "rock"
 colors = ["blackberry", "blackberry_light", "blackberry_dark"]
 rounding = 0.1
+layers.light = { kind = "patches", color = 2 }
+layers.dark = { kind = "patches", color = 3, strength = 0.5, amount = 0.25 }
+layers.cracks = { kind = "cracks" }

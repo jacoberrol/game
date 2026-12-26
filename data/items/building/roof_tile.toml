@@ -12,8 +12,8 @@ rounding = 0.08
 thickness = 0.7
 
 [block.slopes.inside]
-pattern = "planks"
 colors = ["caramel", "honey"]
+layers.boards = { kind = "boards", color = 2 }
 
 [[recipe]]
 count = 4

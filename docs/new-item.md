@@ -35,9 +35,10 @@ material = "stone"
 block.dig = { seconds = 1.0 }
 
 [block.look]
-pattern = "rock"
 colors = ["pebble", "pebble_light", "pebble_dark"]
 rounding = 0.15
+layers.light = { kind = "patches", color = 2 }
+layers.cracks = { kind = "cracks" }
 ```
 
 - `name` is what players read.
@@ -45,9 +46,10 @@ rounding = 0.15
 - `block.dig` says how many seconds it takes to dig. Then you get the block back.
 - `[block.look]` starts the part about the look. All lines about the look go below it, and all other
   lines go above it.
-- `pattern` is how it is painted. There is a [list](#patterns).
-- `colors` are up to three colors, by their [names](#colors).
+- `colors` are up to three colors, by their [names](#colors). The first is the block itself.
 - `rounding` is how round the edges are, from 0 to 0.4.
+- Each line with `layers` is something that is painted on the block, here light patches and cracks.
+  There is a [list](#layers).
 
 ## 3. Make it glow
 
@@ -62,13 +64,14 @@ preview does not show this light. You see it in the game.
 Quotes must be straight, like `"`. If your editor makes them curly, like `“`, the window shows a
 message. Then copy a straight one from another line.
 
-Now play with it. Change a color, save, and look at the window. Try the pattern `"brick"`.
+Now play with it. Change a color, save, and look at the window. Take away the cracks, or put stones
+on it with one more line: `layers.stones = { kind = "stones", color = 3 }`.
 
 ## 4. Make a mistake
 
 Write `rounding = 5` and save. Your block stays in the window, and below it you read:
 
-    building/glow_stone.toml, line 9: rounding must be from 0 to 0.4
+    building/glow_stone.toml, line 8: rounding must be from 0 to 0.4
         rounding = 5
 
 It tells you the file, the line and what is allowed. Whenever something is wrong, read this first.
@@ -119,9 +122,10 @@ light = 10
 block.dig = { seconds = 1.0 }
 
 [block.look]
-pattern = "rock"
 colors = ["gold_light", "eggshell", "amber"]
 rounding = 0.15
+layers.light = { kind = "patches", color = 2 }
+layers.cracks = { kind = "cracks" }
 
 [[recipe]]
 count = 4
@@ -138,11 +142,15 @@ material = "stone"
 block.dig = { seconds = 1.0 }
 
 [block.look]
-pattern = "rock"
+layers.light = { kind = "patches", color = 2 }
+layers.dark = { kind = "patches", color = 3, strength = 0.5 }
+layers.cracks = { kind = "cracks" }
 
 [item.granite_block]
 name = "Granite block"
 block.look.colors = ["mushroom", "mushroom_light", "mushroom_dark"]
+block.look.layers.dark.amount = 0.2
+block.look.layers.cracks = false
 
 [item.slate_block]
 name = "Slate block"
@@ -156,7 +164,9 @@ inputs = { stone = 4 }
 
 - The name behind `item.` is the ID. `cargo preview slate_block` shows that one.
 - The lines of an item win over the shared ones. Slate takes 2 seconds to dig, and granite 1.
-- An item can change what its family has, but not take it away.
+- An item can change what its family has, but not take it away. Only a layer can be left out, with
+  `false`: granite has no cracks. It also has less of the dark patches.
+- If an item writes a layer of its family with a `kind`, the whole layer is replaced.
 - Items cannot share a name or a recipe.
 
 Make a file of its own for an item that is one of a kind, and a family for items that differ only in
@@ -179,16 +189,49 @@ If none is right, try out your own. A color can also be a code, like `"#ffd37a"`
 - A lighter or darker shade of a color has its name with `_light` or `_dark` behind it.
 - Each color has only one name, and each name is used by an item. `./check.sh` looks for both.
 
+## Layers
+
+A block starts with its first color. Then its layers are painted over each other, in the order of the
+file. This is rock:
+
+```
+[block.look]
+colors = ["pebble", "pebble_light", "pebble_dark"]
+layers.light = { kind = "patches", color = 2 }
+layers.dark = { kind = "patches", color = 3, strength = 0.5, amount = 0.25 }
+layers.cracks = { kind = "cracks" }
+```
+
+The name behind `layers.` is up to you, with only small letters, digits and `_`. It is only for finding
+the layer again. `kind` is what is
+painted:
+
+| Kind | What it is | What you can set |
+|---|---|---|
+| `patches` | large uneven patches | `color`, `strength`, `amount` |
+| `cracks` | a few thin lines | nothing |
+| `stones` | small round stones | `color`, `strength` |
+| `boards` | long boards, each with more or less of the color | `color` |
+
+- `color` is 1, 2 or 3: the first, second or third of the `colors` of the block. Without it, it is
+  the second. A number above the colors that you gave is a shade that the game makes up: 2 is lighter
+  than the first color, and 3 is darker.
+- `strength` is from 0 to 1. With 0.5, half of what is below shines through. Without it, it is 1.
+- `amount` is how much of the block has patches, from 0.1 to 0.9. Without it, it is half of the
+  block.
+
+A block has at most 8 layers. Without any, as `layers = {}`, it is smooth.
+
 ## Patterns
+
+Some blocks cannot be made from layers. They have a line like `pattern = "brick"` instead. A block has
+layers or a pattern, but not both.
 
 | Pattern | The three colors |
 |---|---|
 | `plain` | the block, light patches, dark dots |
 | `grass` | dark and light green on top, the soil |
-| `dirt` | the block, light patches, dark stones |
-| `rock` | the block, light patches, dark patches |
 | `log` | two colors of bark, the wood at the ends |
-| `planks` | two colors of boards |
 | `brick` | two colors of bricks, a third for a few of them |
 | `tiles` | two colors of tiles, a third for a few of them |
 | `cloth` | two colors of stripes, the stitches |
@@ -201,7 +244,8 @@ If none is right, try out your own. A color can also be a code, like `"#ffd37a"`
 | `door` | two colors of boards, the handle |
 | `ladder` | the rails, the rungs |
 
-How each pattern is painted is in a file with its name in `crates/draw/src/patterns`.
+How each pattern is painted is in a file with its name in `crates/draw/src/patterns`, and each kind
+of layer in `crates/draw/src/layers`.
 
 ## Good to know
 

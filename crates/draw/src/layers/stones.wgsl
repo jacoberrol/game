@@ -1,19 +1,14 @@
-// `a`: the block. `b`: light patches. `c`: dark stones.
+// Small round stones.
 
-fn dirt(place: Place) -> Paint {
-    let a = place.a;
-    let b = place.b;
-    let c = place.c;
+fn stones_layer(layer: Layer, place: Place, below: Paint) -> Paint {
     let p = place.p;
     let pixel = place.pixel;
-    let near = place.near;
 
-    var paint = painted(a);
-    paint.seam_ink = 0.3;
-    paint.color = mix(a, b, patches(0.5, p * 1.3, pixel * 1.3)) * (1.0 + wash(p, pixel));
+    var paint = below;
     let stone = spot(p * 1.7, 0.35, vec2f(0.10, 0.18));
-    paint.color = mix(paint.color, c, smoothstep(0.0, 0.02 + pixel, stone) * 0.6 * near);
-    paint.ink = pen(stone, p, 0.014, pixel * 1.7) * 0.7;
+    let part = smoothstep(0.0, 0.02 + pixel, stone) * place.near;
+    paint.color = mix(paint.color, layer.color, part * layer.strength);
+    paint.ink = max(paint.ink, pen(stone, p, 0.014, pixel * 1.7) * 0.7);
     return paint;
 }
 

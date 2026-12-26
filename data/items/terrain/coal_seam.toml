@@ -3,7 +3,9 @@ material = "stone"
 block.dig = { seconds = 3.0, gives = { coal = 2 } }
 
 [block.look]
-pattern = "rock"
 colors = ["pebble", "pebble_light", "pebble_dark"]
 rounding = 0.1
 lumps = { count = 4, color = "charcoal" }
+layers.light = { kind = "patches", color = 2 }
+layers.dark = { kind = "patches", color = 3, strength = 0.5, amount = 0.25 }
+layers.cracks = { kind = "cracks" }

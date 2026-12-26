@@ -3,9 +3,9 @@ material = "wood"
 block.dig = { seconds = 1.0 }
 
 [block.look]
-pattern = "planks"
 colors = ["honey", "honey_light"]
 rounding = 0.04
+layers.boards = { kind = "boards", color = 2 }
 
 [[recipe]]
 count = 4

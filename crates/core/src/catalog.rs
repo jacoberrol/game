@@ -1,6 +1,7 @@
 //! The items and recipes that exist in the game, read from the text of the files in `data/items/`.
 
 mod colors;
+mod layers;
 mod source;
 
 use std::collections::{BTreeMap, HashMap};
@@ -14,6 +15,7 @@ use toml::de::{DeTable, DeValue, Deserializer};
 
 use crate::block::MAX_ITEM_NUMBER;
 pub use colors::Colors;
+pub use layers::{Layer, LayerKind, Layers, MAX_LAYERS};
 pub use source::{ItemSource, whole_items};
 
 /// The name and the text of each file in `data/items/`, built in.
@@ -161,8 +163,9 @@ pub struct Dig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Look {
-    pub pattern: Pattern,
-    /// Up to 3. [`Pattern`] says what they are for. The client works out missing ones.
+    /// Without it and without layers, it is plain.
+    pub pattern: Option<Pattern>,
+    /// Up to 3. [`Pattern`] or the layers say what they are for. The client works out missing ones.
     pub colors: Vec<Color>,
     /// Radius of the outer edges in blocks, from 0 to 0.4.
     pub rounding: f32,
@@ -174,65 +177,60 @@ pub struct Look {
     pub flowers: Option<Sprinkle>,
     /// The part of the trees whose leaves have turned. Each has one of the colors.
     pub autumn: Option<Sprinkle>,
+    /// What is painted on the first color, instead of a pattern.
+    pub layers: Option<Layers>,
 }
 
 impl Default for Look {
     fn default() -> Self {
         Self {
-            pattern: Pattern::default(),
+            pattern: None,
             colors: Vec::new(),
             rounding: 0.06,
             lumps: None,
             tufts: 0.0,
             flowers: None,
             autumn: None,
+            layers: None,
         }
     }
 }
 
-/// How the sides of a block are painted, and for some, its shape. The numbers are known to
-/// the shader.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+/// How the sides of a block are painted, and for some, its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pattern {
     /// Main color, light patches and dark dots.
-    #[default]
-    Plain = 0,
+    Plain,
     /// Two greens on top that hang over the soil, which has the third color.
-    Grass = 1,
-    /// Main color, light patches and dark stones.
-    Dirt = 2,
-    /// Main color, light and dark patches, and cracks.
-    Rock = 3,
+    Grass,
     /// Two colors of bark, and the wood at the ends.
-    Log = 4,
+    Log,
     /// One soft mass with the leaves next to it: the middle, the top and the bottom. It can
     /// stick out of the block by up to half a block.
-    Leaves = 5,
+    Leaves,
     /// A small plant: two colors of leaves, and the heads.
-    Plant = 6,
-    /// Two colors of boards. The third color is not used.
-    Planks = 7,
+    Plant,
     /// Two colors of bricks, and a third for a few of them.
-    Brick = 8,
+    Brick,
     /// A frame with holes to see through: the glare and the frame. The third color is not
     /// used.
-    Glass = 9,
+    Glass,
     /// Rows of round tiles in two colors, and a third for a few of them.
-    Tiles = 10,
+    Tiles,
     /// Stripes in two colors, and the stitches along the outer edges.
-    Cloth = 11,
+    Cloth,
     /// A smooth metal plate with rivets: the plate, its sheen and rivets, and its dark parts.
-    Plates = 12,
+    Plates,
     /// A frame around panes that shine: the frame, the light, and the light at the edges.
-    Lamp = 13,
+    Lamp,
     /// Two colors of boards with a lid, and the lock on the side it faces.
-    Chest = 14,
+    Chest,
     /// Upright boards in two colors, with handle and hinges in the third. One above another
     /// makes one tall door.
-    Door = 15,
+    Door,
     /// The rails and the rungs. The third color is not used.
-    Ladder = 16,
+    Ladder,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -278,22 +276,23 @@ pub const MAX_LIGHT: u8 = 15;
 /// Most colors in one list.
 pub const MAX_COLORS: usize = 3;
 
-impl Pattern {
-    /// Whether it is painted on a whole cube that hides what is behind it.
-    pub fn is_cube(self) -> bool {
-        !matches!(
-            self,
-            Self::Leaves | Self::Plant | Self::Glass | Self::Door | Self::Ladder
-        )
-    }
-}
-
 impl Look {
+    /// Whether it is painted on a whole cube that hides what is behind it.
+    pub fn is_cube(&self) -> bool {
+        use Pattern::{Door, Glass, Ladder, Leaves, Plant};
+        !matches!(self.pattern, Some(Leaves | Plant | Glass | Door | Ladder))
+    }
+
     /// The first wrong part and what is wrong with it. Looks can come from an untrusted server.
     fn problem(&self) -> Option<(&'static str, &'static str)> {
         // Not a number is in no range.
         let is_part = |part: f32| (0.0..=1.0).contains(&part);
-        if self.colors.len() > MAX_COLORS {
+        if self.pattern.is_some() && self.layers.is_some() {
+            return Some((
+                "pattern",
+                "a block has a pattern or layers, but not both. Take one of them away",
+            ));
+        } else if self.colors.len() > MAX_COLORS {
             return Some(("colors", "there can be at most 3 colors"));
         } else if !(0.0..=0.4).contains(&self.rounding) {
             return Some(("rounding", "rounding must be from 0 to 0.4"));
@@ -398,6 +397,10 @@ impl Catalog {
             if let Some((part, problem)) = look.and_then(Look::problem) {
                 return Some((format!("{path}.{part}"), problem.to_owned()));
             }
+            let layers = look.and_then(|look| look.layers.as_ref());
+            if let Some((part, problem)) = layers.and_then(Layers::problem) {
+                return Some((format!("{path}.layers.{part}"), problem));
+            }
         }
         let unknown = |id: &String| {
             let help = "Items are called like their files in data/items, or like slate_block in \
@@ -455,9 +458,9 @@ impl Catalog {
         // A slope is drawn as a cube with a part cut off, which must be solid to be walked on.
         } else if slopes.is_some() && is_solid != Some(true) {
             ("block.slopes", "slopes must have block.solid = true")
-        } else if slopes.is_some() && look.is_some_and(|look| !look.pattern.is_cube()) {
+        } else if slopes.is_some() && look.is_some_and(|look| !look.is_cube()) {
             ("block.slopes", NO_CUBE)
-        } else if inside.is_some_and(|inside| !inside.pattern.is_cube()) {
+        } else if inside.is_some_and(|inside| !inside.is_cube()) {
             ("block.slopes.inside.pattern", NO_CUBE)
         } else if slopes.is_some_and(|slopes| !(0.1..=1.0).contains(&slopes.thickness)) {
             ("block.slopes.thickness", "thickness must be from 0.1 to 1")
@@ -498,6 +501,12 @@ impl Catalog {
         self.item(&recipe.output.item)
             .is_some_and(|item| !item.retired)
     }
+}
+
+/// Whether it can be the name of a color or a layer.
+fn is_name(text: &str) -> bool {
+    let is_allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    !text.is_empty() && text.chars().all(is_allowed)
 }
 
 const NOT_A_COLOR: &str = "is not a color";
@@ -695,6 +704,13 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
         // Only the limit of a storage.
         "u32" => "a whole number from 1 to 1000000",
         "a nonzero u32" => "a whole number from 1 to 4294967295",
+        // Only the color of a layer.
+        "u8" => "1, 2 or 3, which is one of the colors of the block",
+        "struct Layer" => {
+            "a group such as { kind = \"cracks\" }. Only a layer of the family can be false, which \
+             leaves it out"
+        }
+        "layers" => "a group of layers, such as layers.cracks = { kind = \"cracks\" }",
         "f32" | "f64" => "a number, such as 0.5",
         "a sequence" if is_recipe => &header,
         "a sequence" => "a list, such as [\"#a5aeb0\", \"#bac1bf\"]",
@@ -713,6 +729,15 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
             format!(
                 "\"{found}\" is not known here. Known are: {}{hint}",
                 names()
+            )
+        }
+        "unknown variant"
+            if expected.contains("`plain`")
+                && ["rock", "dirt", "planks"].contains(&found.trim_matches(['"', '\''])) =>
+        {
+            format!(
+                "{found} is not a pattern any more. This look is made of layers now. Read about them \
+                 below \"Layers\" in docs/new-item.md"
             )
         }
         "unknown variant" => format!("{found} is not known. Choose one of: {}", names()),

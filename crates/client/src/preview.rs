@@ -75,9 +75,10 @@ material = "stone"
 block.dig = {{ seconds = 1.0 }}
 
 [block.look]
-pattern = "rock"
 colors = ["pebble", "pebble_light", "pebble_dark"]
 rounding = 0.15
+layers.light = {{ kind = "patches", color = 2 }}
+layers.cracks = {{ kind = "cracks" }}
 "#
     );
     let path = data.join(format!("items/{file}.toml"));
