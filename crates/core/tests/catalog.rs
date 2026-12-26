@@ -764,6 +764,18 @@ fn mistakes_in_families_name_the_file_the_line_and_the_item() {
             "[item.a]\nname = \"A\"\n[item.a.recipe]\ncount = 1",
             "line 3 (a): [item.a.recipe] must be between two brackets: [[item.a.recipe]]",
         ),
+        (
+            "[item.a]\nname = \"A\"\n[ item.a.\"recipe\" ]\ncount = 1",
+            "must be between two brackets: [[ item.a.\"recipe\" ]]",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[item.a.block.look.colors]\na = \"#111111\"",
+            "line 3 (a): [item.a.block.look.colors] must be a list, such as [\"#a5aeb0\"",
+        ),
+        (
+            "[item.a]\nname = \"A\"\n[[item.recipe]]\ncount = 1",
+            "line 3: items cannot share a recipe. Write it below its item, like [[item.slate_block",
+        ),
     ] {
         let error = read_family(family, "").unwrap_err().to_string();
         assert!(error.contains(message), "{error}\n{message}");

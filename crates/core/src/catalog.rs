@@ -676,6 +676,11 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
         names.replace('`', "").replace(" or ", ", ")
     };
     let what = what.split(['`', ':']).next().unwrap_or_default().trim();
+    // Such as `[item.slate_block.recipe]`, also with spaces and quotes.
+    let is_recipe = found.starts_with('[')
+        && found
+            .trim_end_matches([']', ' ', '\t', '"', '\''])
+            .ends_with("recipe");
     let header = format!("between two brackets: [{found}]");
     let needed = match expected {
         "a string" => "text in quotes, such as \"Stone\"",
@@ -685,7 +690,7 @@ fn explain(error: &toml::de::Error, text: &str, item: &str) -> String {
         "u32" => "a whole number from 1 to 1000000",
         "a nonzero u32" => "a whole number from 1 to 4294967295",
         "f32" | "f64" => "a number, such as 0.5",
-        "a sequence" if found.ends_with("recipe]") => &header,
+        "a sequence" if is_recipe => &header,
         "a sequence" => "a list, such as [\"#a5aeb0\", \"#bac1bf\"]",
         _ => "a group in { }, such as { wood = 4 }",
     };

@@ -7,6 +7,9 @@ use toml::de::{DeTable, DeValue, Deserializer};
 
 use super::{Catalog, CatalogError};
 
+const SHARED_RECIPE: &str =
+    "items cannot share a recipe. Write it below its item, like [[item.slate_block.recipe]]";
+
 /// What the files say about one item, with what its family shares. It is not checked yet.
 #[derive(Debug, Clone)]
 pub struct ItemSource<'a> {
@@ -77,11 +80,7 @@ impl<'a> ItemSource<'a> {
                 return mistake(Some(place), problem);
             }
             for (own, problem) in [
-                (
-                    "recipe",
-                    "items cannot share a recipe. Write it below its item, like \
-                     [[item.slate_block.recipe]]",
-                ),
+                ("recipe", SHARED_RECIPE),
                 (
                     "name",
                     "items cannot share a name. Write one below each line like [item.slate_block]",
@@ -94,7 +93,11 @@ impl<'a> ItemSource<'a> {
             for (id, item) in family {
                 let (span, start) = (item.span(), id.span().start);
                 let DeValue::Table(mut item) = item.into_inner() else {
-                    let problem = format!("write this item like [item.{}]", id.get_ref());
+                    let problem = match id.get_ref().as_ref() {
+                        // The ID is missing.
+                        "recipe" => SHARED_RECIPE.to_owned(),
+                        id => format!("write this item like [item.{id}]"),
+                    };
                     return mistake(Some(start), problem);
                 };
                 add_missing(&mut item, shared.get_ref());
