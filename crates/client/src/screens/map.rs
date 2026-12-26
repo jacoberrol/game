@@ -1397,6 +1397,106 @@ pub mod tests {
         }
     }
 
+    /// Where the square map is on the screen in these tests.
+    const FAR: Rect = Rect::from_min_max(pos2(100.0, 50.0), pos2(700.0, 650.0));
+
+    #[test]
+    fn unexplored_land_is_not_chosen_however_far_the_map_is_zoomed_out() {
+        // One of them so near that its blocks are here.
+        let places = [(130.0, 0.0), (-220.0, 180.0)].map(|(x, z)| glam::vec2(x, z));
+        for place in places.map(|away| middle_of(HERE) + away) {
+            let mut sample = Sample::new(0.4, &[], &[]);
+            let chosen = |map: &Map, zoom| {
+                let at = map.view(FAR, zoom).unwrap().on_screen(place);
+                map.plot_at(FAR, zoom, at)
+            };
+            for zoom in 1..=ZOOMS {
+                assert_eq!(chosen(&sample.map, zoom), None, "{zoom}");
+            }
+            // Only that was missing.
+            (sample.map.explored).explore(place, SETTINGS.explored_distance, Instant::now());
+            let plot = (place / SIZE as f32).floor().as_ivec2();
+            for zoom in 1..=ZOOMS {
+                assert_eq!(chosen(&sample.map, zoom), Some(plot), "{zoom}");
+            }
+        }
+    }
+
+    /// Draws the square map, and returns the corners of its picture and what is new in that.
+    fn draw_far(
+        context: &Context,
+        map: &mut Map,
+        zoom: u32,
+    ) -> (Vec<Vertex>, Vec<egui::epaint::ImageDelta>) {
+        let input = RawInput::default();
+        let mut output = context.run_ui(input, |ui| map.draw(ui.painter(), FAR, zoom, None));
+        let id = map.world.as_ref().unwrap().id();
+        let new = output.textures_delta.set.remove(&id);
+        output.textures_delta.clear();
+        let corners = (output.shapes.into_iter()).find_map(|clipped| match clipped.shape {
+            Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh.vertices.clone()),
+            _ => None,
+        });
+        (corners.unwrap(), new.into_iter().flatten().collect())
+    }
+
+    #[test]
+    fn land_is_drawn_where_the_square_map_shows_its_place() {
+        let context = Context::default();
+        let mut map = Sample::new(0.4, &[], &[]).map;
+        for here in [HERE, IVec2::ZERO, IVec2::new(63, 0), IVec2::new(1, 62)] {
+            map.explore(middle_of(here), Instant::now());
+            for zoom in 1..=ZOOMS {
+                let view = map.view(FAR, zoom).unwrap();
+                let (corners, _) = draw_far(&context, &mut map, zoom);
+                let mut around = Rect::NOTHING;
+                for corner in corners {
+                    let place = glam::vec2(corner.uv.x, corner.uv.y) * WORLD;
+                    let off = view.on_screen(place).distance(corner.pos);
+                    assert!(off < 0.1, "{here}, {zoom}: {off}");
+                    around.extend_with(corner.pos);
+                }
+                // All of the map has land.
+                let square = view.square();
+                assert!(around.min.distance(square.min) < 0.1);
+                assert!(around.max.distance(square.max) < 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_changed_plots_are_drawn_again_and_each_at_its_place() {
+        let context = Context::default();
+        let mut sample = Sample::new(0.0, &[], &[]);
+        let (_, new) = draw_far(&context, &mut sample.map, ZOOMS);
+        let [all] = &new[..] else {
+            panic!("the picture is made once");
+        };
+        assert_eq!(
+            (all.pos, all.image.resolution()),
+            (None, [explored::ACROSS as usize; 2])
+        );
+        assert!(draw_far(&context, &mut sample.map, ZOOMS).1.is_empty());
+
+        // Its number along x differs from that along z.
+        let plot = HERE + IVec2::new(2, -1);
+        let corner = plot * SIZE;
+        let pos = BlockPos::new(corner.x + 9, 32, corner.y + 21).unwrap();
+        let other = sample.numbers.number("bedrock").unwrap();
+        sample.terrain.set_block(pos, other);
+        sample.show(0.0, usize::MAX);
+        let (_, new) = draw_far(&context, &mut sample.map, ZOOMS);
+        let [part] = &new[..] else {
+            panic!("the other plots are the same");
+        };
+        let at = plot * IN_PLOT;
+        assert_eq!(part.pos, Some([at.x as usize, at.y as usize]));
+        assert_eq!(part.image.resolution(), [IN_PLOT as usize; 2]);
+        let egui::ImageData::Color(image) = &part.image;
+        assert_eq!(image.pixels(), sample.map.plot_in_world(plot));
+        assert_ne!(image[(2, 5)], image[(5, 2)]);
+    }
+
     #[test]
     fn what_a_hidden_map_has_to_draw_does_not_pile_up() {
         let mut sample = Sample::new(0.0, &[], &[]);
