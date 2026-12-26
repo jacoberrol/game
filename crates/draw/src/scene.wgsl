@@ -302,7 +302,8 @@ fn paint_layers(look: u32, count: u32, place: Place) -> Paint {
     for (var number = 0u; number < count; number++) {
         paint = paint_layer(materials[look].layers[number], place, paint);
     }
-    paint.color *= 1.0 + wash(place.p * paint.wash, place.pixel * max(paint.wash.x, paint.wash.y));
+    let at = place.p * paint.wash.xy + paint.wash.z;
+    paint.color *= 1.0 + wash(at, place.pixel * max(paint.wash.x, paint.wash.y));
     return paint;
 }
 

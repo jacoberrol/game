@@ -56,9 +56,9 @@ struct Paint {
     ink: f32,
     // How strong the line is where the next block goes on.
     seam_ink: f32,
-    // Only for layers: how fine the uneven paint is that goes over all of them. Patterns have it in
-    // their color.
-    wash: vec2f,
+    // Only for layers: how fine the uneven paint is that goes over all of them, and as `z`, where it
+    // starts, so that pieces next to each other differ. Patterns have it in their color.
+    wash: vec3f,
 }
 
 // The same as `Layer` in `looks.rs`. Each kind has a file in `layers/` with a function of its name
@@ -74,7 +74,7 @@ struct Layer {
 
 // Only a color, to start with.
 fn painted(color: vec3f) -> Paint {
-    return Paint(color, 1.0, 0.0, 0.0, 0.4, vec2f(0.8));
+    return Paint(color, 1.0, 0.0, 0.0, 0.4, vec3f(0.8, 0.8, 0.0));
 }
 
 // 1 where noise is more than a limit. `pixel` is the size of a pixel in units of `p`.

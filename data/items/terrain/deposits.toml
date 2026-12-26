@@ -5,7 +5,7 @@ colors = ["caramel", "caramel_light", "caramel_dark"]
 rounding = 0.09
 lumps.count = 4
 layers.light = { kind = "patches", color = 2 }
-layers.stones = { kind = "stones", color = 3, strength = 0.6 }
+layers.pebbles = { kind = "pebbles", color = 3, strength = 0.6 }
 
 [item.wood_deposit]
 name = "Wood deposit"

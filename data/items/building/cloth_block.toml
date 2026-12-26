@@ -3,9 +3,10 @@ material = "cloth"
 block.dig = { seconds = 1.0 }
 
 [block.look]
-pattern = "cloth"
 colors = ["denim", "eggshell", "coral_dark"]
 rounding = 0.2
+layers.stripes = { kind = "stripes", color = 2 }
+layers.stitches = { kind = "stitches", color = 3 }
 
 [[recipe]]
 count = 4

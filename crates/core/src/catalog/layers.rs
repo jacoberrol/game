@@ -39,10 +39,20 @@ pub enum LayerKind {
     Patches,
     /// A few thin lines.
     Cracks,
-    /// Small round stones.
-    Stones,
+    /// Small round stones, as in dirt.
+    Pebbles,
     /// Long boards, each with more or less of the color.
     Boards,
+    /// Bricks with dark joints, each with more or less of the color.
+    Bricks,
+    /// Rows of round tiles, each with more or less of the color.
+    Tiles,
+    /// Broad stripes of cloth, with folds.
+    Stripes,
+    /// Stitches along the outer edges.
+    Stitches,
+    /// A metal plate on each block, with rivets and a sheen in the color.
+    Plates,
 }
 
 impl LayerKind {
@@ -51,8 +61,13 @@ impl LayerKind {
         match self {
             Self::Patches => &["color", "strength", "amount"],
             Self::Cracks => &[],
-            Self::Stones => &["color", "strength"],
-            Self::Boards => &["color"],
+            Self::Pebbles => &["color", "strength"],
+            Self::Boards
+            | Self::Bricks
+            | Self::Tiles
+            | Self::Stripes
+            | Self::Stitches
+            | Self::Plates => &["color"],
         }
     }
 }

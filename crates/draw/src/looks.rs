@@ -249,7 +249,7 @@ mod tests {
         let look = Look {
             colors: [10, 20, 30].map(|channel| Color([channel; 3])).to_vec(),
             layers: Some(Layers(vec![
-                layer(LayerKind::Stones),
+                layer(LayerKind::Pebbles),
                 Layer {
                     color: Some(3),
                     strength: Some(0.2),
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(
             painted[..2],
             [
-                (LayerKind::Stones as u32, color(1), 1.0, 0.5, 0.0),
+                (LayerKind::Pebbles as u32, color(1), 1.0, 0.5, 0.0),
                 (LayerKind::Patches as u32, color(2), 0.2, 0.3, 1.0),
             ]
         );

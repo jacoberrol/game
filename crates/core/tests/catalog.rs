@@ -162,7 +162,7 @@ fn looks_are_optional_and_so_are_their_parts() {
     assert_eq!(look(&block_with("")), Some(Look::default()));
 
     let expected = Look {
-        pattern: Some(Pattern::Brick),
+        pattern: Some(Pattern::Log),
         colors: vec![Color([10, 11, 12])],
         rounding: 0.4,
         lumps: Some(Lumps {
@@ -177,7 +177,7 @@ fn looks_are_optional_and_so_are_their_parts() {
         autumn: None,
         layers: None,
     };
-    let text = "pattern = \"brick\"\ncolors = [\"#0a0B0c\"]\nrounding = 0.4\ntufts = 1.0\n\
+    let text = "pattern = \"log\"\ncolors = [\"#0a0B0c\"]\nrounding = 0.4\ntufts = 1.0\n\
                 lumps = { count = 8, color = \"#ffffff\" }\n\
                 flowers = { chance = 0.5, colors = [\"#000000\", \"#010203\"] }";
     assert_eq!(look(&block_with(text)), Some(expected));
@@ -244,18 +244,35 @@ fn layers(catalog: &Catalog, id: &str) -> Layers {
 
 #[test]
 fn layers_keep_their_order_and_have_limits() {
-    use LayerKind::{Boards, Cracks, Patches, Stones};
+    use LayerKind::{Boards, Bricks, Cracks, Patches, Pebbles, Plates, Stitches, Stripes, Tiles};
     let patches = "layers.a = { kind = \"patches\"";
-    let text = "layers.z = { kind = \"stones\", color = 3, strength = 0 }\n\
+    let text = "layers.z = { kind = \"pebbles\", color = 3, strength = 0 }\n\
                 layers.a = { kind = \"cracks\" }\n\
                 layers.m = { kind = \"patches\", color = 1, strength = 1, amount = 0.9 }\n\
                 layers.b = { kind = \"boards\" }";
     let catalog = parse(&[("box", &block_with(text))]).unwrap();
     let expected = [
-        ("z".to_owned(), Stones, Some(3), Some(0.0), None),
+        ("z".to_owned(), Pebbles, Some(3), Some(0.0), None),
         ("a".to_owned(), Cracks, None, None, None),
         ("m".to_owned(), Patches, Some(1), Some(1.0), Some(0.9)),
         ("b".to_owned(), Boards, None, None, None),
+    ];
+    assert_eq!(layers(&catalog, "box"), expected);
+    // Mossy bricks and the others that have only a color.
+    let text = "layers.bricks = { kind = \"bricks\", color = 2 }\n\
+                layers.moss = { kind = \"patches\", color = 3, amount = 0.2 }\n\
+                layers.tiles = { kind = \"tiles\", color = 1 }\n\
+                layers.stripes = { kind = \"stripes\" }\n\
+                layers.hem = { kind = \"stitches\", color = 3 }\n\
+                layers.plates = { kind = \"plates\", color = 2 }";
+    let catalog = parse(&[("box", &block_with(text))]).unwrap();
+    let expected = [
+        ("bricks".to_owned(), Bricks, Some(2), None, None),
+        ("moss".to_owned(), Patches, Some(3), None, Some(0.2)),
+        ("tiles".to_owned(), Tiles, Some(1), None, None),
+        ("stripes".to_owned(), Stripes, None, None, None),
+        ("hem".to_owned(), Stitches, Some(3), None, None),
+        ("plates".to_owned(), Plates, Some(2), None, None),
     ];
     assert_eq!(layers(&catalog, "box"), expected);
     // A smooth block in one color.
@@ -283,13 +300,17 @@ fn layers_keep_their_order_and_have_limits() {
             "cracks have no color. Write only { kind = \"cracks\" }",
         ),
         (
-            "{ kind = \"stones\", amount = 0.5 }",
-            "stones have no amount. They have: color, strength",
+            "{ kind = \"pebbles\", amount = 0.5 }",
+            "pebbles have no amount. They have: color, strength",
         ),
         ("{ kind = \"boards\", strength = 0.5 }", "They have: color"),
         (
             "{ kind = \"rust\" }",
-            "\"rust\" is not known. Choose one of: patches, cracks, stones, boards",
+            "\"rust\" is not known. Choose one of: patches, cracks, pebbles, boards, bricks",
+        ),
+        (
+            "{ kind = \"stones\", color = 3 }",
+            "\"stones\" is called \"pebbles\" now. Write kind = \"pebbles\"",
         ),
         ("{ color = 2 }", "\"kind\" is missing"),
         ("false", "Only a layer of the family can be false"),
@@ -323,7 +344,9 @@ fn mistake_in_file(text: &str) -> String {
 fn a_name_that_was_a_pattern_once_leads_to_the_guide() {
     let guide = include_str!("../../../docs/new-item.md");
     assert!(guide.contains("\n## Layers\n"));
-    for name in ["rock", "dirt", "planks"] {
+    for name in [
+        "rock", "dirt", "planks", "brick", "tiles", "cloth", "plates",
+    ] {
         for (before, line, after) in [
             ("[block.look]\n", "pattern = NAME", ""),
             ("", "block.look.pattern = NAME", ""),
@@ -528,12 +551,12 @@ fn doors_are_solid_blocks_and_ladders_are_not() {
 #[test]
 fn only_solid_cubes_form_slopes() {
     let text = |block: &str, slopes: &str| format!("[block]\n{block}\n[block.slopes]\n{slopes}");
-    let good = "thickness = 0.5\ninside = { pattern = \"brick\" }";
+    let good = "thickness = 0.5\ninside = { pattern = \"log\" }";
     let catalog = parse(&[("box", &text("solid = true", good))]).unwrap();
     let block = catalog.item("box").unwrap().block.as_ref().unwrap();
     assert_eq!(block.slopes.as_ref().unwrap().thickness, 0.5);
-    let brick = "solid = true\nlook = { pattern = \"brick\" }";
-    assert!(parse(&[("box", &text(brick, good))]).is_ok());
+    let log = "solid = true\nlook = { pattern = \"log\" }";
+    assert!(parse(&[("box", &text(log, good))]).is_ok());
 
     let no_cube = "leaves, plant, glass, door, ladder";
     let no_solid = "slopes must have block.solid = true";
@@ -541,10 +564,10 @@ fn only_solid_cubes_form_slopes() {
     for pattern in no_cube.split(", ") {
         let block = format!("solid = true\nlook = {{ pattern = \"{pattern}\" }}");
         assert_wrong(&text(&block, good), "[block.slopes]", no_cube);
-        let slopes = good.replace("brick", pattern);
+        let slopes = good.replace("log", pattern);
         assert_wrong(&text("solid = true", &slopes), "inside", no_cube);
     }
-    let slopes = good.replace("pattern = \"brick\"", "rounding = 0.5");
+    let slopes = good.replace("pattern = \"log\"", "rounding = 0.5");
     let problem = "rounding must be from 0 to 0.4";
     assert_wrong(&text("solid = true", &slopes), "inside", problem);
     for thickness in ["0.0", "1.1", "nan"] {
@@ -761,7 +784,7 @@ const FAMILY: &str = "\
 material = \"stone\"
 block.dig = { seconds = 1.0, gives = { mud = 1 } }
 [block.look]
-pattern = \"brick\"
+pattern = \"log\"
 rounding = 0.1
 lumps = { count = 2, color = \"#000000\" }
 
@@ -825,7 +848,7 @@ fn items_of_a_family_share_what_they_do_not_say_themselves() {
     let [first, second] = [first.look.unwrap(), second.look.unwrap()];
     assert_eq!(
         (first.pattern, second.pattern),
-        (Some(Pattern::Brick), Some(Pattern::Brick))
+        (Some(Pattern::Log), Some(Pattern::Log))
     );
     assert_eq!((first.rounding, second.rounding), (0.2, 0.1));
     let [first, second] = [first.lumps.unwrap(), second.lumps.unwrap()];
@@ -839,7 +862,7 @@ fn items_of_a_family_share_what_they_do_not_say_themselves() {
 
 #[test]
 fn an_item_can_change_leave_out_and_add_a_layer_of_its_family() {
-    use LayerKind::{Cracks, Patches, Stones};
+    use LayerKind::{Cracks, Patches, Pebbles};
     let family = "\
 [block.look]
 layers.light = { kind = \"patches\", color = 2 }
@@ -849,17 +872,17 @@ layers.cracks = { kind = \"cracks\" }
 name = \"Same\"
 [item.other]
 name = \"Other\"
-block.look.layers.stones = { kind = \"stones\" }
+block.look.layers.pebbles = { kind = \"pebbles\" }
 block.look.layers.dark.amount = 0.2
 block.look.layers.light = false
 [item.new]
 name = \"New\"
-block.look.layers.dark = { kind = \"stones\" }
+block.look.layers.dark = { kind = \"pebbles\" }
 ";
     let light = ("light".to_owned(), Patches, Some(2), None, None);
     let dark = |amount| ("dark".to_owned(), Patches, Some(3), Some(0.5), amount);
     let cracks = ("cracks".to_owned(), Cracks, None, None, None);
-    let stones = |name: &str| (name.to_owned(), Stones, None, None, None);
+    let pebbles = |name: &str| (name.to_owned(), Pebbles, None, None, None);
     let catalog = read_family(family, "").unwrap();
     assert_eq!(
         layers(&catalog, "same"),
@@ -868,10 +891,10 @@ block.look.layers.dark = { kind = \"stones\" }
     // What changes keeps its place, and what is added comes last.
     assert_eq!(
         layers(&catalog, "other"),
-        [dark(Some(0.2)), cracks.clone(), stones("stones")]
+        [dark(Some(0.2)), cracks.clone(), pebbles("pebbles")]
     );
     // One with a kind is new, so it has nothing from the one before.
-    assert_eq!(layers(&catalog, "new"), [light, stones("dark"), cracks]);
+    assert_eq!(layers(&catalog, "new"), [light, pebbles("dark"), cracks]);
 
     let wrong = family.replace("layers.light = false", "layers.lihgt = false");
     let error = read_family(&wrong, "").unwrap_err().to_string();

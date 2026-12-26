@@ -64,8 +64,8 @@ preview does not show this light. You see it in the game.
 Quotes must be straight, like `"`. If your editor makes them curly, like `“`, the window shows a
 message. Then copy a straight one from another line.
 
-Now play with it. Change a color, save, and look at the window. Take away the cracks, or put stones
-on it with one more line: `layers.stones = { kind = "stones", color = 3 }`.
+Now play with it. Change a color, save, and look at the window. Take away the cracks, or put pebbles
+on it with one more line: `layers.pebbles = { kind = "pebbles", color = 3 }`.
 
 ## 4. Make a mistake
 
@@ -210,8 +210,13 @@ painted:
 |---|---|---|
 | `patches` | large uneven patches | `color`, `strength`, `amount` |
 | `cracks` | a few thin lines | nothing |
-| `stones` | small round stones | `color`, `strength` |
+| `pebbles` | small round stones | `color`, `strength` |
 | `boards` | long boards, each with more or less of the color | `color` |
+| `bricks` | bricks with dark joints, each with more or less of the color | `color` |
+| `tiles` | rows of round tiles, each with more or less of the color | `color` |
+| `stripes` | broad stripes of cloth in the color, with folds | `color` |
+| `stitches` | stitches along the outer edges | `color` |
+| `plates` | a metal plate with rivets and shine in the color | `color` |
 
 - `color` is 1, 2 or 3: the first, second or third of the `colors` of the block. Without it, it is
   the second. A number above the colors that you gave is a shade that the game makes up: 2 is lighter
@@ -220,11 +225,21 @@ painted:
 - `amount` is how much of the block has patches, from 0.1 to 0.9. Without it, it is half of the
   block.
 
+You can mix all kinds. A layer covers only what it paints, and dark lines such as joints stay on top.
+Moss on bricks is one more line:
+
+```
+[block.look]
+colors = ["mushroom", "mushroom_light", "moss"]
+layers.bricks = { kind = "bricks", color = 2 }
+layers.moss = { kind = "patches", color = 3, amount = 0.2 }
+```
+
 A block has at most 8 layers. Without any, as `layers = {}`, it is smooth.
 
 ## Patterns
 
-Some blocks cannot be made from layers. They have a line like `pattern = "brick"` instead. A block has
+Some blocks cannot be made from layers. They have a line like `pattern = "log"` instead. A block has
 layers or a pattern, but not both.
 
 | Pattern | The three colors |
@@ -232,10 +247,6 @@ layers or a pattern, but not both.
 | `plain` | the block, light patches, dark dots |
 | `grass` | dark and light green on top, the soil |
 | `log` | two colors of bark, the wood at the ends |
-| `brick` | two colors of bricks, a third for a few of them |
-| `tiles` | two colors of tiles, a third for a few of them |
-| `cloth` | two colors of stripes, the stitches |
-| `plates` | the metal, its shine, its dark parts |
 | `glass` | the glass, the frame |
 | `lamp` | the frame, the light, the light at the edges |
 | `chest` | two colors of boards, the lock |

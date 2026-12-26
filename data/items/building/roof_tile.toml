@@ -3,9 +3,9 @@ material = "stone"
 block.dig = { seconds = 1.0 }
 
 [block.look]
-pattern = "tiles"
 colors = ["terracotta", "terracotta_light", "terracotta_dark"]
 rounding = 0.08
+layers.tiles = { kind = "tiles", color = 2 }
 
 [block.slopes]
 # From the top straight down to the underside, in blocks.
