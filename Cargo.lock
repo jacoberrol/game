@@ -1168,6 +1168,7 @@ dependencies = [
  "bytemuck",
  "game-core",
  "glam",
+ "naga",
  "pollster",
  "serde",
  "toml",

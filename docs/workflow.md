@@ -40,6 +40,17 @@ description for the measurements in it, so it does not inherit the worker's assu
 5. After 3 failed rounds, the issue becomes `blocked` with a summary for Jake.
 6. When both checks are green, the pull request is squash-merged.
 
+## Windows
+
+The client is built and tested on Windows by a workflow of its own, `windows`, because it takes too long
+for pull requests. It runs every night if `main` has changed since its last good run, and by hand with
+`gh workflow run windows.yml`. The coordinator looks at the last runs when starting work, and makes
+an issue of a failure. The newest may still be running, and a night without a change has none:
+
+    gh run list --workflow windows.yml --branch main --limit 3
+
+Each run keeps the picture that it drew with DirectX 12: `gh run download <run> --name picture`.
+
 ## Keeping the code tight
 
 Every change adds a little, and nobody who works on one issue sees the whole. So the caretaker

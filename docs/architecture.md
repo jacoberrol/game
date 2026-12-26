@@ -685,6 +685,20 @@ and publishes nothing. It builds in a folder of its own, so the game can be play
   first time.
 - The program contains no paths of the computer that built it. The script checks that too.
 
+### On Windows
+
+There is no download for Windows yet. `.github/workflows/windows.yml` builds the client there and runs
+the tests of the client and all that is in it, also the part of the server that a solo game needs. The server as
+a program of its own is not tested on Windows. [How the agents work](workflow.md#windows) says when it runs.
+
+- The runner has no graphics card. Windows then draws with DirectX 12 on the processor, which shows
+  that the shaders compile and what the picture looks like, but nothing about speed or drivers.
+- `crates/client/tests/windows.rs` plays in a real window with the sound switched on, although there is
+  no sound device, and closes it.
+- On every system, a test in `crates/draw/src/render.rs` translates the shaders for DirectX 12. Only
+  Windows can compile the result.
+- `.gitattributes` keeps the ends of lines the same everywhere, because text files are built into the programs.
+
 ### Playing alone
 
 `cargo solo` starts the client with `--solo`. The client then runs the game server on a thread

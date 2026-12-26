@@ -1354,7 +1354,7 @@ mod tests {
 
     /// Run it with `cargo test -p game-draw -- --ignored the_graphics_device_has`.
     #[test]
-    #[ignore = "needs a graphics device"]
+    #[cfg_attr(not(windows), ignore = "needs a graphics device")]
     fn the_graphics_device_has_the_light_of_all_land_that_is_drawn() {
         const CUBE: u16 = 1;
         const LAMP: u16 = 5;
@@ -1440,7 +1440,7 @@ mod tests {
     #[test]
     fn shaders_are_valid() {
         for source in sources() {
-            let module = source.check().unwrap_or_else(|error| panic!("{error}"));
+            let (module, _) = source.check().unwrap_or_else(|error| panic!("{error}"));
             // The numbers in the shader must be at the same places as here.
             let size = |name| {
                 (module.types.iter())
@@ -1451,6 +1451,20 @@ mod tests {
             if source.text.contains("struct Figure") {
                 assert_eq!(size("Figure"), Some(size_of::<Placed>() as u32));
             }
+        }
+    }
+
+    /// `naga` knows WGSL that it cannot write in the language of DirectX 12. Only Windows can
+    /// compile the result.
+    #[test]
+    fn shaders_can_be_written_for_directx_12() {
+        for source in sources() {
+            let (module, info) = source.check().unwrap_or_else(|error| panic!("{error}"));
+            let mut text = String::new();
+            let (options, pipeline) = Default::default();
+            naga::back::hlsl::Writer::new(&mut text, &options, &pipeline)
+                .write(&module, &info, None)
+                .unwrap_or_else(|error| panic!("{}: {error}", source.name()));
         }
     }
 

@@ -1,0 +1,81 @@
+# Builds the client on Windows and tests it there. Pull requests do not wait for this.
+name: windows
+
+on:
+  schedule:
+    # At night in North America.
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+  # Before a release.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  changed:
+    name: anything new since the last good run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tested: ${{ steps.last.outputs.commit == github.sha }}
+    steps:
+      - id: last
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow windows.yml --branch "$GITHUB_REF_NAME" \
+            --status success --limit 1 --json headSha --jq '.[].headSha')
+          echo "The last good run was for ${commit:-no commit}"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+
+  windows:
+    needs: changed
+    if: needs.changed.outputs.tested != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # The runner has no graphics card, but Windows can draw with DirectX 12 without one.
+      WGPU_BACKEND: dx12
+      # What players have. It comes with Windows, and the newer compiler does not.
+      WGPU_DX12_COMPILER: fxc
+      CARGO_INCREMENTAL: 0
+      # All that a solo game needs. Naming the same packages each time shares the build.
+      PACKAGES: -p game-client -p game-draw -p game-core -p game-proto
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - run: rustup toolchain install
+      - id: build
+        run: cargo test --locked $PACKAGES --no-run
+      - run: cargo test --locked $PACKAGES --no-fail-fast
+      # Not the tests of the server as a program of its own, which nobody runs on Windows.
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --locked -p game-client -p game-server --lib --no-fail-fast
+      # Without a build, the picture would be an old one from the cache.
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: picture
+          path: target/tmp/picture.png
+      # Also after a failure, so that the next try is faster.
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
