@@ -1,7 +1,6 @@
 //! Choosing plots on the large map, to claim them and give them up, and the sign that tells whose
 //! land the player walked onto.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use egui::{
@@ -11,21 +10,12 @@ use game_core::PLOT_SIZE;
 use game_core::position::PlotPos;
 use glam::{IVec2, Vec3, Vec3Swizzles};
 
-use crate::hud::{paper, reason};
-use crate::map::{Map, Mark};
-use crate::notices::strength;
-use crate::overlay::{INK, PAPER};
-use crate::page::{MISSING, plain, press, strong, width, write};
-use crate::session::{Game, LandUse, plot_place};
-
-/// Whose land it is, for the player who looks at it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Land {
-    Own,
-    Other,
-    /// Of nobody.
-    Open,
-}
+use crate::game::notices::strength;
+use crate::game::session::{Game, Land, LandUse, plot_place};
+use crate::screens::hud::{paper, reason};
+use crate::screens::map::{Map, Mark};
+use crate::screens::overlay::{INK, PAPER};
+use crate::screens::page::{MISSING, plain, press, strong, width, write};
 
 impl Land {
     /// On the map and in its legend. Open land looks as it is.
@@ -37,9 +27,6 @@ impl Land {
         }
     }
 }
-
-/// Every plot that belongs to someone, counted in plots, with a number for each owner.
-pub type Owners = HashMap<IVec2, (u32, Land)>;
 
 /// Sizes in points.
 const LARGEST_MAP: f32 = 470.0;
@@ -354,9 +341,9 @@ pub mod tests {
     use egui::Shape;
 
     use super::*;
-    use crate::map::tests::{HERE, Sample, point};
-    use crate::menu::tests::Page;
-    use crate::page;
+    use crate::screens::map::tests::{HERE, Sample, point};
+    use crate::screens::menu::tests::Page;
+    use crate::screens::page;
 
     const YAW: f32 = 0.4;
 

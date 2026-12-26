@@ -5,11 +5,11 @@ use game_core::clock::Clock;
 use game_draw::{Camera, Figure, Gpu, Terrain};
 use glam::Vec3;
 
-use crate::hud::{self, Hud};
-use crate::land;
-use crate::map::Map;
-use crate::page::Page;
-use crate::session::Message;
+use crate::game::session::Message;
+use crate::screens::hud::{self, Hud};
+use crate::screens::land;
+use crate::screens::map::Map;
+use crate::screens::page::Page;
 
 /// How far away names can be read, in blocks.
 const NAME_DISTANCE: f32 = 32.0;
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn only_a_test_clock_is_shown() {
-        let settings = include_str!("../../../data/clock.toml");
+        let settings = include_str!("../../../../data/clock.toml");
         let settings = game_core::clock::Settings::parse(settings).unwrap();
         assert!(clock_lines(&settings.real_clock(1.8e9)).is_empty());
 

@@ -10,14 +10,14 @@ use game_draw::Material;
 use game_server::ClockOptions;
 
 use crate::DEFAULT_NAME;
-use crate::bar;
-use crate::hud::paper;
+use crate::address;
+use crate::game::bar;
+use crate::game::session::{Message, Session};
 use crate::login::{Login, Store};
-use crate::network;
-use crate::overlay::{INK, PAPER};
-use crate::page::{self, MISSING, PALE_INK, Style, plain, strong};
+use crate::screens::hud::paper;
+use crate::screens::overlay::{INK, PAPER};
+use crate::screens::page::{self, MISSING, PALE_INK, Style, plain, strong};
 use crate::screenshot::Start;
-use crate::session::{Message, Session};
 use crate::solo::Solo;
 
 /// Sizes in points.
@@ -213,7 +213,7 @@ impl StartPage {
             let line = "The person who runs the server knows it.".to_owned();
             return Err(("Write the address of a server", line));
         }
-        let url = network::complete_url(&self.address)
+        let url = address::complete_url(&self.address)
             .map_err(|reason| ("This address does not work", reason))?;
         let store = Store::new(&self.folder.join("logins"), &url);
         let known =
@@ -267,7 +267,7 @@ impl StartPage {
 
     /// The server at the address, in the same letters however it was typed.
     fn url(&self) -> Option<String> {
-        let url = network::complete_url(&self.address).ok()?;
+        let url = address::complete_url(&self.address).ok()?;
         Some(url.to_lowercase())
     }
 
@@ -286,7 +286,7 @@ impl StartPage {
     /// The name of the player's login at the address, if there is one that the server accepts.
     fn known_name(&mut self) -> Option<String> {
         if (self.known.as_ref()).is_none_or(|(address, _)| *address != self.address) {
-            let name = network::complete_url(&self.address).ok().and_then(|url| {
+            let name = address::complete_url(&self.address).ok().and_then(|url| {
                 let store = Store::new(&self.folder.join("logins"), &url);
                 Some(store.read().ok()??.0)
             });
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(later.join().await.ok().unwrap().name, "Ann");
 
         // A login that was lost on the server.
-        let url = network::complete_url(&address).unwrap();
+        let url = address::complete_url(&address).unwrap();
         let store = Store::new(&folder.path().join("logins"), &url);
         store.write("Ben", "LOST").unwrap();
         let mut lost = Player::new(&folder);
@@ -753,7 +753,7 @@ mod tests {
         let [known, new] = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0"));
         let (known, new) = (known.await.unwrap(), new.await.unwrap());
         let address = |listener: &TcpListener| listener.local_addr().unwrap().to_string();
-        let url = network::complete_url(&address(&known)).unwrap();
+        let url = address::complete_url(&address(&known)).unwrap();
         let store = Store::new(&folder.path().join("logins"), &url);
         store.write("Ann", "TOKEN").unwrap();
         let mut player = Player::new(&folder);
@@ -933,7 +933,7 @@ mod tests {
     async fn a_code_is_not_used_if_the_login_cannot_be_kept() {
         let folder = TempDir::new().unwrap();
         let logins = folder.path().join("logins");
-        let url = network::complete_url("127.0.0.1:1").unwrap();
+        let url = address::complete_url("127.0.0.1:1").unwrap();
         Store::new(&logins, &url).write("Ann", "TOKEN").unwrap();
         let file = fs::read_dir(&logins)
             .unwrap()

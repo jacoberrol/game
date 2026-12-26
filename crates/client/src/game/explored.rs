@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use game_core::WORLD_SIZE;
 use glam::{IVec2, Vec2};
 
-use crate::bar;
+use crate::game::bar;
 
 /// Land is explored in squares of so many blocks.
 pub const CELL: i32 = 4;

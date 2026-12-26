@@ -12,17 +12,17 @@ use egui::{
 use game_core::catalog::Item;
 use game_core::inventory::Inventory;
 
-use crate::bar::Bar;
-use crate::hud::{CHOSEN, WORN, bold_width, paper};
-use crate::icons::Icons;
-use crate::inventory::{self, InventoryPage};
-use crate::land::{self, LandPage};
-use crate::map::Map;
-use crate::menu::{self, Menu};
-use crate::overlay::{INK, PAPER};
-use crate::session::{Game, Hands, StorageUse};
-use crate::storage::{self, StoragePage};
-use crate::window::Controls;
+use crate::control::Controls;
+use crate::game::bar::Bar;
+use crate::game::session::{Game, Hands, StorageUse};
+use crate::screens::hud::{CHOSEN, WORN, bold_width, paper};
+use crate::screens::icons::Icons;
+use crate::screens::inventory::{self, InventoryPage};
+use crate::screens::land::{self, LandPage};
+use crate::screens::map::Map;
+use crate::screens::menu::{self, Menu};
+use crate::screens::overlay::{INK, PAPER};
+use crate::screens::storage::{self, StoragePage};
 
 /// For text that matters less.
 pub const PALE_INK: Color32 = Color32::from_rgb(118, 97, 98);

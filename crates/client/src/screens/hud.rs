@@ -12,11 +12,11 @@ use game_core::catalog::{Catalog, Item};
 use game_core::inventory::Inventory;
 use game_proto::Refusal;
 
-use crate::bar::Bar;
-use crate::icons::Icons;
-use crate::notices::{Notice, Notices};
-use crate::overlay::{INK, PAPER};
-use crate::page::amount;
+use crate::game::bar::Bar;
+use crate::game::notices::{Notice, Notices};
+use crate::screens::icons::Icons;
+use crate::screens::overlay::{INK, PAPER};
+use crate::screens::page::amount;
 
 /// Paper in the shade, for places of the bar that are not chosen.
 pub const WORN: Color32 = Color32::from_rgb(236, 219, 188);
@@ -412,7 +412,7 @@ pub fn paper(painter: &Painter, rect: Rect, radius: f32, fill: Color32, line: f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bar::PLACES;
+    use crate::game::bar::PLACES;
 
     #[test]
     fn messages_wrap_where_the_window_is_too_narrow() {
