@@ -39,6 +39,8 @@ cp "$program" "$new/$name/$name.exe"
 sed '/^## Open it on a Mac/,/^## Open it on Windows/{ /^## Open it on Windows/!d; }; /^## If something/,$d; s/^##* *//; s/$/\r/' \
   docs/play.md >"$new/$name/Read me first.txt"
 
+sed 's/$/\r/' docs/licenses/dxc.txt >"$new/$name/Licenses.txt"
+
 zip=$build/$name.zip
 rm -f "$zip"
 # The one of Windows knows zip files.

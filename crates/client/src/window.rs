@@ -31,7 +31,7 @@ use crate::page::{self, Change, Page, PageKeys};
 use crate::session::{Game, Hands, Session, StorageUse};
 use crate::solo::Solo;
 use crate::sound::Sound;
-use crate::start_page::StartPage;
+use crate::start_page::{Joined, StartPage};
 use crate::start_window::StartWindow;
 use crate::time_skip::TimeSkip;
 
@@ -41,6 +41,17 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Bytes of new terrain to accept in one frame. More could make the frame late.
 pub const UPLOAD_LIMIT: u64 = 512 * 1024;
+
+/// The size of the window if the screen has enough room, in points.
+const SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
+
+/// Points that the taskbar or the menu bar and the title of the window can take from the height.
+const BARS: f64 = 100.0;
+
+/// If the window would not fit next to the bars of this screen.
+fn is_small(screen: LogicalSize<f64>) -> bool {
+    screen.width < SIZE.width || screen.height < SIZE.height + BARS
+}
 
 /// What the window shows first.
 pub enum First {
@@ -87,9 +98,13 @@ impl App {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop, first: First) -> Result<(), Box<dyn Error>> {
+        let screen =
+            (event_loop.primary_monitor()).or_else(|| event_loop.available_monitors().next());
+        let is_small = screen.is_some_and(|it| is_small(it.size().to_logical(it.scale_factor())));
         let attributes = Window::default_attributes()
             .with_title("Game")
-            .with_inner_size(LogicalSize::new(1280, 720));
+            .with_inner_size(SIZE)
+            .with_maximized(is_small);
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -115,12 +130,33 @@ impl App {
         if let Some(joined) = self.start.as_mut().and_then(StartWindow::advance)
             && let Some(StartWindow { canvas, scene, .. }) = self.start.take()
         {
-            let bar = bar::path(&joined.world, &joined.name);
-            self.solo = joined.solo;
+            let (session, materials, bar) = self.enter(joined);
             let solo = self.solo.is_some();
-            let mut game = GameWindow::new(canvas, scene, joined.session, solo, bar);
-            game.start_world(&joined.materials);
+            let mut game = GameWindow::new(canvas, scene, session, solo, bar);
+            game.start_world(&materials);
             self.game = Some(game);
+        }
+    }
+
+    /// Keeps the player's own world, if it is one, until the window closes. Returns the rest: the
+    /// game, the colors of its blocks and the file that keeps the bar.
+    fn enter(&mut self, joined: Joined) -> (Session, Vec<Material>, Option<PathBuf>) {
+        self.solo = joined.solo;
+        let bar = bar::path(&joined.world, &joined.name);
+        (joined.session, joined.materials, bar)
+    }
+
+    /// Saves the player's own world.
+    fn close_world(&mut self) {
+        if let Some(Err(error)) = self.solo.take().map(Solo::stop) {
+            if cfg!(target_os = "macos") {
+                eprintln!("{error}");
+            } else {
+                self.result = Err(match &self.result {
+                    Ok(()) => error,
+                    Err(first) => format!("{first}\n\n{error}").into(),
+                });
+            }
         }
     }
 }
@@ -137,16 +173,7 @@ impl ApplicationHandler for App {
     /// Runs however the game is closed. After Command-Q on a Mac, it is the last thing that runs,
     /// because `run_app` does not return.
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(Err(error)) = self.solo.take().map(Solo::stop) {
-            if cfg!(target_os = "macos") {
-                eprintln!("{error}");
-            } else {
-                self.result = Err(match &self.result {
-                    Ok(()) => error,
-                    Err(first) => format!("{first}\n\n{error}").into(),
-                });
-            }
-        }
+        self.close_world();
     }
 
     /// Runs after all waiting events. Ticks are due even while the window is hidden.
@@ -755,9 +782,57 @@ mod tests {
     use game_core::catalog::{Catalog, ITEMS};
     use game_core::inventory::Inventory;
     use game_proto::Craft;
+    use game_server::{ClockOptions, WorldFile};
 
     use super::*;
+    use crate::login::Login;
     use crate::menu::Menu;
+
+    #[tokio::test]
+    async fn the_own_world_runs_until_the_window_closes_and_is_then_saved() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let file = folder.path().join("world.db");
+        let solo = Solo::start(Some(&file), None, ClockOptions::default(), true).unwrap();
+        let name = "Ann".to_owned();
+        let session = Session::new(solo.url.clone(), name.clone(), Login::None, true).unwrap();
+        let mut app = App {
+            instance: wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()),
+            first: None,
+            solo: None,
+            start: None,
+            game: None,
+            result: Ok(()),
+        };
+
+        let _game = app.enter(Joined {
+            session,
+            materials: Vec::new(),
+            world: "a world".to_owned(),
+            name,
+            solo: Some(solo),
+        });
+        assert!(app.solo.is_some());
+        assert!(WorldFile::open(&file, None).is_err(), "it is in use");
+
+        app.close_world();
+        assert!(app.result.is_ok());
+        WorldFile::open(&file, None).unwrap();
+    }
+
+    #[test]
+    fn a_window_that_does_not_fit_the_screen_fills_it() {
+        for (width, height, small) in [
+            (1024.0, 768.0, true),
+            (1366.0, 768.0, true),
+            // 1920 x 1080 pixels at 150% and at 125%.
+            (1280.0, 720.0, true),
+            (1536.0, 864.0, false),
+            (1440.0, 900.0, false),
+        ] {
+            let screen = LogicalSize::new(width, height);
+            assert_eq!(is_small(screen), small, "{screen:?}");
+        }
+    }
 
     #[test]
     fn keys_move_only_while_the_mouse_is_captured() {

@@ -90,12 +90,12 @@ impl Code {
 }
 
 /// A server that has not answered yet.
-struct Joining {
-    session: Session,
+pub struct Joining {
+    pub session: Session,
     url: String,
     name: String,
     /// The world, if the player plays alone.
-    solo: Option<Solo>,
+    pub solo: Option<Solo>,
 }
 
 /// A game that the player got into.
@@ -243,7 +243,7 @@ impl StartPage {
     }
 
     /// Opens the player's own world, with every item.
-    fn play_alone(&self) -> Result<Joining, Box<dyn Error>> {
+    pub fn play_alone(&self) -> Result<Joining, Box<dyn Error>> {
         fs::create_dir_all(&self.folder)?;
         let world = self.folder.join(WORLD);
         let solo = Solo::start(Some(&world), None, ClockOptions::default(), true)?;

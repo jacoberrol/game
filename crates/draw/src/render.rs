@@ -49,18 +49,36 @@ const OUTLINE_REACH: f32 = 0.5;
 /// The part of the view distance from where outlines cannot be seen. Also for the shaders.
 const OUTLINE_END: f32 = 0.95;
 
-/// Starts the graphics. On Windows, it uses DirectX 12, which is what the tests there use, unless
-/// `WGPU_BACKEND` chooses something else or no graphics card supports it.
+/// Starts the graphics. On Windows, it uses DirectX 12, which is what the tests there use, unless no
+/// graphics card supports it. The shader compiler DXC is part of the program. FXC, which is part of
+/// Windows, can take more than a minute, but also works with old drivers. `WGPU_BACKEND` and
+/// `WGPU_DX12_COMPILER` choose something else.
 pub fn instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
-    if cfg!(windows) && wgpu::Backends::from_env().is_none() {
-        let mut only = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        only.backends = wgpu::Backends::DX12;
-        let instance = wgpu::Instance::new(only);
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
-        // Windows itself always has one that draws on the processor.
+    let all = descriptor.backends;
+    let compilers = [
+        wgpu::Dx12Compiler::default().with_env(),
+        wgpu::Dx12Compiler::Fxc,
+    ];
+    let mut tries = Vec::new();
+    if cfg!(windows) {
+        for (backends, needs_card) in [(all & wgpu::Backends::DX12, true), (all, false)] {
+            tries.extend(compilers.clone().map(|it| (backends, needs_card, it)));
+        }
+    }
+    for (backends, needs_card, compiler) in tries {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = backends;
+        descriptor.backend_options.dx12.shader_compiler = compiler;
+        let instance = wgpu::Instance::new(descriptor);
+        // It has none if the compiler cannot start, or if it does not fit the driver. Windows
+        // itself has one that draws on the processor.
+        let adapters = pollster::block_on(instance.enumerate_adapters(backends));
         let is_card =
             |adapter: &wgpu::Adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu;
-        if adapters.iter().any(is_card) {
+        if adapters
+            .iter()
+            .any(|adapter| !needs_card || is_card(adapter))
+        {
             return instance;
         }
     }

@@ -40,12 +40,13 @@ first. Only go on if you got the file from someone you trust.
 
 After the first time, Windows should not ask again. It can ask once more for each new version.
 
-At each start, the window stays empty while the game prepares its graphics. This can take a minute or longer,
-and Windows may say that the game is not responding. Wait, and do not close it.
+At each start, the window stays empty for a few seconds while the game prepares its graphics. If it takes a
+minute or longer, wait. A new driver for the graphics card can help.
 
 On some computers with Windows 11, a message says that Smart App Control blocked the game, and there is no
 button to run it anyway. Smart App Control can only be switched off for all programs, which makes the
-computer less safe. Ask the person whose computer it is before you change that.
+computer less safe. If Windows has its latest updates, the app Windows Security can switch it on again. Ask
+the person whose computer it is before you change that.
 
 Windows does not need to let the game through its firewall. If another program for security asks, allow
 the game to connect to the internet.
