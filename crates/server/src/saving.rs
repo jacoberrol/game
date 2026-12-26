@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -279,6 +280,26 @@ impl Writer {
     }
 }
 
+/// The source is only the reason, without the path.
+#[derive(Debug)]
+struct OpenError {
+    path: PathBuf,
+    reason: Error,
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let path = self.path.display();
+        write!(f, "cannot open the world {path}: {}", self.reason)
+    }
+}
+
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.reason)
+    }
+}
+
 /// Without a number, an item would be lost.
 fn check_added(rows: usize) -> rusqlite::Result<()> {
     if rows == 1 {
@@ -290,7 +311,7 @@ fn check_added(rows: usize) -> rusqlite::Result<()> {
 
 impl WorldFile {
     /// Opens the world at `path`, or creates it with `seed`. It is an error if an existing world
-    /// has another seed.
+    /// has another seed. The source of an error is the reason without the path.
     pub fn open(path: &Path, seed: Option<u64>) -> Result<Self, Error> {
         Self::open_with_items(path, seed, built_in_items()?)
     }
@@ -302,8 +323,10 @@ impl WorldFile {
         seed: Option<u64>,
         items: ItemFiles,
     ) -> Result<Self, Error> {
-        Self::open_with(path, seed, items, MIGRATIONS)
-            .map_err(|error| format!("cannot open the world {}: {error}", path.display()).into())
+        Self::open_with(path, seed, items, MIGRATIONS).map_err(|reason| {
+            let path = path.to_owned();
+            OpenError { path, reason }.into()
+        })
     }
 
     fn open_with(
@@ -407,7 +430,9 @@ fn lock(path: &Path) -> Result<File, Error> {
     let file = (options.read(true).append(true).create(true)).open(with_suffix(path, ".lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err("another server or solo game is using it".into()),
+        Err(TryLockError::WouldBlock) => {
+            Err("it is open already, in another game or server. Close that first".into())
+        }
         Err(TryLockError::Error(error)) => Err(error.into()),
     }
 }
@@ -698,7 +723,9 @@ impl Saver {
             .recv()
             .expect("the thread that saves is running");
         result.map_err(|error| {
-            let path = self.path.display();
+            let path = self.path.display().to_string();
+            // Windows puts this before a path that was made canonical.
+            let path = path.trim_start_matches(r"\\?\");
             format!("the last changes to the world {path} are NOT SAVED: {error}").into()
         })
     }
@@ -1183,10 +1210,7 @@ mod tests {
             .join(folder.path().file_name().unwrap());
 
         let error = error(WorldFile::open(&other_path.join("world.db"), None));
-        assert!(
-            error.contains("another server or solo game is using it"),
-            "{error}"
-        );
+        assert!(error.contains("it is open already"), "{error}");
 
         drop(world);
         WorldFile::open(&path, None).unwrap();

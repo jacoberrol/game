@@ -660,10 +660,12 @@ cargo play --server <url>                          # join from then on
 
 `cargo play` starts the client with `--server`, by default the one on this computer. Without `--server`
 or `--solo`, as when a friend opens the app, the window first shows a page for the address, the name and
-the invite code.
+the invite code. It also has a button to [play alone](#playing-alone).
 
 - `start_page.rs` has the page and joins. `start_window.rs` shows it over land that `backdrop.rs` makes
   without a server. Once a server lets the player in, its window and session go on as the game.
+- Play alone opens one world with every item, `game-client/world.db` in the folder where the system keeps
+  the data of programs, and joins it like a server. If it does not open, the page says why and where it is.
 - An address needs no scheme: `play.example.com` becomes `wss://play.example.com/play`, and `192.168.1.5`
   becomes `ws://192.168.1.5:7000/play`. The rules for encryption are the same as for `--server`.
 - Whatever goes wrong before the first welcome comes back to the page, and the client stops trying. The
@@ -689,10 +691,23 @@ and publishes nothing. It builds in a folder of its own, so the game can be play
 
 ### On Windows
 
-There is no download for Windows yet. `.github/workflows/windows.yml` builds the client there and runs
-the tests of the client and all that is in it, also the part of the server that a solo game needs. The server as
-a program of its own is not tested on Windows. [How the agents work](workflow.md#windows) says when it runs.
+`.github/workflows/windows.yml` builds the client there and runs the tests of the client and all that is
+in it, also the part of the server that a solo game needs. The server as a program of its own is not tested
+on Windows. [How the agents work](workflow.md#windows) says when it runs.
 
+- `tools/windows-app.sh` makes `target/windows-app/Game.zip` in the workflow, with one program and the first
+  part of [the guide for players](play.md). The C library is inside the program, so players install nothing.
+  The script checks that, and that there are no paths of the computer that built it. The workflow then tests
+  the unpacked program, and keeps the zip file for each run.
+- The client draws the icon, like on a Mac. The script gives it to the linker.
+- A double click opens no terminal. `tell.rs` prints errors if somebody can read them, and otherwise shows
+  them in a window. The same goes for the answers to `--help` and `--version`. In a terminal, a program without
+  one of its own may not be able to print, but it can always print to a pipe or a file.
+- The client draws with DirectX 12 if a graphics card supports it, and otherwise with what `wgpu` finds.
+  `WGPU_BACKEND`, such as `vulkan`, chooses something else.
+- The start is slow, because the compiler that comes with Windows (FXC) compiles the shaders each time.
+  On the runner, that takes about a minute in a release build, nearly all of it for the two fragment
+  shaders of blocks. Debug builds do not optimize the shaders, which is faster.
 - The runner has no graphics card. Windows then draws with DirectX 12 on the processor, which shows
   that the shaders compile and what the picture looks like, but nothing about speed or drivers.
 - `crates/client/tests/windows.rs` plays in a real window with the sound switched on, although there is

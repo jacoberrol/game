@@ -1,16 +1,22 @@
 //! Runs the client program.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 
+/// The one that was just built, unless the variable names another, such as that of a zip file.
+fn program() -> OsString {
+    std::env::var_os("GAME_PROGRAM").unwrap_or(env!("CARGO_BIN_EXE_game-client").into())
+}
+
 #[test]
 fn screenshot_fails_without_a_graphics_device() {
     let path = std::env::temp_dir().join(format!("game-screenshot-{}.png", std::process::id()));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_game-client"))
+    let output = Command::new(program())
         .arg("--screenshot")
         .arg(&path)
         // Another system has this one, so no device is found even on a machine that has one.
@@ -31,7 +37,7 @@ fn a_picture_has_sky_land_outlines_and_the_bar() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("picture.png");
     // One from an earlier run must not be taken for this one.
     let _ = fs::remove_file(&path);
-    let output = Command::new(env!("CARGO_BIN_EXE_game-client"))
+    let output = Command::new(program())
         .args(["--building", "0.5", "--screenshot"])
         .arg(&path)
         .output()
@@ -82,10 +88,7 @@ fn people_need_a_solo_game_and_a_number_up_to_20() {
         (&["--solo", "--people", "0"], "1..=20"),
         (&["--solo", "--people", "21"], "1..=20"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_game-client"))
-            .args(options)
-            .output()
-            .unwrap();
+        let output = Command::new(program()).args(options).output().unwrap();
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{output:?}");

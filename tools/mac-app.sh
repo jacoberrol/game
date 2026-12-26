@@ -63,7 +63,7 @@ plutil -lint -s "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 
 # The first part of the guide, without the marks for headings.
-sed -n '/^## If something/q; s/^#* *//; p' docs/play.md >"$new/$name/Read me first.txt"
+sed '/^## Open it on Windows/,/^## Play alone/{ /^## Play alone/!d; }; /^## If something/,$d; s/^##* *//' docs/play.md >"$new/$name/Read me first.txt"
 
 zip=$build/$name.zip
 rm -f "$zip"

@@ -1,4 +1,5 @@
-# Builds the client on Windows and tests it there. Pull requests do not wait for this.
+# Builds the client on Windows, tests it there, and keeps a zip file for players. Pull requests do
+# not wait for this.
 name: windows
 
 on:
@@ -59,17 +60,35 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
       - run: rustup toolchain install
       - id: build
-        run: cargo test --locked $PACKAGES --no-run
+        run: |
+          # The cache can have old pictures.
+          rm -f target/tmp/*.png
+          cargo test --locked $PACKAGES --no-run
       - run: cargo test --locked $PACKAGES --no-fail-fast
       # Not the tests of the server as a program of its own, which nobody runs on Windows.
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --locked -p game-client -p game-server --lib --no-fail-fast
+      # For players. Some tests again, with the program from the zip file and as players start it,
+      # so that it chooses DirectX 12 by itself.
+      - id: zip
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          zip=$(tools/windows-app.sh)
+          powershell -Command "Expand-Archive '$zip' '$RUNNER_TEMP/unzipped'"
+          export GAME_PROGRAM="$(cygpath -w "$RUNNER_TEMP/unzipped/Game/Game.exe")"
+          env -u WGPU_BACKEND -u WGPU_DX12_COMPILER \
+            cargo test --locked $PACKAGES --test windows --test screenshot --no-fail-fast
+      - if: ${{ !cancelled() && steps.zip.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/windows-app/Game.zip
+          archive: false
       # Without a build, the picture would be an old one from the cache.
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: picture
-          path: target/tmp/picture.png
+          path: target/tmp/*.png
       # Also after a failure, so that the next try is faster.
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

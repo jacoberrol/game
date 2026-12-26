@@ -30,6 +30,10 @@ tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-nativ
 wgpu.workspace = true
 winit = "0.30.13"
 
+[target.'cfg(windows)'.dependencies]
+# Shows errors in a window.
+rfd = { version = "0.18.0", default-features = false }
+
 [dev-dependencies]
 # Add no TLS feature here, not even through another crate. Cargo would enable it in the client
 # under test too, and hide a feature missing above.

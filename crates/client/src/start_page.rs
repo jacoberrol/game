@@ -1,12 +1,15 @@
-//! The page to choose a server, for players who start the game without a terminal.
+//! The page to choose a server or to play alone, for players who start the game without a terminal.
 
+use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
-use egui::{Align2, Color32, Id, Key, Rect, Ui, Vec2, pos2, text_edit, vec2};
+use egui::{Align2, Color32, Id, Key, Rect, Stroke, Ui, Vec2, pos2, text_edit, vec2};
 use game_core::name;
 use game_draw::Material;
+use game_server::ClockOptions;
 
+use crate::DEFAULT_NAME;
 use crate::bar;
 use crate::hud::paper;
 use crate::login::{Login, Store};
@@ -15,6 +18,7 @@ use crate::overlay::{INK, PAPER};
 use crate::page::{self, MISSING, PALE_INK, Style, plain, strong};
 use crate::screenshot::Start;
 use crate::session::{Message, Session};
+use crate::solo::Solo;
 
 /// Sizes in points.
 const WIDTH: f32 = 440.0;
@@ -24,16 +28,20 @@ const LABEL: f32 = 24.0;
 const FIELD: f32 = 40.0;
 const GAP: f32 = 14.0;
 const BUTTON: f32 = 48.0;
+/// Between the button to join and the one to play alone.
+const OR: f32 = 36.0;
 
 /// Behind a problem, and in a field to write into.
 const WARNING: Color32 = Color32::from_rgb(248, 216, 192);
 const OPEN: Color32 = Color32::from_rgb(255, 250, 238);
 
 /// The smallest window that has room for the page.
-pub const ROOM: Vec2 = vec2(WIDTH + 40.0, 560.0);
+pub const ROOM: Vec2 = vec2(WIDTH + 40.0, 640.0);
 
 /// The file with the server of the last time.
 const LAST_SERVER: &str = "last_server.txt";
+/// The file with the world for playing alone.
+const WORLD: &str = "world.db";
 
 /// What is typed on the page. It has no `Debug`, because the code is secret.
 pub struct StartPage {
@@ -50,10 +58,16 @@ pub struct StartPage {
     problem: Option<Message>,
     /// While the client waits for the server.
     joining: Option<Joining>,
-    /// The player wants to join.
-    pressed: bool,
+    /// What the player wants to do.
+    choice: Option<Choice>,
     /// The keys are for the first field once it is drawn.
     first_field: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Join,
+    PlayAlone,
 }
 
 /// An invite code and the server that it was typed for. It goes to no other.
@@ -80,6 +94,8 @@ struct Joining {
     session: Session,
     url: String,
     name: String,
+    /// The world, if the player plays alone.
+    solo: Option<Solo>,
 }
 
 /// A game that the player got into.
@@ -87,8 +103,11 @@ pub struct Joined {
     pub session: Session,
     /// The colors of its blocks.
     pub materials: Vec<Material>,
-    pub url: String,
+    /// A text that names the world.
+    pub world: String,
     pub name: String,
+    /// The world, if the player plays alone.
+    pub solo: Option<Solo>,
 }
 
 impl StartPage {
@@ -107,7 +126,7 @@ impl StartPage {
             refused: None,
             problem: None,
             joining: None,
-            pressed: false,
+            choice: None,
         }
     }
 
@@ -132,30 +151,42 @@ impl StartPage {
         page
     }
 
-    /// Joins a server when the player wants to, and returns the game once there is one.
+    /// Does what the player chose, and returns the game once there is one.
     pub fn advance(&mut self) -> Option<Joined> {
-        if std::mem::take(&mut self.pressed) && self.joining.is_none() {
-            let code = self.take_code();
-            match self.join(code) {
-                Ok(joining) => (self.problem, self.joining) = (None, Some(joining)),
-                Err((title, line)) => {
-                    let (title, lines) = (title.to_owned(), vec![line]);
-                    self.problem = Some(Message { title, lines });
-                }
+        let choice = self.choice.take().filter(|_| self.joining.is_none());
+        let started = choice.map(|choice| match choice {
+            Choice::Join => {
+                let code = self.take_code();
+                self.join(code).map_err(|(title, line)| Message {
+                    title: title.to_owned(),
+                    lines: vec![line],
+                })
             }
+            Choice::PlayAlone => self.play_alone().map_err(|error| Message {
+                title: "Your world cannot be opened".to_owned(),
+                lines: self.explain(&*error),
+            }),
+        });
+        match started {
+            Some(Ok(joining)) => (self.problem, self.joining) = (None, Some(joining)),
+            Some(Err(problem)) => self.problem = Some(problem),
+            None => {}
         }
         let mut joining = self.joining.take()?;
         if let Some(materials) = joining.session.receive() {
-            let Joining { session, url, name } = joining;
+            let (solo, name) = (joining.solo, joining.name);
             let text = format!("{}\n{name}\n", self.address.trim());
-            if let Err(error) = bar::write(&self.folder.join(LAST_SERVER), &text) {
+            if solo.is_none()
+                && let Err(error) = bar::write(&self.folder.join(LAST_SERVER), &text)
+            {
                 eprintln!("cannot remember the server: {error}");
             }
             return Some(Joined {
-                session,
+                session: joining.session,
                 materials,
-                url,
+                world: solo.as_ref().map_or(joining.url, |_| "alone".to_owned()),
                 name,
+                solo,
             });
         }
         if let Some((problem, needs_other)) = joining.session.problem() {
@@ -203,7 +234,35 @@ impl StartPage {
         let mut session = Session::new(url.clone(), name.clone(), login, false)
             .map_err(|error| ("The game cannot connect", error.to_string()))?;
         session.names_options = false;
-        Ok(Joining { session, url, name })
+        Ok(Joining {
+            session,
+            url,
+            name,
+            solo: None,
+        })
+    }
+
+    /// Opens the player's own world, with every item.
+    fn play_alone(&self) -> Result<Joining, Box<dyn Error>> {
+        fs::create_dir_all(&self.folder)?;
+        let world = self.folder.join(WORLD);
+        let solo = Solo::start(Some(&world), None, ClockOptions::default(), true)?;
+        let (url, name) = (solo.url.clone(), DEFAULT_NAME.to_owned());
+        let mut session = Session::new(url.clone(), name.clone(), Login::None, true)?;
+        session.names_options = false;
+        Ok(Joining {
+            session,
+            url,
+            name,
+            solo: Some(solo),
+        })
+    }
+
+    /// Why the player's own world does not open, and where it is.
+    fn explain(&self, error: &dyn Error) -> Vec<String> {
+        let reason = error.source().unwrap_or(error);
+        let place = format!("Its file is {}", self.folder.join(WORLD).display());
+        vec![reason.to_string(), place]
     }
 
     /// The server at the address, in the same letters however it was typed.
@@ -265,7 +324,8 @@ impl StartPage {
             texts.iter().map(|text| text.size().y + 3.0).sum::<f32>() + 15.0 + GAP
         });
         let fields = if needs_code { 3.0 } else { 2.0 };
-        let height = TITLE + problem_height + fields * (LABEL + FIELD + GAP) + 6.0 + BUTTON;
+        let height =
+            TITLE + problem_height + fields * (LABEL + FIELD + GAP) + 6.0 + BUTTON + OR + BUTTON;
         let size = vec2(width, height + 2.0 * MARGIN.y);
         let sheet = Align2::CENTER_CENTER.align_size_within_rect(size, screen);
         let inner = page::draw_sheet(ui, sheet, MARGIN);
@@ -325,30 +385,51 @@ impl StartPage {
 
         let button = Rect::from_min_size(pos2(inner.left(), top + 6.0), vec2(room, BUTTON));
         let text = if is_joining { "Connecting ..." } else { "Join" };
-        let (button, clicked) = if is_joining {
-            paper(ui.painter(), button, 11.0, PAPER, 1.6, 5);
-            (button, false)
-        } else {
-            page::press(ui, button, Id::unique("join"), 5, true)
-        };
-        let style = strong(19.0);
-        let left = button.center().x - page::width(ui.painter(), text, style) / 2.0;
-        page::write(
-            ui.painter(),
-            pos2(left, button.center().y),
-            text,
-            style,
-            room,
-        );
-        self.pressed |= clicked || ui.input(|input| input.key_pressed(Key::Enter));
+        if draw_button(ui, button, text, !is_joining, true)
+            || ui.input(|input| input.key_pressed(Key::Enter))
+        {
+            self.choice = Some(Choice::Join);
+        }
+
+        let middle = pos2(inner.center().x, button.bottom() + OR / 2.0 + 1.0);
+        let style = plain(15.0).colored(PALE_INK);
+        let half = page::width(ui.painter(), "or", style) / 2.0;
+        page::write(ui.painter(), middle - vec2(half, 0.0), "or", style, room);
+        let line = Stroke::new(1.0, PALE_INK.gamma_multiply(0.5));
+        for side in [
+            inner.left()..=middle.x - half - 12.0,
+            middle.x + half + 12.0..=inner.right(),
+        ] {
+            ui.painter().hline(side, middle.y, line);
+        }
+        let button = button.translate(vec2(0.0, BUTTON + OR));
+        if draw_button(ui, button, "Play alone", !is_joining, false) {
+            self.choice = Some(Choice::PlayAlone);
+        }
     }
 }
 
 /// Texts for the terminal often start with a small letter.
-fn sentence(text: &str) -> String {
+pub fn sentence(text: &str) -> String {
     let mut letters = text.chars();
     let first = letters.next().into_iter().flat_map(char::to_uppercase);
     first.chain(letters).collect()
+}
+
+/// Draws a button, and returns whether it was clicked.
+fn draw_button(ui: &mut Ui, area: Rect, text: &str, is_open: bool, is_main: bool) -> bool {
+    let (area, clicked) = if is_open {
+        page::press(ui, area, Id::unique(text), 5, is_main)
+    } else {
+        paper(ui.painter(), area, 11.0, PAPER, 1.6, 5);
+        (area, false)
+    };
+    let color = if is_open || is_main { INK } else { PALE_INK };
+    let style = strong(19.0).colored(color);
+    let half = page::width(ui.painter(), text, style) / 2.0;
+    let at = area.center() - vec2(half, 0.0);
+    page::write(ui.painter(), at, text, style, area.width());
+    clicked
 }
 
 /// Draws a field to write into, or only its text if it is not open. Returns whether that changed.
@@ -474,6 +555,25 @@ mod tests {
         /// Waits for the game, or returns what the page says instead.
         async fn join(&mut self) -> Result<Joined, String> {
             self.press(Key::Enter, Modifiers::NONE);
+            self.wait().await
+        }
+
+        async fn play_alone(&mut self) -> Result<Joined, String> {
+            // Until then, egui still answers with the places of the picture before.
+            self.draw(Vec::new());
+            let button = self.context.read_response(Id::unique("Play alone"));
+            let pos = button.unwrap().rect.center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.draw(vec![Event::PointerMoved(pos), button(true), button(false)]);
+            self.wait().await
+        }
+
+        async fn wait(&mut self) -> Result<Joined, String> {
             for _ in 0..1000 {
                 if let Some(joined) = self.page.advance() {
                     return Ok(joined);
@@ -551,6 +651,50 @@ mod tests {
         lost.paste("Invite code", &second);
         assert_eq!(lost.join().await.ok().unwrap().name, "Cid");
         assert_eq!(store.read().unwrap().unwrap().0, "Cid");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playing_alone_is_one_click_and_keeps_the_world() {
+        let folder = TempDir::new().unwrap();
+        // The first start of the game makes it.
+        let mut player = Player::new(&folder);
+        player.page.folder = folder.path().join("game-client");
+        player.paste("Address", "play.example.com");
+        let alone = player.play_alone().await.ok().unwrap();
+        assert!(alone.solo.is_some());
+        assert!(!player.page.folder.join(LAST_SERVER).exists());
+
+        // Another window of the game.
+        let mut second = Player::new(&folder);
+        second.page.folder = player.page.folder.clone();
+        let refused = second.play_alone().await.err().unwrap();
+        assert!(refused.contains("It is open already"), "{refused}");
+        assert!(refused.contains("Play alone"), "{refused}");
+
+        alone.solo.unwrap().stop().unwrap();
+        second.play_alone().await.ok().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_world_that_does_not_open_is_left_as_it_is() {
+        let folder = TempDir::new().unwrap();
+        let world = folder.path().join(WORLD);
+        drop(WorldFile::open(&world, None).unwrap());
+        let file = rusqlite::Connection::open(&world).unwrap();
+        file.pragma_update(None, "user_version", 1000).unwrap();
+        drop(file);
+        let newer = fs::read(&world).unwrap();
+        for (content, reason) in [
+            (newer, "A newer version of the game saved it"),
+            (b"no world at all".repeat(100), "File is not a database"),
+        ] {
+            fs::write(&world, &content).unwrap();
+            let refused = Player::new(&folder).play_alone().await.err().unwrap();
+            assert!(refused.contains("Your world cannot be opened"));
+            assert!(refused.contains(reason), "{refused}");
+            assert!(refused.contains("Its file is"), "{refused}");
+            assert!(fs::read(&world).unwrap() == content);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

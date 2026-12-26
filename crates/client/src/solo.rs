@@ -34,7 +34,7 @@ impl Solo {
         built_in_items()?;
         let world = world.map(|path| WorldFile::open(path, seed)).transpose();
         let mut config = Config {
-            world: world.map_err(|error| error.to_string())?,
+            world: world.map_err(|error| -> Box<dyn Error> { error })?,
             clock,
             solo: true,
             everything,
@@ -60,7 +60,7 @@ impl Solo {
         // `data/` is invalid, its thread prints the reason and drops the sender.
         steps
             .recv()
-            .map_err(|_| "cannot start the world; the reason is above")?;
+            .map_err(|_| "the world cannot start, because of a mistake in the game")?;
         Ok(Self {
             url: format!("ws://{address}/play"),
             stop,
@@ -73,7 +73,11 @@ impl Solo {
         // Fails if it has already stopped, and then its thread knows why.
         let _ = self.stop.send(());
         (self.server.join()).unwrap_or_else(|_| {
-            Err("the world stopped before it was closed; the reason is above".into())
+            Err(
+                "The world stopped before it was closed, because of a mistake in the game. \
+                 What you did last may be missing"
+                    .into(),
+            )
         })
     }
 }

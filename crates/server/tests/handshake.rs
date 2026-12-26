@@ -292,10 +292,7 @@ fn a_world_that_cannot_be_used_is_refused_before_listening() {
     let server = ServerProcess::open(&world);
 
     let message = refusal(&world, "1");
-    assert!(
-        message.contains("another server or solo game is using it"),
-        "{message}"
-    );
+    assert!(message.contains("it is open already"), "{message}");
 
     drop(server);
     let message = refusal(&world, "2");

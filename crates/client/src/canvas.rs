@@ -34,7 +34,7 @@ pub enum Frame {
 
 /// To make windows with.
 pub fn instance(event_loop: &winit::event_loop::EventLoop<()>) -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+    game_draw::instance(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
         Box::new(event_loop.owned_display_handle()),
     ))
 }
@@ -47,7 +47,7 @@ impl Canvas {
         attributes: WindowAttributes,
     ) -> Result<Self, Box<dyn Error>> {
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let surface = instance.create_surface(window.clone())?;
+        let surface = (instance.create_surface(window.clone())).map_err(game_draw::cannot_draw)?;
         let gpu = Gpu::open(instance, Some(&surface))?;
 
         let size = window.inner_size();

@@ -72,7 +72,7 @@ struct App {
     /// Until the event loop has started.
     first: Option<First>,
     solo: Option<Solo>,
-    /// Until the player has joined a server, if the page to choose one is shown.
+    /// Until the player is in a game, if the page to choose one is shown.
     start: Option<StartWindow>,
     /// After that, or once the event loop has started.
     game: Option<GameWindow>,
@@ -90,6 +90,13 @@ impl App {
         let attributes = Window::default_attributes()
             .with_title("Game")
             .with_inner_size(LogicalSize::new(1280, 720));
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            // The number that `tools/windows-app.sh` gives it. Other builds have none.
+            let icon = winit::window::Icon::from_resource(1, None).ok();
+            (attributes.with_window_icon(icon.clone())).with_taskbar_icon(icon)
+        };
         let canvas = Canvas::open(&self.instance, event_loop, attributes)?;
         // Empty until there is a world.
         let scene = Scene::new(&canvas.gpu, canvas.format());
@@ -103,13 +110,15 @@ impl App {
         Ok(())
     }
 
-    /// Goes on from the page to the game once the player has joined a server.
+    /// Goes on from the page to the game once the player is in one.
     fn follow_start(&mut self) {
         if let Some(joined) = self.start.as_mut().and_then(StartWindow::advance)
             && let Some(StartWindow { canvas, scene, .. }) = self.start.take()
         {
-            let bar = bar::path(&joined.url, &joined.name);
-            let mut game = GameWindow::new(canvas, scene, joined.session, false, bar);
+            let bar = bar::path(&joined.world, &joined.name);
+            self.solo = joined.solo;
+            let solo = self.solo.is_some();
+            let mut game = GameWindow::new(canvas, scene, joined.session, solo, bar);
             game.start_world(&joined.materials);
             self.game = Some(game);
         }
@@ -129,7 +138,14 @@ impl ApplicationHandler for App {
     /// because `run_app` does not return.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(Err(error)) = self.solo.take().map(Solo::stop) {
-            eprintln!("{error}");
+            if cfg!(target_os = "macos") {
+                eprintln!("{error}");
+            } else {
+                self.result = Err(match &self.result {
+                    Ok(()) => error,
+                    Err(first) => format!("{first}\n\n{error}").into(),
+                });
+            }
         }
     }
 
