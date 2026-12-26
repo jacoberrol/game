@@ -42,9 +42,11 @@ pub struct StartPage {
     address: String,
     name: String,
     code: String,
+    /// The URL that the code was typed for, if there was an address. It goes to no other.
+    code_for: Option<String>,
     /// The name of the login that the player has at an address.
     known: Option<(String, Option<String>)>,
-    /// The address of a server that did not accept the login.
+    /// The URL of a server that wants another name or code than those of the login.
     refused: Option<String>,
     /// Why the player did not get in.
     problem: Option<Message>,
@@ -83,6 +85,7 @@ impl StartPage {
             address: next(),
             name: next(),
             code: String::new(),
+            code_for: None,
             folder,
             known: None,
             refused: None,
@@ -116,6 +119,7 @@ impl StartPage {
     /// Joins a server when the player wants to, and returns the game once there is one.
     pub fn advance(&mut self) -> Option<Joined> {
         if std::mem::take(&mut self.pressed) && self.joining.is_none() {
+            self.keep_code_here();
             // Not shown again, whatever happens.
             let code = std::mem::take(&mut self.code).trim().to_owned();
             match self.join(code) {
@@ -140,9 +144,12 @@ impl StartPage {
                 name,
             });
         }
-        if let Some((problem, is_refused)) = joining.session.problem() {
+        if let Some((problem, needs_other)) = joining.session.problem() {
             self.problem = Some(problem);
-            self.refused = is_refused.then(|| self.address.clone());
+            if needs_other {
+                self.refused = self.url();
+                self.name = joining.name;
+            }
         } else {
             self.joining = Some(joining);
         }
@@ -160,6 +167,8 @@ impl StartPage {
         let store = Store::new(&self.folder.join("logins"), &url);
         let known =
             (store.read()).map_err(|error| ("Your login cannot be read", error.to_string()))?;
+        // It stays in its file until there is another.
+        let known = known.filter(|_| !self.is_refused());
         let name = match &known {
             Some((name, _)) => name.clone(),
             None => self.name.trim().to_owned(),
@@ -177,7 +186,30 @@ impl StartPage {
         Ok(Joining { session, url, name })
     }
 
-    /// The name of the player's login at the address, if there is one.
+    /// The server at the address, in the same letters however it was typed.
+    fn url(&self) -> Option<String> {
+        let url = network::complete_url(&self.address).ok()?;
+        Some(url.to_lowercase())
+    }
+
+    fn is_refused(&self) -> bool {
+        self.refused.is_some() && self.refused == self.url()
+    }
+
+    /// Forgets the code if it is not for the server at the address. One that was typed before there
+    /// was an address is for the first.
+    fn keep_code_here(&mut self) {
+        let Some(url) = self.url() else {
+            return;
+        };
+        let is_other = (self.code_for.as_ref()).is_some_and(|other| *other != url);
+        if is_other || self.known_name().is_some() {
+            self.code.clear();
+        }
+        self.code_for = (!self.code.is_empty()).then_some(url);
+    }
+
+    /// The name of the player's login at the address, if there is one that the server accepts.
     fn known_name(&mut self) -> Option<String> {
         if (self.known.as_ref()).is_none_or(|(address, _)| *address != self.address) {
             let name = network::complete_url(&self.address).ok().and_then(|url| {
@@ -186,24 +218,32 @@ impl StartPage {
             });
             self.known = Some((self.address.clone(), name));
         }
-        self.known.as_ref().and_then(|(_, name)| name.clone())
+        let known = self.known.as_ref().filter(|_| !self.is_refused())?;
+        known.1.clone()
     }
 
     pub fn draw(&mut self, ui: &mut Ui, screen: Rect) {
         if std::mem::take(&mut self.first_field) {
             ui.memory_mut(|memory| memory.request_focus(Id::unique("Address")));
         }
+        // While the address is being typed, it is that of other servers for a moment.
+        if !ui.memory(|memory| memory.has_focus(Id::unique("Address"))) {
+            self.keep_code_here();
+        }
         let width = WIDTH.min(screen.width() - 20.0);
         let room = width - 2.0 * MARGIN.x;
         let is_joining = self.joining.is_some();
         let mut known = self.known_name();
-        let needs_code = known.is_none() || self.refused.as_ref() == Some(&self.address);
+        let needs_code = known.is_none();
 
         let problem = self.problem.as_ref().map(|problem| {
-            let text =
-                |text: &str, style: Style| page::wrap(ui.painter(), text, style, room - 28.0);
-            let mut texts = vec![text(&problem.title, plain(17.0).colored(MISSING))];
-            texts.extend((problem.lines.iter()).map(|line| text(&sentence(line), plain(14.5))));
+            // Not more lines than the window has room for.
+            let text = |text: &str, style: Style, lines| {
+                page::wrap(ui.painter(), text, style, room - 28.0, lines)
+            };
+            let mut texts = vec![text(&problem.title, plain(17.0).colored(MISSING), 2)];
+            let lines = problem.lines.iter();
+            texts.extend(lines.map(|line| text(&sentence(line), plain(14.5), 4)));
             texts
         });
         let problem_height = problem.as_ref().map_or(0.0, |texts| {
@@ -241,7 +281,7 @@ impl StartPage {
                 let style = plain(14.0).colored(PALE_INK);
                 page::write(ui.painter(), at, note, style, area.right() - at.x);
                 let field = area.with_min_y(area.top() + LABEL);
-                draw_field(ui, field, label, text, is_open && !is_joining, is_secret);
+                draw_field(ui, field, label, text, is_open && !is_joining, is_secret)
             };
         row(
             ui,
@@ -261,10 +301,10 @@ impl StartPage {
                 false,
             ),
             None => row(ui, "Name", "that others see", &mut self.name, true, false),
-        }
-        if needs_code {
-            let note = "from its owner, only needed once";
-            row(ui, "Invite code", note, &mut self.code, true, true);
+        };
+        let note = "from its owner, only needed once";
+        if needs_code && row(ui, "Invite code", note, &mut self.code, true, true) {
+            self.code_for = self.url();
         }
 
         let button = Rect::from_min_size(pos2(inner.left(), top + 6.0), vec2(room, BUTTON));
@@ -295,7 +335,7 @@ fn sentence(text: &str) -> String {
     first.chain(letters).collect()
 }
 
-/// Draws a field to write into, or only its text if it is not open.
+/// Draws a field to write into, or only its text if it is not open. Returns whether that changed.
 fn draw_field(
     ui: &mut Ui,
     area: Rect,
@@ -303,7 +343,7 @@ fn draw_field(
     text: &mut String,
     is_open: bool,
     is_secret: bool,
-) {
+) -> bool {
     let id = Id::unique(name);
     let has_focus = ui.memory(|memory| memory.has_focus(id));
     let (fill, line) = match (is_open, has_focus) {
@@ -319,7 +359,7 @@ fn draw_field(
     let edit = page::text_field(text, id)
         .password(is_secret)
         .interactive(is_open);
-    ui.put(area.shrink2(vec2(14.0, 8.0)), edit);
+    ui.put(area.shrink2(vec2(14.0, 8.0)), edit).changed()
 }
 
 #[cfg(test)]
@@ -327,10 +367,16 @@ mod tests {
     use std::time::Duration;
 
     use egui::{Context, Event, Modifiers, Pos2, RawInput, Shape};
+    use futures_util::StreamExt;
+    use game_proto::{ClientMessage, Hello, client_message};
     use game_server::{Config, Logins, WorldFile};
+    use prost::Message as _;
     use tempfile::TempDir;
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
 
@@ -338,21 +384,30 @@ mod tests {
     struct Player {
         context: Context,
         page: StartPage,
+        /// In seconds.
+        time: f64,
     }
 
     impl Player {
         fn new(folder: &TempDir) -> Self {
-            Self {
+            let mut player = Self {
                 context: Context::default(),
                 page: StartPage::new(folder.path().to_owned()),
-            }
+                time: 0.0,
+            };
+            // The first picture chooses a field.
+            player.draw(Vec::new());
+            player
         }
 
         /// Draws once and returns all texts.
         fn draw(&mut self, events: Vec<Event>) -> Vec<String> {
             let screen = Rect::from_min_size(Pos2::ZERO, ROOM);
+            // Long enough that undo goes back to the picture before.
+            self.time += 2.0;
             let input = RawInput {
                 screen_rect: Some(screen),
+                time: Some(self.time),
                 events,
                 ..RawInput::default()
             };
@@ -363,30 +418,44 @@ mod tests {
                     return None;
                 };
                 let rect = text.galley.rect.translate(text.pos.to_vec2());
-                assert!(screen.contains_rect(rect), "{}", text.galley.text());
+                // Only what is in a field can go on to the right of it.
+                let is_inside = screen.top() <= rect.top() && rect.bottom() <= screen.bottom();
+                assert!(is_inside, "{}", text.galley.text());
                 Some(text.galley.text().to_owned())
             });
             texts.collect()
         }
 
-        fn paste(&mut self, field: &str, text: &str) {
+        fn focus(&mut self, field: &str) {
             (self.context).memory_mut(|memory| memory.request_focus(Id::unique(field)));
+            self.draw(Vec::new());
+        }
+
+        fn paste(&mut self, field: &str, text: &str) {
+            self.focus(field);
             self.draw(vec![Event::Paste(text.to_owned())]);
         }
 
-        fn press_enter(&mut self) {
+        /// Pastes over what is in the field.
+        fn replace(&mut self, field: &str, text: &str) {
+            self.focus(field);
+            self.press(Key::A, Modifiers::COMMAND);
+            self.draw(vec![Event::Paste(text.to_owned())]);
+        }
+
+        fn press(&mut self, key: Key, modifiers: Modifiers) {
             self.draw(vec![Event::Key {
-                key: Key::Enter,
+                key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: Modifiers::default(),
+                modifiers,
             }]);
         }
 
         /// Waits for the game, or returns what the page says instead.
         async fn join(&mut self) -> Result<Joined, String> {
-            self.press_enter();
+            self.press(Key::Enter, Modifiers::NONE);
             for _ in 0..1000 {
                 if let Some(joined) = self.page.advance() {
                     return Ok(joined);
@@ -454,8 +523,16 @@ mod tests {
         let refused = lost.refused().await;
         assert!(refused.contains("Your login does not work"), "{refused}");
         assert!(refused.contains("Invite code"), "{refused}");
+        // Somebody else can have the old name by now.
+        lost.replace("Name", "Ann");
         lost.paste("Invite code", &second);
-        assert_eq!(lost.join().await.ok().unwrap().name, "Ben");
+        let refused = lost.refused().await;
+        assert!(refused.contains("This name is taken"));
+        assert!(store.read().unwrap() == Some(("Ben".into(), "LOST".into())));
+        lost.replace("Name", "Cid");
+        lost.paste("Invite code", &second);
+        assert_eq!(lost.join().await.ok().unwrap().name, "Cid");
+        assert_eq!(store.read().unwrap().unwrap().0, "Cid");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -478,14 +555,132 @@ mod tests {
         // Neither the page nor the network goes on with the code.
         let again = timeout(Duration::from_millis(1500), listener.accept()).await;
         assert!(again.is_err());
-        let undo = Event::Key {
-            key: Key::Z,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::COMMAND,
-        };
-        player.draw(vec![undo]);
+        player.focus("Invite code");
+        player.press(Key::Z, Modifiers::COMMAND);
         assert_eq!(player.page.code, "");
+
+        drop(listener);
+        player.replace("Address", &format!("{address}/{}", "long".repeat(200)));
+        let refused = player.refused().await;
+        assert!(refused.contains("No game server answers") && refused.contains("Join"));
+    }
+
+    /// Refuses the next player, and returns what the player said.
+    async fn refuse(listener: &TcpListener, reason: &'static str) -> Hello {
+        let accepted = timeout(Duration::from_secs(5), listener.accept()).await;
+        let (stream, _) = accepted.expect("nobody came").unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let hello = socket.next().await.unwrap().unwrap().into_data();
+        let close = CloseFrame {
+            code: CloseCode::Policy,
+            reason: reason.into(),
+        };
+        socket.close(Some(close)).await.unwrap();
+        while let Some(Ok(_)) = socket.next().await {}
+        match ClientMessage::decode(hello).unwrap().message {
+            Some(client_message::Message::Hello(hello)) => hello,
+            _ => panic!("this is no hello"),
+        }
+    }
+
+    const REFUSED: &str = "this invite code does not work";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_goes_only_to_the_server_that_it_was_typed_for() {
+        let folder = TempDir::new().unwrap();
+        let [known, new] = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0"));
+        let (known, new) = (known.await.unwrap(), new.await.unwrap());
+        let address = |listener: &TcpListener| listener.local_addr().unwrap().to_string();
+        let url = network::complete_url(&address(&known)).unwrap();
+        let store = Store::new(&folder.path().join("logins"), &url);
+        store.write("Ann", "TOKEN").unwrap();
+        let mut player = Player::new(&folder);
+        player.paste("Name", "Ben");
+
+        // Without leaving the field for the address, and with.
+        for leaves in [false, true] {
+            player.replace("Address", "example.com");
+            player.paste("Invite code", "FOREIGN");
+            player.replace("Address", &address(&known));
+            if leaves {
+                player.focus("Name");
+                assert_eq!(player.page.code, "");
+            }
+            let version = "This server is newer than your game. Get the new version.";
+            let (refused, hello) = tokio::join!(player.refused(), refuse(&known, version));
+            assert!(hello.invite_code.is_empty() && hello.token == "TOKEN");
+            // Neither another name nor a code would help.
+            assert!(!refused.contains("Invite code"), "{refused}");
+        }
+        player.replace("Address", "example.com");
+        player.paste("Invite code", "FOREIGN");
+        player.replace("Address", &address(&new));
+        let (_, hello) = tokio::join!(player.refused(), refuse(&new, REFUSED));
+        assert_eq!(hello.invite_code, "");
+
+        // The same server, written in another way.
+        player.paste("Invite code", "OWN");
+        player.replace("Address", "example.com");
+        player.replace("Address", &format!("ws://{}/play", address(&new)));
+        player.focus("Name");
+        let (_, hello) = tokio::join!(player.refused(), refuse(&new, REFUSED));
+        assert_eq!(
+            (hello.invite_code.as_str(), hello.name.as_str()),
+            ("OWN", "Ben")
+        );
+
+        let mut other = Player::new(&TempDir::new().unwrap());
+        other.paste("Invite code", "FIRST");
+        other.paste("Name", "Ben");
+        other.paste("Address", &address(&new));
+        let (_, hello) = tokio::join!(other.refused(), refuse(&new, REFUSED));
+        assert_eq!(hello.invite_code, "FIRST");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_can_be_changed_while_joining() {
+        let folder = TempDir::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut player = Player::new(&folder);
+        player.paste("Address", &address);
+        player.paste("Name", "Ann");
+        for _ in 0..3 {
+            player.press(Key::Enter, Modifiers::NONE);
+            assert!(player.page.advance().is_none());
+            for field in ["Address", "Name", "Invite code"] {
+                player.paste(field, "x");
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        let page = &player.page;
+        assert_eq!((&page.address, page.name.as_str()), (&address, "Ann"));
+        assert_eq!(page.code, "");
+        let _first = listener.accept().await.unwrap();
+        let second = timeout(Duration::from_millis(500), listener.accept()).await;
+        assert!(second.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_is_not_used_if_the_login_cannot_be_kept() {
+        let folder = TempDir::new().unwrap();
+        let logins = folder.path().join("logins");
+        let url = network::complete_url("127.0.0.1:1").unwrap();
+        Store::new(&logins, &url).write("Ann", "TOKEN").unwrap();
+        let file = fs::read_dir(&logins)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(&file).unwrap();
+        // In the way of the new file.
+        fs::create_dir(file.with_extension("new")).unwrap();
+
+        let mut player = Player::new(&folder);
+        player.paste("Address", "127.0.0.1:1");
+        player.paste("Name", "Ann");
+        player.paste("Invite code", "CODE");
+        assert!(player.refused().await.contains("Your login cannot be kept"));
     }
 }

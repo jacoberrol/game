@@ -511,14 +511,18 @@ fn layout(painter: &Painter, text: &str, style: Style, room: f32) -> std::sync::
     painter.layout_job(job)
 }
 
-/// Text on as many lines as it needs, to be painted by the caller.
-pub fn wrap(painter: &Painter, text: &str, style: Style, room: f32) -> std::sync::Arc<Galley> {
-    painter.layout(
-        text.to_owned(),
-        FontId::proportional(style.size),
-        style.color,
-        room,
-    )
+/// Text on at most so many lines, to be painted by the caller.
+pub fn wrap(
+    painter: &Painter,
+    text: &str,
+    style: Style,
+    room: f32,
+    lines: usize,
+) -> std::sync::Arc<Galley> {
+    let font = FontId::proportional(style.size);
+    let mut job = LayoutJob::simple(text.to_owned(), font, style.color, room);
+    job.wrap.max_rows = lines;
+    painter.layout_job(job)
 }
 
 pub fn width(painter: &Painter, text: &str, style: Style) -> f32 {

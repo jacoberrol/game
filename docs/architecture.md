@@ -668,7 +668,9 @@ the invite code.
   code is shown as dots, and forgotten as soon as it is sent.
 - After joining, `game-client/last_server.txt` in the folder where the system keeps the data of programs
   has the address and the name. The code is only asked for without a login for the address, or
-  after the server refused the player.
+  after the server refused the login. Then the name can be changed too, and the old login stays in its
+  file until there is a new one.
+- A code goes only to the server that it was typed for.
 - If the versions do not fit, the server says which side needs an update, because it knows both.
 - Texts name options only if the player started the client with some.
 

@@ -298,12 +298,15 @@ impl Session {
         Some((*block, part.min(1.0) as f32))
     }
 
-    /// Why there is no connection, and whether the server refused the player. `None` if there is
-    /// one, or while connecting for the first time.
+    /// Why there is no connection, and whether another name or invite code can help. `None` if there
+    /// is a connection, or while connecting for the first time.
     pub fn problem(&self) -> Option<(Message, bool)> {
         let Status::Disconnected { problem, .. } = &self.status else {
             return None;
         };
+        // The server says only in words what is wrong.
+        let names_help = |reason: &str| reason.contains("name") || reason.contains("invite code");
+        let needs_other = matches!(problem, Problem::Refused(reason) if names_help(reason));
         let (title, text, hints) = match problem {
             Problem::NoServer(details) => (
                 format!("No game server answers at {}", self.url),
@@ -320,15 +323,18 @@ impl Session {
             Problem::Refused(reason) => (
                 "The server did not let you in".to_owned(),
                 reason.clone(),
-                &["Choose a name with --name, and use an invite code with --invite"][..],
+                if needs_other {
+                    &["--name chooses a name, and --invite asks for an invite code"][..]
+                } else {
+                    &[]
+                },
             ),
         };
         let mut lines = vec![text];
         if self.names_options {
             lines.extend(hints.iter().map(|hint| hint.to_string()));
         }
-        let is_refused = matches!(problem, Problem::Refused(_));
-        Some((Message { title, lines }, is_refused))
+        Some((Message { title, lines }, needs_other))
     }
 
     /// What to show over the view, or `None` while playing.
@@ -1400,6 +1406,20 @@ mod tests {
         assert_eq!(message.lines[0], "the name must have 1 to 24 characters");
         let ended = timeout(Duration::from_secs(5), session.events.recv()).await;
         assert!(matches!(ended, Ok(None)));
+
+        // Advice only where it helps.
+        for (reason, lines) in [
+            ("this name is taken", 2),
+            ("This server is newer than your game.", 1),
+        ] {
+            let problem = Problem::Refused(reason.to_owned());
+            session.status = Status::Disconnected {
+                problem,
+                retry_at: None,
+            };
+            let message = session.message(Instant::now()).unwrap();
+            assert_eq!(message.lines.len(), lines, "{message:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
