@@ -59,12 +59,21 @@ impl Builder<'_> {
             let turn = start + (lump as f32 + 0.5 * random(0)) / f32::from(count);
             let (sin, cos) = (turn * TAU).sin_cos();
             let (out, across) = (u * cos + v * sin, v * cos - u * sin);
-            let size = 0.13 + 0.075 * random(1);
+            // Of many, every other one is large and near the middle, and the rest fill the gaps.
+            let (size, distance, shape) = match (count > 5, lump % 2) {
+                (false, _) => (
+                    0.13 + 0.075 * random(1),
+                    0.24 + 0.09 * random(2),
+                    [1.15, 0.9],
+                ),
+                (_, 0) => (0.18 + 0.06 * random(1), 0.2 + 0.05 * random(2), [0.9, 1.2]),
+                _ => (0.09 + 0.05 * random(1), 0.34 + 0.06 * random(2), [1.0, 1.0]),
+            };
             let start = self.mesh.lengths();
             self.add_ball(
                 kind,
-                pos.as_vec3() + 0.5 + normal * 0.49 + out * (0.24 + 0.09 * random(2)),
-                Mat3::from_cols(out * 1.15, across * 0.9, normal * 0.75) * size,
+                pos.as_vec3() + 0.5 + normal * 0.49 + out * distance,
+                Mat3::from_cols(out * shape[0], across * shape[1], normal * 0.75) * size,
                 usize::from(self.detail > 1),
                 random(3),
                 |point, facing| (facing, 0.4 + point.z, 0.5 + 0.5 * point.z),
