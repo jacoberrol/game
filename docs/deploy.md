@@ -89,9 +89,11 @@ and say so.
 2. The output says where the world of the interrupted version is kept. Usually nobody played in it.
 3. Deploy again.
 
-If only the deploy was killed, before it started the new version, the game stays stopped, and `undo`
-says that there is nothing to undo. Nothing was changed. The game starts again with the next deploy, a
-restart of the machine, or `ssh game sudo systemctl start game game-backup.timer`.
+If only the deploy was killed and the game stays stopped, also run `ssh game sudo game-admin undo`
+first. Never start the game by hand before that, because it could be the version that nobody checked.
+If `undo` says that there is nothing to undo, nothing was changed, and the version from before starts
+with `ssh game sudo systemctl start game game-backup.timer`, a restart of the machine, or the next
+deploy.
 
 ## Backups
 
