@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use glam::{IVec3, Mat3, Vec3};
 
-use crate::mesh::{Builder, Kind, Paint, Side, Style, hash};
+use crate::mesh::{Builder, CUBE, Kind, Paint, Side, Style, hash};
 
 /// How far leaves can stick out of their block.
 pub const OVERHANG: f32 = 0.5;
@@ -44,9 +44,11 @@ impl Builder<'_> {
     }
 
     /// Adds the lumps that stick out of a side of a cube.
-    pub fn add_lumps(&mut self, pos: IVec3, look: u16, u: IVec3, v: IVec3) {
+    pub fn add_lumps(&mut self, pos: IVec3, look: u16, side: usize) {
+        let (u, v) = CUBE[side];
         let normal = u.cross(v);
-        let kind = Kind::new(pos, look, Side::Ball, [false; 4], Paint::Lumps);
+        let kind =
+            Kind::new(pos, look, Side::Ball, [false; 4], Paint::Lumps).with_extra(side as u32);
         let count = self.looks.0[usize::from(look)].lumps;
         // Nothing sticks out where the wall ends below a slope.
         let room_below = (self.wall_up_to_slope(pos)).and_then(|_| self.room_below(pos + IVec3::Y));

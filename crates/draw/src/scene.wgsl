@@ -237,6 +237,9 @@ fn seen_color(input: VertexOutput) -> vec4f {
             soft = 0.4;
             // Thin parts get light from above, whichever way they face.
             normal = normalize(normal + vec3f(0.0, select(0.7, 9.0, paint >= PETALS), 0.0));
+        } else if paint == LUMPS {
+            // Without the sun, only the paint makes them round, or there would be too many tones.
+            normal = mix(lump_side(input), normal, view.shade.w);
         }
     }
     let lit = lit_color(color.rgb, input.world, normal, soft, input.light, p, pixel, strokes);
@@ -328,13 +331,7 @@ fn small_color(input: VertexOutput, paint: u32, normal: vec3f) -> vec3f {
     let a = color_of(input, 0);
     let b = color_of(input, 1);
     if paint == LUMPS {
-        let color = color_of(input, LUMPS);
-        // A glint towards the sun.
-        var glint = 0.0;
-        if view.shade.w > 0.0 && dot(normal, view.sun.xyz) > 0.8 {
-            glint = view.shade.w * sunlight(input.world, normal, 0);
-        }
-        return mix(color, min(color * 1.6 + 0.06, vec3f(1.0)), glint);
+        return lump(input, normal);
     }
     if paint == FLOWER_CENTER {
         return FLOWER_CENTER_COLOR;
@@ -346,4 +343,52 @@ fn small_color(input: VertexOutput, paint: u32, normal: vec3f) -> vec3f {
         return plant(input);
     }
     return mix(a, b, 0.6) * 0.92;
+}
+
+// The light of the sun makes lumps look round. Where it does not arrive, their paint does.
+fn lump(input: VertexOutput, normal: vec3f) -> vec3f {
+    let color = color_of(input, LUMPS);
+    let out = lump_side(input);
+    let sun = view.sun.xyz;
+    var in_sun = 0.0;
+    var glint = 0.0;
+    if view.shade.w > 0.0 {
+        let towards = dot(normal, sun);
+        let side_towards = dot(out, sun);
+        // All of a lump counts as in the sun if this side of the block is. Closer to the sun than
+        // the lumps, their own shade does not matter.
+        if side_towards > 0.0 {
+            in_sun = smoothstep(0.0, 0.1, side_towards) * is_in_sun(input.world + 0.8 * sun);
+        }
+        // Otherwise some lumps still reach into it.
+        if side_towards < 0.1 && towards > 0.0 {
+            in_sun = max(in_sun, smoothstep(0.0, 0.2, towards) * is_in_sun(input.world + 0.1 * normal));
+        }
+        in_sun *= view.shade.w;
+        // A glint towards the sun.
+        if towards > 0.8 {
+            glint = view.shade.w * sunlight(input.world, normal, 0);
+        }
+    }
+    // From above, but along the side, so that lumps on all sides have a dark and a light part.
+    let along = normalize(ABOVE - dot(ABOVE, out) * out);
+    let tone = mix(0.55, 1.35, light_steps(0.47 + 0.7 * dot(normal, along)).x);
+    return mix(color * mix(tone, 1.0, in_sun), min(color * 1.6 + 0.06, vec3f(1.0)), glint);
+}
+
+// The direction that the side of the block with this lump on it faces.
+fn lump_side(input: VertexOutput) -> vec3f {
+    let side = input.packed >> 26;
+    return cross(SIDE_U[side], SIDE_V[side]);
+}
+
+// Like `sunlight`, but with sharp edges and much faster.
+fn is_in_sun(world: vec3f) -> f32 {
+    let map = select(1u, 0u, from_middle(world, 0) < 0.95);
+    if from_middle(world, map) > 0.95 {
+        return 1.0;
+    }
+    let place = view.shadow[map] * vec4f(world, 1.0);
+    let at = place.xy * vec2f(0.5, -0.5) + 0.5;
+    return textureSampleCompareLevel(shadow_maps, shadow_sampler, at, map, place.z);
 }

@@ -124,7 +124,8 @@ pub struct Vertex {
     pub normal: [i8; 4],
     /// From the lowest bit: the block's x, y and z in the chunk with 5 bits each, the side
     /// with 3, whether the edges at the start and end of its two directions are rounded with
-    /// 1 each, the [`Paint`] with 4, and with 6 which way a cube faces or a random number.
+    /// 1 each, the [`Paint`] with 4, and with 6 which way a cube faces, the side of the cube
+    /// that a lump is on, or a random number.
     packed: u32,
     /// The place on the side along its two directions, a random number, and how high up on
     /// the whole thing this is, all times 255. On the upright side of a cube, the last is 255
@@ -593,7 +594,7 @@ impl Builder<'_> {
             }
         }
         if self.style == Style::Full {
-            self.add_lumps(pos, look, u, v);
+            self.add_lumps(pos, look, side);
         }
     }
 
@@ -1950,6 +1951,22 @@ mod tests {
         let lumps = ore.vertices.iter().filter(|v| side(v) == 6);
         let highest = lumps.map(|v| position(v).y).fold(0.0, f32::max);
         assert!(highest > 5.5 && highest < 6.0, "{highest}");
+
+        // Each lump knows the side that it sticks out of.
+        let ore = build_blocks(&[([4, 5, 6], ORE)]);
+        for (number, (u, v)) in CUBE.into_iter().enumerate() {
+            let out = u.cross(v).as_vec3();
+            let lumps = (ore.vertices.iter())
+                .filter(|vertex| side(vertex) == 6 && vertex.packed >> 26 == number as u32);
+            let away = lumps.map(|vertex| (position(vertex) - Vec3::new(4.5, 5.5, 6.5)).dot(out));
+            let (low, high) = away.fold((f32::MAX, f32::MIN), |(low, high), away| {
+                (low.min(away), high.max(away))
+            });
+            assert!(
+                low > 0.2 && high > 0.5,
+                "side {number}: from {low} to {high}"
+            );
+        }
     }
 
     #[test]
