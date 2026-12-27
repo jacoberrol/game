@@ -129,7 +129,8 @@ inputs = { ore = 1, coal = 1 }
   - `colors`: up to 3, by name. `Pattern` in `crates/core/src/catalog.rs` says what each is for.
     Layers take them by number.
   - `rounding`: radius of the outer edges, from 0 to 0.4 blocks.
-  - `lumps`: how many stick out of each side, and their color, as for coal and ore.
+  - `lumps`: how many stick out of each side, and their color, as for coal and ore. From 6 on, every
+    other one is large, as in rich ore.
   - `tufts` and `flowers`: the part of the blocks that have one on top.
   - `autumn`: the part of the trees whose leaves have turned, and to which colors. Leaves
     without a trunk, such as hedges, keep their own.

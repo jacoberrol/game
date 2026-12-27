@@ -31,3 +31,5 @@ storage
 extractor
 workshop
 trade_depot
+rich_coal_seam
+rich_ore_vein

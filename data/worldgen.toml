@@ -19,18 +19,23 @@ hills = [
 ]
 
 # Round pockets in the rock. The rock is divided into cubes `spacing` wide, and `percent`
-# of them hold a pocket. A later seam replaces an earlier one where they overlap.
+# of them hold a pocket. Each of the `levels` starts `depth` blocks below the ground and goes down to
+# the next one. A later seam replaces an earlier one where they overlap.
 [[seam]]
-block = "coal_seam"
 spacing = 12
-percent = 50
-radius = 2
+levels = [
+    { depth = 0, block = "coal_seam", percent = 50, radius = 2.0 },
+    { depth = 14, block = "coal_seam", percent = 55, radius = 2.3 },
+    { depth = 28, block = "rich_coal_seam", percent = 60, radius = 2.5 },
+]
 
 [[seam]]
-block = "ore_vein"
 spacing = 12
-percent = 35
-radius = 2
+levels = [
+    { depth = 0, block = "ore_vein", percent = 35, radius = 2.0 },
+    { depth = 14, block = "ore_vein", percent = 40, radius = 2.3 },
+    { depth = 28, block = "rich_ore_vein", percent = 45, radius = 2.5 },
+]
 
 # The land is divided into squares `spacing` wide, and `percent` of them hold a tree.
 # `autumn_percent` of the trees, also in forests, have leaves that have turned.
