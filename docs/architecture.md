@@ -22,7 +22,7 @@ later; this Mac has 1.88. Pin the version in `rust-toolchain.toml`.
 
 ```
 proto/game.proto     network protocol
-data/                items with their recipes, world generation, clock, people, economy numbers
+data/                items with their recipes, world generation, herds, clock, people, economy numbers
 crates/core/         chunks, world generation, movement, clock, recipes, economy; no I/O
 crates/proto/        generated protocol code
 crates/server/       simulation loop, network, SQLite
@@ -152,8 +152,8 @@ inputs = { ore = 1, coal = 1 }
   `CatalogError` in `crates/core/src/catalog.rs` does this also for what the TOML reader finds.
 - **Items are retired, not deleted.** A retired item can't be crafted, but existing ones
   still work. The bottom of the world (`bottom` in `data/worldgen.toml`) is retired from the
-  start, which keeps it out of the endless inventory of solo players too. The deposits of wood and
-  stone are retired, because only worlds from before forests have them.
+  start, which keeps it out of the endless inventory of solo players too. The deposits of wood,
+  stone and fiber are retired, because only worlds from before forests and herds have them.
 - **Recipes can take any item as input,** and an item can have several recipes. The current
   "raw resources only" rule is a design check that can be relaxed without code changes to
   crafting.
@@ -265,12 +265,19 @@ Catalog changes take effect when the server restarts. To see an item while chang
   or generate chunks and encode them, and all players share one copy.
 - **The loop is in `crates/server/src/simulation.rs`,** which holds the state of the game, the order of
   everything in a step, and what goes out to players. What players do is in modules beside it by
-  topic: `blocks`, `claims`, `crafting` and `storages`. `forests` lets cut trees grow back. `joining` lets players in, `player` is what the server
+  topic: `blocks`, `claims`, `crafting` and `storages`. `forests` lets cut trees grow back, and `herds` moves the
+  animals. `joining` lets players in, `player` is what the server
   knows about one of them, and `saves` collects what is written together. Each has its tests, and
   they share the helpers in `simulation/tests/game.rs`.
 - A new action of a player gets a line in `Simulation::act` and a method in the module of its topic,
   such as `claims` for land. The method makes all checks. What has to be saved joins `Changes`,
   which `saves` fills.
+- **Animals of herds** walk from place to place by the rules in `crates/core/src/herds.rs`, and never
+  leave the plot of their herd. World generation chooses the plots. The server picks the next way of an
+  animal only while the land of the herd is loaded, and sends the places on it once, with how long ago it
+  started. From that, everyone works out where the animal is, so standing and walking need no
+  messages. When a block changes near its way and it no longer fits, it goes to the nearest free place
+  of the plot. Where animals stand is not saved, only which are shorn.
 - If a step runs long, the lost time is skipped, not caught up with a burst of steps.
 - Position updates go out 10 times a second and the client smooths between them.
 - Players receive only nearby chunks and changes. Chunks are sent as columns, closest first,
@@ -357,7 +364,7 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 
 | Table | Holds |
 |---|---|
-| `world` | One row with the seed, as a signed number with the same 64 bits, and how many steps the world has run |
+| `world` | One row with the seed and the identity, both as signed numbers with the same 64 bits, and how many steps the world has run. The identity is a random number that tells worlds apart |
 | `items` | The number of each item ID. Numbers never change, and new items get the next ones |
 | `chunks` | Changed chunks by position, counted in chunks, in the compact form of `Chunk::encode` |
 | `players` | Name, position of the feet, and look direction in radians |
@@ -366,11 +373,12 @@ ignores, and `--world <file>` chooses another. `cargo solo` saves nothing unless
 | `plots` | The owner of each claimed plot, by player name, and whether it is their home plot. Positions count plots |
 | `allowed` | Who may change the land of an owner, both by player name |
 | `cut_trees` | The trees of forests that were cut, by the lowest block of the trunk, and at which step of the world each grows back |
+| `shorn_animals` | The animals without wool, by the plot of their herd and their number in it, and at which step of the world each has it back |
 | `accounts` | The permanent number, the name, and the hash of the token of everyone who used an invite code |
 | `invites` | Every invite code: its number, its hash, the existing name it is for, if any, when it was made in seconds since 1970, and whether it is open, used or taken back |
 
 `PRAGMA application_id` marks the file as a world of this game, and `PRAGMA user_version` is the
-version of the format, now 6. To change the format, add a step to `MIGRATIONS` and never edit an
+version of the format, now 8. To change the format, add a step to `MIGRATIONS` and never edit an
 old one. A step can be empty if only older games must not open the file, as when blocks began to
 face a way. The simulation never reads `accounts` and `invites`. The code is in
 `crates/server/src/logins.rs`, on a connection of its own. Also add a small world of the new version to `crates/server/tests/worlds`.
@@ -399,8 +407,9 @@ One WebSocket per player, at `/play`, carries all gameplay. Each binary frame ho
 one protobuf message: `ClientMessage` to the server, `ServerMessage` to the client.
 
 - The first client message must be `Hello` with the server's protocol version, a name of
-  1 to 24 characters and, for a server with [logins](#login), an invite code or a token. The server answers with `Welcome`: the player's ID, the spawn point,
-  the files of all items, the movement and building files, the world's block numbers, the
+  1 to 24 characters and, for a server with [logins](#login), an invite code or a token. The server answers with `Welcome`: the player's ID, where the player
+  enters, where new players start, the identity of the world,
+  the files of all items, the movement, building and herds files, the world's block numbers, the
   [clock](#clock), what the player carries and where the player looked when leaving.
 - Position updates name the last input they include and hold the player's own exact state,
   so that the client can predict its movement. Everything that this input changed was sent before,
@@ -412,7 +421,9 @@ one protobuf message: `ClientMessage` to the server, `ServerMessage` to the clie
   0.1 s. Only a correction of more than 4 blocks jumps. The test is in
   `crates/client/src/game/prediction/tests/busy_builder.rs`.
 - An inventory is always sent as a whole, after each change.
-- An input can dig, place, craft, turn a door, or open, use or close a storage. `TurnDoor` says
+- `Animals` holds each animal that started to walk, was shorn or has its wool back. Those of a herd also
+  come after the column of its plot, and the client drops them with that column.
+- An input can dig, shear an animal, place, craft, turn a door, or open, use or close a storage. `TurnDoor` says
   whether the door should be open afterwards, so that two players who press at the same time
   want the same. `Craft` names a recipe by its place in the catalog that the server sent, and how many times to make it. The server makes all of them or, if the recipe does
   not exist, something is missing or they do not fit, nothing.
@@ -617,6 +628,8 @@ cargo play --server <url>                          # join from then on
 - Legs move with the distance covered, so that feet do not slide. The walk is worked out from
   the positions drawn, and the server sends nothing for it. Someone is in the air when no solid
   block is close under their feet.
+- Animals (`animal.rs` in `draw`) are made and drawn like people. Their legs follow the distance walked.
+  `game/animals.rs` works out where each one is, and lets it glide there after a correction.
 - Your own body is only drawn while the camera flies.
 - The network has its own thread, which checks everything the server sends. The window takes
   the results from a queue and never waits for them.
@@ -643,14 +656,15 @@ cargo play --server <url>                          # join from then on
   blocks in it, without its owner, and its deposits. The map of the world is made from that. It is one
   texture of 512 x 512 pixels, made when the player first zooms out. Later, only plots that changed are drawn
   into it, or all of it if there are more than 256.
-- Of the server, the client learns only where the player enters. So the map knows the start only if the player
-  entered exactly in the middle of a block since the map remembers it, which only new players do.
+- The server says where new players start, so the map always knows it. A herd is remembered when its animals
+  first come from the server and the middle of its plot is explored. The server never tells of herds that the
+  player has not come near.
 - `explored.rs` also keeps one bit for each 4 x 4 blocks of the world. The file has these bits, 3 bytes for the
-  color of each explored cell, and lines of text for the start and the deposits. Files from before have
+  color of each explored cell, and lines of text for the identity of the world, the start, the deposits and the herds. Files from before have
   only the bits, and are still read. It is saved every 30 seconds and at the end,
   as `game-client/maps/<hash>.txt` in the folder where the system keeps the data of programs. A broken file
-  counts as nothing explored. The server does not say which world it runs, so a new world at the same
-  address, for the same name, still shows as explored what was explored in the old one. A solo game without
+  counts as nothing explored. If the server runs another world than the file is about, by its
+  identity, the map starts empty. A file from before worlds had one is kept unless its start differs. A solo game without
   a file for its world remembers nothing.
 - The page for land (`land.rs`) draws the same map larger, and finds the plot of a click on it.
 - `Sign` in `land.rs` tells whose land the player walked onto, but only when the owner changes.
@@ -689,7 +703,8 @@ cargo play --server <url>                          # join from then on
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player
   sees. With `--figures`, it shows people: `line-up` and `walking` from the front, the side and
-  the back, and `landscape` a few of them outside. `--date 12-21 --time 15:15` chooses the date
+  the back, and `landscape` a few of them outside. `animals` shows an animal with wool and a shorn one,
+  and `herd` a whole herd. `--date 12-21 --time 15:15` chooses the date
   and the time of day, and `--look 225` turns the camera to the southwest.
 - `--doors` shows doors, ladders and chests that face all ways, from
   `crates/client/src/doors_scene.toml`. `--roofs` shows roofs of all shapes, from
