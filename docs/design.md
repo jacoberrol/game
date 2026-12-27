@@ -278,8 +278,16 @@ Adding an item or recipe should be a data change, as described in
 - Land of the player and of others is colored, but only where it is explored.
 - L frees the mouse and makes the map larger, with the borders of the plots and a legend. A click on an
   explored plot shows whose it is, with a button to claim it or give it up. L, M or Escape goes back.
+- The wheel zooms the large map out in 3 steps, up to the **whole world**, and in again. The buttons beside
+  the map do the same. Zoomed out, it is a square with north at the top. An arrow at the player shows
+  where they look. L always starts near the player.
+- Zoomed out, the map shows explored land as the player saw it last, all deposits found there, and whose
+  land it is now. A flag marks the start. Only land near the player can be claimed or given up. For
+  other land, the map says whose it is.
+- Land that was explored before the game remembered its look has the color of sand, until the player comes
+  there again.
 - M hides and shows the small map. Land is explored meanwhile. Each game starts with the map shown.
-- Explored land is remembered on the player's computer, for each server and name and for the own world.
+- Explored land, its look and its deposits are remembered on the player's computer, for each server and name and for the own world.
 - The numbers are in `data/map.toml`.
 
 ### Upkeep
