@@ -205,15 +205,19 @@ mod tests {
         let undersides = catalog.items().iter().filter(has_slopes).count();
         assert_eq!(looks.0.len(), catalog.items().len() + 2 + undersides);
         assert_eq!(materials.len(), looks.0.len());
+        // Rich ore has the colors of ore, but more and larger lumps.
+        let has_large_lumps = |index: usize| looks.0[index].lumps > 5;
         for (index, material) in materials.iter().enumerate() {
-            for other in &materials[..index] {
+            for (number, other) in materials[..index].iter().enumerate() {
                 // By any of the colors that show on the sides.
                 let colors = |m: &Material| [m.colors[0], m.colors[1], m.colors[2], m.lumps];
                 let difference = (colors(material).as_flattened().iter())
                     .zip(colors(other).as_flattened())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0, f32::max);
-                assert!(difference > 0.05, "{index}: {material:?} {other:?}");
+                let differs =
+                    difference > 0.05 || has_large_lumps(index) != has_large_lumps(number);
+                assert!(differs, "{index}: {material:?} {other:?}");
             }
         }
     }

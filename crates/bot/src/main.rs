@@ -474,6 +474,19 @@ fn percentile(sorted: &[Duration], percent: usize) -> Option<Duration> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_code_is_sent_only_encrypted_or_to_this_computer() {
+        // Nothing answers at either address.
+        for (url, refused) in [
+            ("ws://game.invalid/play", true),
+            ("ws://127.0.0.1:1/", false),
+        ] {
+            let joining = connect(url, "bot-1", "CODE".to_owned(), &mut Report::default()).await;
+            let error = joining.err().unwrap().to_string();
+            assert_eq!(error == "an invite code needs wss://", refused, "{error}");
+        }
+    }
+
     #[test]
     fn percentiles_use_nearest_rank() {
         let times: Vec<_> = (1..=200).map(Duration::from_millis).collect();

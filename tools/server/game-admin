@@ -16,6 +16,8 @@ world=$state/world.db
 backups=$state/backups
 # A copy of the backup that will become the world, ready to be moved there.
 next=$state/next.db
+# The files of a world that is being replaced, until all of them are there.
+moving=$state/replaced/moving
 # Three lines: the new version, the one before and the backup, or "none". It is there from before a release starts the new
 # version until that is healthy or undone. The game does not start while this is there, unless
 # the other file is there too, which a restart of the machine removes. So no version that was
@@ -157,7 +159,7 @@ prepare_world() {
 # Moves the world to a folder of its own, while the game is stopped. If this is interrupted, the
 # next try goes on with the same folder, so that the files of a world stay together.
 remove_world() {
-  local moving=$state/replaced/moving old file
+  local old file
   mkdir -p "$moving"
   for file in "$world" "$world-wal" "$world-shm"; do
     [ ! -e "$file" ] || mv "$file" "$moving/"
@@ -228,6 +230,8 @@ release() {
     # healthy, and going back needs no more space.
     check_space 5 "$world" "$world-wal"
   fi
+  # Going back moves the world there, maybe on a disk that is full by then.
+  runuser -u game -- mkdir -p "$moving" || fail "Cannot make $moving. Nothing was changed"
 
   stop
   if [ -f "$world" ]; then

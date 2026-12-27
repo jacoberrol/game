@@ -138,9 +138,22 @@ so good ones are worth competing for.
 | Log | 1.5 | 1 wood |
 | Rock | 2.5 | 1 stone |
 | Ore vein, coal seam | 3 | 2 ore or coal |
+| Rich ore vein, rich coal seam | 3 | 3 ore or coal |
 | Lantern | 0.5 | itself |
 | Other building blocks | 1 | itself |
 
+- **Digging deep pays (chosen by Jake).** Pockets of ore and coal are larger and more common from 14
+  blocks below the ground, and again from 28, where they are also rich. Rich blocks have more and
+  larger lumps. In a tunnel, a minute by hand gives about this much, without the time to get down:
+
+| Blocks below the ground | Ore | Coal | Stone |
+|---|---|---|---|
+| 6 | 3 | 5 | 19 |
+| 20 | 9 | 10 | 12 |
+| 34 | 17 | 19 | 10 |
+
+- The numbers are in `data/worldgen.toml` and in the files of these blocks. Grass and soil cover
+  all rock, so no ore shows at the surface.
 - Deposits cannot be dug, because machines need them and they never run out.
 - The lowest layer of the world is bedrock, one block thick and much darker than rock. Nobody can
   dig, craft or place it, not even in a solo game with every item. Land there that players

@@ -151,10 +151,19 @@ struct Hills {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Seam<B> {
-    block: B,
     spacing: u8,
+    /// From the surface down. Each ends where the next starts.
+    levels: Vec<SeamLevel<B>>,
+}
+
+/// How the pockets of a seam are from some depth below the ground on.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeamLevel<B> {
+    depth: u8,
+    block: B,
     percent: u8,
-    radius: u8,
+    radius: f32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -242,7 +251,7 @@ impl Settings {
 
         let ground = [&self.surface, &self.soil, &self.rock, &self.bottom]
             .into_iter()
-            .chain(self.seams.iter().map(|seam| &seam.block))
+            .chain(self.seam_levels().map(|level| &level.block))
             .chain(self.deposits.kinds.iter().map(|kind| &kind.block));
         for id in ground {
             let block = catalog.item(id).and_then(|item| item.block.as_ref());
@@ -269,7 +278,7 @@ impl Settings {
                 Err(SettingsError::OutOfRange(rule))
             }
         };
-        let percents = (self.seams.iter().map(|seam| seam.percent)).chain([
+        let percents = (self.seam_levels().map(|level| level.percent)).chain([
             self.trees.percent,
             self.trees.autumn_percent,
             self.forests.percent,
@@ -300,8 +309,16 @@ impl Settings {
             "percent must be at most 100",
         )?;
         check(
-            (self.seams.iter()).all(|s| s.spacing >= 8 && (1..=8).contains(&s.radius)),
+            self.seams.iter().all(|seam| seam.spacing >= 8)
+                && (self.seam_levels()).all(|level| (1.0..=8.0).contains(&level.radius)),
             "seam spacing must be at least 8 and radius from 1 to 8",
+        )?;
+        check(
+            self.seams.iter().all(|seam| {
+                seam.levels.first().is_some_and(|level| level.depth == 0)
+                    && seam.levels.is_sorted_by(|a, b| a.depth < b.depth)
+            }),
+            "the first level of a seam must have depth 0, and each other one be deeper than the last",
         )?;
         check(
             self.trees.spacing >= 4 && forests.spacing >= 4,
@@ -335,6 +352,10 @@ impl Settings {
 }
 
 impl<B> Settings<B> {
+    fn seam_levels(&self) -> impl Iterator<Item = &SeamLevel<B>> {
+        self.seams.iter().flat_map(|seam| &seam.levels)
+    }
+
     /// The same settings with every block replaced by `f` of it.
     fn map_blocks<C, E>(&self, mut f: impl FnMut(&B) -> Result<C, E>) -> Result<Settings<C>, E> {
         Ok(Settings {
@@ -347,11 +368,17 @@ impl<B> Settings<B> {
             hills: self.hills.clone(),
             seams: (self.seams.iter())
                 .map(|seam| {
+                    let levels = seam.levels.iter().map(|level| {
+                        Ok(SeamLevel {
+                            depth: level.depth,
+                            block: f(&level.block)?,
+                            percent: level.percent,
+                            radius: level.radius,
+                        })
+                    });
                     Ok(Seam {
-                        block: f(&seam.block)?,
                         spacing: seam.spacing,
-                        percent: seam.percent,
-                        radius: seam.radius,
+                        levels: levels.collect::<Result<_, _>>()?,
                     })
                 })
                 .collect::<Result<_, _>>()?,
@@ -800,17 +827,27 @@ impl WorldGenerator {
     fn add_seams(&self, area: &mut Area) {
         for (kind, seam) in (0..).zip(&self.settings.seams) {
             let spacing = u32::from(seam.spacing);
-            let radius = u32::from(seam.radius);
-            for cell_y in cells(area.y, radius, spacing) {
-                for cell_z in cells(area.z, radius, spacing) {
-                    for cell_x in cells(area.x, radius, spacing) {
+            let radii = seam.levels.iter().map(|level| level.radius);
+            let reach = radii.fold(0.0, f32::max) as u32;
+            let most = seam.levels.iter().map(|level| level.percent).max();
+            for cell_y in cells(area.y, reach, spacing) {
+                for cell_z in cells(area.z, reach, spacing) {
+                    for cell_x in cells(area.x, reach, spacing) {
                         let cell = [kind, cell_x, cell_y, cell_z];
                         let mut random = Random::new(self.seed, Purpose::Seam, cell);
-                        if random.percent(seam.percent) {
-                            let x = cell_x * spacing + random.below(spacing);
-                            let y = cell_y * spacing + random.below(spacing);
-                            let z = cell_z * spacing + random.below(spacing);
-                            self.add_pocket(area, seam.block, radius, [x, y, z]);
+                        let share = random.below(100);
+                        // Finding the ground takes longest, so not for what is empty at any depth.
+                        if most.is_none_or(|most| share >= most.into()) {
+                            continue;
+                        }
+                        let x = cell_x * spacing + random.below(spacing);
+                        let y = cell_y * spacing + random.below(spacing);
+                        let z = cell_z * spacing + random.below(spacing);
+                        let ground = ground_height(self.seed, &self.settings, x, z);
+                        let mut levels = seam.levels.iter().rev();
+                        let level = levels.find(|level| y + u32::from(level.depth) <= ground);
+                        if let Some(level) = level.filter(|level| share < level.percent.into()) {
+                            self.add_pocket(area, level.block, level.radius, [x, y, z]);
                         }
                     }
                 }
@@ -819,15 +856,16 @@ impl WorldGenerator {
     }
 
     /// Replaces the rock in a ball with `block`.
-    fn add_pocket(&self, area: &mut Area, block: u16, radius: u32, center: [u32; 3]) {
+    fn add_pocket(&self, area: &mut Area, block: u16, radius: f32, center: [u32; 3]) {
         let [cx, cy, cz] = center;
-        for y in overlap(area.y, cy, radius) {
-            for z in overlap(area.z, cz, radius) {
-                for x in overlap(area.x, cx, radius) {
+        let reach = radius as u32;
+        for y in overlap(area.y, cy, reach) {
+            for z in overlap(area.z, cz, reach) {
+                for x in overlap(area.x, cx, reach) {
                     let distance_squared =
                         x.abs_diff(cx).pow(2) + y.abs_diff(cy).pow(2) + z.abs_diff(cz).pow(2);
                     let rock_top = area.ground(x, z) - u32::from(self.settings.soil_depth);
-                    if distance_squared <= radius.pow(2) && y < rock_top {
+                    if distance_squared as f32 <= radius * radius && y < rock_top {
                         area.set(x, y, z, block);
                     }
                 }

@@ -125,7 +125,7 @@ fn fixed_seed_gives_the_expected_world() {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 7_764_324_284_082_666_352);
+    assert_eq!(checksum, 1_765_948_055_606_865_670);
 }
 
 #[test]
@@ -212,7 +212,7 @@ fn land_has_soil_plants_and_underground_seams() {
     }
     let rock = counts["rock"];
     for seam in ["coal_seam", "ore_vein"] {
-        let count = counts[seam];
+        let count = counts[seam] + counts[&format!("rich_{seam}")];
         assert!(
             count * 200 > rock && count * 10 < rock,
             "{seam}: {count} of {rock}"
@@ -911,7 +911,9 @@ fn rejects_settings_out_of_range() {
         ("plots = [2, 2, 2, 2, 2, 3]", "plots = []"),
         ("count = 30", "count = 60"),
         ("    { block = \"ore_deposit\", count = 12 },\n", ""),
-        ("radius = 2", "radius = 0"),
+        ("radius = 2.0", "radius = 0.5"),
+        ("depth = 0,", "depth = 1,"),
+        ("depth = 14", "depth = 28"),
         ("width = 8", "width = 33"),
         ("width = 8", "width = 0"),
         ("\", count = 12", "\", count = 255"),
@@ -925,6 +927,90 @@ fn rejects_settings_out_of_range() {
     }
     let error = parse_with("depth = 3\n", "depth = 3\nshape = \"round\"\n");
     assert!(matches!(error, SettingsError::Syntax(_)));
+}
+
+#[test]
+fn seams_are_denser_and_richer_the_deeper_they_are() {
+    let mut world = World::new(5);
+    // How many of a thousand blocks are coal and ore, and how many of those are rich.
+    let shares = [5..14, 17..25, 31..40].map(|depths| {
+        let (mut all, mut found, mut rich) = (0, [0, 0], 0);
+        for (x, z) in (200..328).flat_map(|z| (200..328).map(move |x| (x, z))) {
+            let ground = world.ground(x, z);
+            for y in depths.clone().filter_map(|depth| ground.checked_sub(depth)) {
+                let id = world.block(x, y, z);
+                all += 1;
+                for (count, seam) in found.iter_mut().zip(["coal_seam", "ore_vein"]) {
+                    *count += u32::from(id.ends_with(seam));
+                }
+                rich += u32::from(id.starts_with("rich_"));
+            }
+        }
+        (found.map(|count| count * 1000 / all), rich)
+    });
+    for seam in 0..2 {
+        let [near, middle, deep] = [0, 1, 2].map(|level| shares[level].0[seam]);
+        assert!(near < middle && middle < deep, "{shares:?}");
+    }
+    assert!(shares[0].1 == 0 && shares[2].1 > 0, "{shares:?}");
+}
+
+/// What a player finds in a minute with bare hands, in tunnels that stay `depth` blocks below the
+/// ground: ore, coal and stone. They dig all ore and coal that shows, and whatever is behind it.
+fn mined_in_a_minute(world: &mut World, depth: u32) -> [f64; 3] {
+    let catalog = catalog();
+    let is_found = |id: &str| id.ends_with("ore_vein") || id.ends_with("coal_seam");
+    let mut gained: HashMap<String, u32> = HashMap::new();
+    let mut seconds = 0.0;
+    for z in (60..2000).step_by(120) {
+        let mut dug = HashSet::new();
+        for x in 100..400 {
+            let ground = world.ground(x, z);
+            if ground < depth + 3 {
+                continue;
+            }
+            let feet = at(x, ground - depth, z);
+            let mut next = vec![(feet, true), (beside(feet, 0, 1, 0), true)];
+            while let Some((pos, in_the_way)) = next.pop() {
+                let id = world.block(pos.x(), pos.y(), pos.z()).to_owned();
+                if id == "bedrock" || !(in_the_way || is_found(&id)) || !dug.insert(pos) {
+                    continue;
+                }
+                let block = catalog.item(&id).and_then(|item| item.block.as_ref());
+                if let Some(dig) = block.and_then(|block| block.dig.as_ref()) {
+                    seconds += dig.seconds;
+                    for (item, count) in &dig.gives {
+                        *gained.entry(item.clone()).or_default() += count.get();
+                    }
+                }
+                for [x, y, z] in [
+                    [1, 0, 0],
+                    [-1, 0, 0],
+                    [0, 1, 0],
+                    [0, -1, 0],
+                    [0, 0, 1],
+                    [0, 0, -1],
+                ] {
+                    next.push((beside(pos, x, y, z), false));
+                }
+            }
+        }
+    }
+    ["ore", "coal", "stone"].map(|id| f64::from(gained[id]) * 60.0 / seconds)
+}
+
+#[test]
+fn a_minute_of_digging_gives_more_the_deeper_it_is() {
+    let mut world = World::new(5);
+    let minutes = [6, 20, 34].map(|depth| mined_in_a_minute(&mut world, depth));
+    for resource in 0..2 {
+        let [near, middle, deep] = minutes.map(|minute| minute[resource]);
+        assert!(middle > near * 1.5 && deep > middle * 1.3, "{minutes:.1?}");
+        // Near the surface it is still worth it.
+        assert!(near > 2.5 && deep < near * 6.0, "{minutes:.1?}");
+    }
+    // And there is more stone.
+    assert!(minutes[0][2] > minutes[2][2], "{minutes:.1?}");
 }
 
 /// Only meaningful in a release build:

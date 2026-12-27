@@ -53,7 +53,8 @@ cat >target/server/release/game-server <<GAME
 sqlite3 "$HOST/var/lib/game/world.db" "CREATE TABLE IF NOT EXISTS world (seen);
   INSERT INTO world SELECT 'new' WHERE NOT EXISTS (SELECT 1 FROM world);
   UPDATE world SET seen = seen || ' $VERSION'"
-[ $VERSION = crashing ] || echo $VERSION >"$HOST/running"
+# The disk is full after the crash.
+[ $VERSION = crashing ] && touch "$HOST/full" || echo $VERSION >"$HOST/running"
 GAME
 chmod +x target/server/release/game-server
 STUB
@@ -92,15 +93,16 @@ fi
 exec "$SQLITE" "$@"
 STUB
 
-# With DISK=full, a copy ends in the middle. With DISK=low, there is little space, and with
-# DISK=tight, there is enough for two copies of the world.
+# With DISK=full or after a crash, a copy ends in the middle. With DISK=low, there is little space,
+# and with DISK=tight, there is enough for two copies of the world.
 stub cp <<'STUB'
-if [ "${DISK:-}" = full ] && [[ $* == *.partial ]]; then
+if { [ "${DISK:-}" = full ] || [ -e "$HOST/full" ]; } && [[ $* == *.partial ]]; then
   echo half >"${!#}"
   exit 1
 fi
 exec /bin/cp "$@"
 STUB
+stub mkdir <<<'[ -e "$HOST/full" ] && [ ! -d "${!#}" ] && exit 1; exec /bin/mkdir "$@"'
 stub df <<'STUB'
 case ${DISK:-} in low) free=90000 ;; tight) free=310000 ;; *) free=900000 ;; esac
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted\ndisk 1000000 1 %s 1%% /\n' $free
@@ -117,7 +119,7 @@ check() {
 }
 # Tries to deploy a version, and shows whether it worked and what the server did.
 deploy() {
-  rm -f "$HOST/events"
+  rm -f "$HOST/events" "$HOST/full"
   VERSION=$1 "$work/repo/tools/server/deploy.sh" somewhere >"$work/output" 2>&1 && echo -n "deployed:" || echo -n "failed:"
   [ ! -e "$HOST/events" ] || tr '\n' ' ' <"$HOST/events" | sed 's/^/ /; s/ $//'
 }
