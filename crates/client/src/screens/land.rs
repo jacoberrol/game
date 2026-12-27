@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use egui::{
-    Align2, Color32, CursorIcon, Id, Painter, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CursorIcon, Event, Id, MouseWheelUnit, Painter, Rect, Sense, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use game_core::PLOT_SIZE;
 use game_core::position::PlotPos;
@@ -13,7 +14,7 @@ use glam::{IVec2, Vec3, Vec3Swizzles};
 use crate::game::notices::strength;
 use crate::game::session::{Game, Land, LandUse, plot_place};
 use crate::screens::hud::{paper, reason};
-use crate::screens::map::{Map, Mark};
+use crate::screens::map::{Map, Mark, ZOOMS, draw_start};
 use crate::screens::overlay::{INK, PAPER};
 use crate::screens::page::{MISSING, plain, press, strong, width, write};
 
@@ -33,6 +34,10 @@ const LARGEST_MAP: f32 = 470.0;
 const CHOSEN: f32 = 48.0;
 const LEGEND_LINE: f32 = 25.0;
 const GAP: f32 = 9.0;
+/// The buttons that zoom are square.
+const BUTTON: f32 = 34.0;
+/// How far to move two fingers for one step, in points.
+const SWIPE: f32 = 60.0;
 
 /// What the player does on the large map.
 pub struct LandPage {
@@ -46,6 +51,10 @@ pub struct LandPage {
     refusal: Option<(&'static str, f32)>,
     /// The player went on, so the refusal is over.
     went_on: bool,
+    /// How often the map is zoomed out.
+    pub zoom: u32,
+    /// What the wheel turned that is not a whole step yet.
+    turned: f32,
 }
 
 /// The plot of a place.
@@ -70,7 +79,29 @@ impl LandPage {
             choice: None,
             refusal: refusal.map(|text| (text, 1.0)),
             went_on: false,
+            zoom: 0,
+            turned: 0.0,
         }
+    }
+
+    /// Zooms out one step for a wheel that is turned towards the player, and in for the other way.
+    fn turn_wheel(&mut self, ui: &Ui) {
+        let turned: f32 = ui.input(|input| {
+            let turned = input.events.iter().map(|event| match event {
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta,
+                    ..
+                } => delta.y / SWIPE,
+                Event::MouseWheel { delta, .. } => delta.y,
+                _ => 0.0,
+            });
+            turned.sum()
+        });
+        self.turned -= turned;
+        let steps = self.turned.trunc();
+        self.turned -= steps;
+        self.zoom = self.zoom.saturating_add_signed(steps as i32).min(ZOOMS);
     }
 
     /// Shows what is there now.
@@ -109,21 +140,34 @@ impl LandPage {
 
 /// The large map in the corner, and below it the chosen plot and what the colors and marks mean.
 pub fn draw(ui: &mut Ui, screen: Rect, page: &mut LandPage, map: &mut Map) {
+    page.turn_wheel(ui);
     let room = screen.shrink(if screen.size().min_elem() < 480.0 {
         10.0
     } else {
         16.0
     });
-    let wide = LARGEST_MAP.min(room.width());
-    let legend = legend(ui.painter(), map, wide - 24.0);
+    let one_line = CHOSEN + LEGEND_LINE + 8.0 + 2.0 * GAP + 4.0;
+    let largest = if page.zoom == 0 {
+        LARGEST_MAP
+    } else {
+        room.height() - one_line
+    };
+    let wide = largest.min(room.width());
+    let legend = legend(ui.painter(), map, page.zoom, wide - 24.0);
     let legend_height = legend.len() as f32 * LEGEND_LINE + 8.0;
     let below = CHOSEN + legend_height + 2.0 * GAP + 4.0;
     let side = wide.min(room.height() - below);
-    let place = Align2::RIGHT_TOP.align_size_within_rect(vec2(wide, side), room);
-    let place = Align2::CENTER_CENTER.align_size_within_rect(Vec2::splat(side), place);
+    let place = if page.zoom == 0 {
+        let place = Align2::RIGHT_TOP.align_size_within_rect(vec2(wide, side), room);
+        Align2::CENTER_CENTER.align_size_within_rect(Vec2::splat(side), place)
+    } else {
+        // Beside it is room for the buttons.
+        let side = side.min(room.width() - BUTTON - GAP);
+        Align2::RIGHT_TOP.align_size_within_rect(Vec2::splat(side), room)
+    };
 
     let response = ui.interact(place, Id::unique("map"), Sense::click());
-    let plot = |at: Option<_>| at.and_then(|at| map.plot_at(place, at));
+    let plot = |at: Option<_>| at.and_then(|at| map.plot_at(place, page.zoom, at));
     if plot(response.hover_pos()).is_some() {
         ui.set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -136,11 +180,12 @@ pub fn draw(ui: &mut Ui, screen: Rect, page: &mut LandPage, map: &mut Map) {
         page.owner = None;
         page.go_on();
     }
-    map.draw(ui.painter(), place, Some(page.chosen));
+    map.draw(ui.painter(), place, page.zoom, Some(page.chosen));
+    draw_zoom(ui, place, page);
 
     let left = pos2(room.right() - wide, place.bottom() + GAP);
     let row = Rect::from_min_size(left, vec2(wide, CHOSEN));
-    draw_chosen(ui, row, page, map.land(page.chosen));
+    draw_chosen(ui, row, page, map);
     let row = Rect::from_min_size(
         row.left_bottom() + vec2(0.0, GAP),
         vec2(wide, legend_height),
@@ -154,7 +199,39 @@ pub fn draw(ui: &mut Ui, screen: Rect, page: &mut LandPage, map: &mut Map) {
         let style = strong(15.0).colored(MISSING);
         write(&painter, at, text, style, wide - 28.0);
     } else {
-        draw_legend(ui.painter(), row, &legend, map);
+        draw_legend(ui.painter(), row, &legend, &map.kinds(page.zoom));
+    }
+}
+
+/// The buttons that zoom, at the upper left of the map. The corner of the square around a round map is
+/// free.
+fn draw_zoom(ui: &mut Ui, map: Rect, page: &mut LandPage) {
+    let left = if page.zoom == 0 {
+        map.left()
+    } else {
+        map.left() - GAP - BUTTON
+    };
+    // Each has its own place, so that clicking once too often does nothing.
+    let mut button = |line: f32, is_plus: bool| {
+        let top = map.top() + line * (BUTTON + GAP);
+        let place = Rect::from_min_size(pos2(left, top), Vec2::splat(BUTTON));
+        let (rect, is_clicked) = press(ui, place, Id::unique(("zoom", is_plus)), 6, false);
+        let stroke = Stroke::new(2.6, INK);
+        let half = Vec2::X * 7.0;
+        for half in [half, half.rot90()]
+            .into_iter()
+            .take(1 + usize::from(is_plus))
+        {
+            (ui.painter()).line_segment([rect.center() - half, rect.center() + half], stroke);
+        }
+        is_clicked
+    };
+    let is_out = page.zoom < ZOOMS && button(0.0, false);
+    let is_in = page.zoom > 0 && button(1.0, true);
+    if is_out {
+        page.zoom += 1;
+    } else if is_in {
+        page.zoom -= 1;
     }
 }
 
@@ -163,19 +240,21 @@ enum Entry {
     Land(Land),
     /// A deposit, by its place in [`Map::kinds`].
     Deposit(usize),
+    Start,
 }
 
 const SWATCH: f32 = 18.0;
 
 /// The entries of the legend in lines that fit, and how far from the left each starts.
-fn legend(painter: &Painter, map: &Map, room: f32) -> Vec<Vec<(Entry, String, f32)>> {
+fn legend(painter: &Painter, map: &Map, zoom: u32, room: f32) -> Vec<Vec<(Entry, String, f32)>> {
     let lands = [(Land::Own, "Yours"), (Land::Other, "Someone else's")];
     let lands = lands.map(|(land, text)| (Entry::Land(land), text.to_owned()));
-    let kinds = map.kinds().into_iter().enumerate();
+    let kinds = map.kinds(zoom).into_iter().enumerate();
     let kinds = kinds.map(|(index, mark)| (Entry::Deposit(index), mark.name.clone()));
+    let start = (map.shows_start(zoom)).then(|| (Entry::Start, "Start".to_owned()));
     let mut lines = vec![Vec::new()];
     let mut end = 0.0;
-    for (entry, text) in lands.into_iter().chain(kinds) {
+    for (entry, text) in lands.into_iter().chain(start).chain(kinds) {
         let wide = SWATCH + 6.0 + width(painter, &text, plain(14.0));
         if end + wide > room && end > 0.0 {
             lines.push(Vec::new());
@@ -189,9 +268,8 @@ fn legend(painter: &Painter, map: &Map, room: f32) -> Vec<Vec<(Entry, String, f3
 }
 
 /// Says what the colors and marks mean.
-fn draw_legend(painter: &Painter, row: Rect, lines: &[Vec<(Entry, String, f32)>], map: &Map) {
+fn draw_legend(painter: &Painter, row: Rect, lines: &[Vec<(Entry, String, f32)>], kinds: &[&Mark]) {
     paper(painter, row, 12.0, PAPER, 1.8, 24);
-    let kinds: Vec<&Mark> = map.kinds();
     for (number, line) in lines.iter().enumerate() {
         let y = row.top() + 4.0 + (number as f32 + 0.5) * LEGEND_LINE;
         for (entry, text, start) in line {
@@ -202,6 +280,7 @@ fn draw_legend(painter: &Painter, row: Rect, lines: &[Vec<(Entry, String, f32)>]
                     let line = Stroke::new(1.4, INK);
                     painter.rect(swatch, 4.0, land.color(), line, StrokeKind::Middle);
                 }
+                Entry::Start => draw_start(painter, at + vec2(SWATCH / 2.0, 0.0), 0.9),
                 Entry::Deposit(index) => {
                     kinds[*index].draw(painter, at + vec2(SWATCH / 2.0, 0.0), 1.0);
                 }
@@ -213,7 +292,8 @@ fn draw_legend(painter: &Painter, row: Rect, lines: &[Vec<(Entry, String, f32)>]
 }
 
 /// The chosen plot, its owner, and what can be done with it.
-fn draw_chosen(ui: &mut Ui, row: Rect, page: &mut LandPage, land: Land) {
+fn draw_chosen(ui: &mut Ui, row: Rect, page: &mut LandPage, map: &Map) {
+    let land = map.land(page.chosen);
     let style = strong(15.0);
     let painter = ui.painter().clone();
     paper(
@@ -240,6 +320,8 @@ fn draw_chosen(ui: &mut Ui, row: Rect, page: &mut LandPage, land: Land) {
         is_clicked
     };
     let title = match land {
+        // Too far away to change anything.
+        _ if !map.is_near(page.chosen) => title(land, page.owner.as_deref()),
         Land::Open => {
             if button(ui, "Claim", true) {
                 page.choose(plot.map(LandUse::Claim));
@@ -466,6 +548,79 @@ pub mod tests {
         assert_eq!(land(&mut page).chosen, HERE + IVec2::new(0, -3));
     }
 
+    fn turn_wheel(page: &mut Page, unit: MouseWheelUnit, y: f32) {
+        page.shapes(vec![Event::MouseWheel {
+            unit,
+            delta: vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Default::default(),
+        }]);
+    }
+
+    #[test]
+    fn the_wheel_and_the_buttons_zoom_step_by_step() {
+        let mut page = page(&[], &[]);
+        let (line, point) = (MouseWheelUnit::Line, MouseWheelUnit::Point);
+        for (unit, y, zoom) in [
+            (line, 1.0, 0),
+            (line, -1.0, 1),
+            // Two fingers.
+            (point, -SWIPE / 2.0, 1),
+            (point, -SWIPE / 2.0, 2),
+            (line, -9.0, ZOOMS),
+            (line, 1.0, ZOOMS - 1),
+            (line, 9.0, 0),
+        ] {
+            turn_wheel(&mut page, unit, y);
+            assert_eq!(land(&mut page).zoom, zoom, "{y}");
+        }
+
+        // The upper button zooms out, and the lower one in. Once too often does nothing.
+        let buttons = |page: &mut Page, line: f32| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), page.size).shrink(16.0);
+            let one_line = CHOSEN + LEGEND_LINE + 8.0 + 2.0 * GAP + 4.0;
+            let side = if land(page).zoom == 0 {
+                LARGEST_MAP - BUTTON - GAP
+            } else {
+                screen.height() - one_line
+            };
+            let left = screen.right() - side - GAP - BUTTON;
+            pos2(left, screen.top() + line * (BUTTON + GAP)) + Vec2::splat(BUTTON / 2.0)
+        };
+        for (line, zoom) in [
+            (0.0, 1),
+            (0.0, 2),
+            (0.0, 3),
+            (0.0, 3),
+            (1.0, 2),
+            (1.0, 1),
+            (1.0, 0),
+        ] {
+            let at = buttons(&mut page, line);
+            page.click_at(at);
+            assert_eq!(land(&mut page).zoom, zoom);
+        }
+    }
+
+    #[test]
+    fn far_land_can_be_looked_at_but_not_changed() {
+        for (owner, title) in [(0, "Your land"), (7, "Land of Ben")] {
+            // Explored, but its blocks are not here, as if it were far away.
+            let mut page = page(&[(2, 1, owner)], &[(2, 1), (1, 2)]);
+            land(&mut page).zoom = 1;
+            page.shapes(Vec::new());
+            for (plot, title) in [((2, 1), title), ((1, 2), "Open land")] {
+                land(&mut page).chosen = HERE + IVec2::from(plot);
+                land(&mut page).owner = (title == "Land of Ben").then(|| "Ben".to_owned());
+                assert!(page.has(title));
+                assert!(!page.has("Claim") && !page.has("Give up"));
+            }
+            land(&mut page).chosen = HERE;
+            assert!(page.has("Claim"));
+        }
+    }
+
     const WINDOWS: [(f32, f32); 7] = [
         (1280.0, 720.0),
         (2560.0, 1440.0),
@@ -520,9 +675,13 @@ pub mod tests {
             for (width, height) in WINDOWS {
                 let mut page = page(&[(0, 0, 0)], &[]);
                 page.size = vec2(width, height);
-                land(&mut page).asks = asks;
-                land(&mut page).refusal = refusal;
-                page.assert_nothing_overlaps();
+                for zoom in [0, 1, ZOOMS] {
+                    // The check also turns the wheel.
+                    land(&mut page).zoom = zoom;
+                    land(&mut page).asks = asks;
+                    land(&mut page).refusal = refusal;
+                    page.assert_nothing_overlaps();
+                }
             }
         }
     }

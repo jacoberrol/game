@@ -338,6 +338,7 @@ impl GameWindow {
         self.sign = Sign::default();
         if let Some(game) = self.session.game_mut() {
             self.map.start(&game.catalog, &game.numbers);
+            self.map.explored.enter(game.place().0.xz());
             let renderer = &mut self.canvas.egui_renderer;
             let icons = Icons::new(&self.canvas.gpu, &self.scene, renderer, &game.catalog);
             if let Some(old) = self.icons.replace(icons) {
@@ -493,16 +494,9 @@ impl GameWindow {
                 players.push(player);
             }
             self.map.explore(self.camera.position.xz(), now);
-            let is_shown = match self.page {
-                None => !self.map.is_hidden,
-                Some(Page::Land(_)) => true,
-                Some(_) => false,
-            };
-            if is_shown {
-                let others = players.iter().map(|player| player.head().xz()).collect();
-                let (terrain, owners) = (&game.terrain, game.owners());
-                (self.map).show(terrain, owners, self.camera.yaw, others, TILES);
-            }
+            let others = players.iter().map(|player| player.head().xz()).collect();
+            let (terrain, owners) = (&game.terrain, game.owners());
+            (self.map).show(terrain, owners, self.camera.yaw, others, TILES);
             if let (false, Some(icons)) = (self.page.is_some(), &self.icons) {
                 let eye = self.camera.position.as_dvec3();
                 let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());

@@ -639,7 +639,15 @@ cargo play --server <url>                          # join from then on
   The picture goes around: a plot that comes near replaces one that is far away, so that walking on moves
   nothing. The graphics card turns it, together with the player. Deposits are the blocks that cannot be
   dug and are not retired.
-- `explored.rs` keeps one bit for each 4 x 4 blocks of the world. It is saved every 30 seconds and at the end,
+- When a plot is drawn, also while the map is hidden, `explored.rs` gets the average color of each 4 x 4
+  blocks in it, without its owner, and its deposits. The map of the world is made from that. It is one
+  texture of 512 x 512 pixels, made when the player first zooms out. Later, only plots that changed are drawn
+  into it, or all of it if there are more than 256.
+- Of the server, the client learns only where the player enters. So the map knows the start only if the player
+  entered exactly in the middle of a block since the map remembers it, which only new players do.
+- `explored.rs` also keeps one bit for each 4 x 4 blocks of the world. The file has these bits, 3 bytes for the
+  color of each explored cell, and lines of text for the start and the deposits. Files from before have
+  only the bits, and are still read. It is saved every 30 seconds and at the end,
   as `game-client/maps/<hash>.txt` in the folder where the system keeps the data of programs. A broken file
   counts as nothing explored. The server does not say which world it runs, so a new world at the same
   address, for the same name, still shows as explored what was explored in the old one. A solo game without
@@ -697,7 +705,8 @@ cargo play --server <url>                          # join from then on
 - With `--building`, `--storage storage` shows the page of the item with that ID, and
   `--stored 4988` says how much is in it.
 - `--map` shows the small map with made-up owners and players, and `--land 3,1` the large one. The chosen
-  plot is that many plots from the one of the camera. With `--building`, `--full` adds a refusal, and `--entered` shows
+  plot is that many plots from the one of the camera. `--zoom 3` zooms it out to the whole world, where a few
+  made-up walks are explored. With `--building`, `--full` adds a refusal, and `--entered` shows
   the sign for the land where the camera is.
 - To look for flicker, add `--motion forward`, `sideways`, `turn` or `sun`. This draws 60
   pictures, such as `name-00.png`. Step through them, or compare each with the next.
