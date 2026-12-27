@@ -147,11 +147,20 @@ impl BlockRules {
         pitch: f64,
         block_at: impl Fn(BlockPos) -> Option<u16>,
     ) -> Option<Target> {
+        self.find_target_along(eye, direction(yaw, pitch), block_at)
+    }
+
+    /// `direction` is one block long.
+    fn find_target_along(
+        &self,
+        eye: [f64; 3],
+        direction: [f64; 3],
+        block_at: impl Fn(BlockPos) -> Option<u16>,
+    ) -> Option<Target> {
         // Far outside the world, block positions could overflow. This refuses NaN too.
         if !eye.iter().all(|value| value.abs() < 1e6) {
             return None;
         }
-        let direction = direction(yaw, pitch);
 
         let mut place = eye.map(|value| value.floor() as i32);
         let mut side = None;
@@ -217,16 +226,24 @@ impl BlockRules {
         block_at: impl Fn(BlockPos) -> Option<u16>,
     ) -> Option<f64> {
         let direction = direction(yaw, pitch);
-        let away = animal.meets(eye, direction, margin)?;
+        let (away, nearest) = animal.meets(eye, direction, margin)?;
         if away > self.settings.reach {
             return None;
         }
-        let target = self.find_target(eye, yaw, pitch, block_at);
-        let is_hidden = target.is_some_and(|target| {
-            let low = [target.block.x(), target.block.y(), target.block.z()].map(f64::from);
-            let high = low.map(|low| low + 1.0);
-            herds::meets(eye, direction, low, high).is_some_and(|block| block < away)
-        });
+        // The animal itself must be in sight, because the margin can reach past a block.
+        let to = [0, 1, 2].map(|axis| nearest[axis] - eye[axis]);
+        let distance = to.iter().map(|part| part * part).sum::<f64>().sqrt();
+        if distance < 1e-6 {
+            return Some(away);
+        }
+        let direction = to.map(|part| part / distance);
+        let is_hidden = self
+            .find_target_along(eye, direction, block_at)
+            .is_some_and(|target| {
+                let low = [target.block.x(), target.block.y(), target.block.z()].map(f64::from);
+                let high = low.map(|low| low + 1.0);
+                herds::meets(eye, direction, low, high).is_some_and(|block| block < distance - 1e-6)
+            });
         (!is_hidden).then_some(away)
     }
 

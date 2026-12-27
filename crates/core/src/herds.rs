@@ -176,21 +176,6 @@ impl Walk {
             facing: facing_from(self.places[index], next).unwrap_or(self.facing),
         }
     }
-
-    /// The same way, but it ends at the next place after so many blocks.
-    pub fn stopped(&self, way: f64) -> Self {
-        let last = (way.max(0.0).ceil() as usize).min(self.places.len() - 1);
-        // Where it looks on the way there, or if it has not left, where it was about to go.
-        let step = last.max(1);
-        let facing = match self.places.get(step - 1..=step) {
-            Some([from, to]) if last + 1 < self.places.len() => facing_from(*from, *to),
-            _ => None,
-        };
-        Self {
-            places: self.places[..=last].to_vec(),
-            facing: facing.unwrap_or(self.facing),
-        }
-    }
 }
 
 /// The way from a place to one beside it, however high that is.
@@ -229,18 +214,29 @@ pub(crate) fn meets(
 
 impl Stand {
     /// How far away a look from the eyes meets the animal, which counts as larger by `margin` on
-    /// all sides.
-    pub(crate) fn meets(&self, eye: [f64; 3], direction: [f64; 3], margin: f64) -> Option<f64> {
+    /// all sides, and the place of the animal itself that is nearest to where it does.
+    pub(crate) fn meets(
+        &self,
+        eye: [f64; 3],
+        direction: [f64; 3],
+        margin: f64,
+    ) -> Option<(f64, [f64; 3])> {
         let [x, _, z] = self.facing.direction().map(f64::from);
         // As the animal sees it: to its left or right, up, and ahead.
         let turned = |[right, up, back]: [f64; 3]| [right * z - back * x, up, right * x + back * z];
-        let from = [0, 1, 2].map(|axis| eye[axis] - self.position[axis]);
-        meets(
-            turned(from),
-            turned(direction),
-            [-SIDE - margin, -margin, -BACK - margin],
-            [SIDE + margin, TOP + margin, FRONT + margin],
-        )
+        let from = turned([0, 1, 2].map(|axis| eye[axis] - self.position[axis]));
+        let direction = turned(direction);
+        let (low, high) = ([-SIDE, 0.0, -BACK], [SIDE, TOP, FRONT]);
+        let larger = [
+            low.map(|side| side - margin),
+            high.map(|side| side + margin),
+        ];
+        let away = meets(from, direction, larger[0], larger[1])?;
+        let [side, up, ahead] = [0, 1, 2]
+            .map(|axis| (from[axis] + direction[axis] * away).clamp(low[axis], high[axis]));
+        let nearest = [side * z + ahead * x, up, ahead * z - side * x];
+        let nearest = [0, 1, 2].map(|axis| nearest[axis] + self.position[axis]);
+        Some((away, nearest))
     }
 }
 
@@ -304,6 +300,23 @@ impl<F: Fn(BlockPos) -> Space> Meadow<F> {
         let has_room = low.y() == high.y()
             || moved(low, [0, 2, 0]).is_none_or(|above| (self.space)(above) == Space::Free);
         has_room.then_some(to)
+    }
+
+    /// The same way, but it ends at the next place after so many blocks where the animal can stay.
+    pub fn stopped(&self, walk: &Walk, way: f64) -> Walk {
+        let places = &walk.places;
+        let next = (way.max(0.0).ceil() as usize).min(places.len() - 1);
+        let stop = (next..places.len() - 1).find_map(|last| {
+            // Where it looks on the way there, or if it has not left, where it was about to go.
+            let step = last.max(1);
+            let facing = facing_from(places[step - 1], places[step])?;
+            let facing = self.turned(places[last], facing);
+            self.can_face(places[last], facing).then(|| Walk {
+                places: places[..=last].to_vec(),
+                facing,
+            })
+        });
+        stop.unwrap_or_else(|| walk.clone())
     }
 
     /// Whether an animal can go on with its walk after so many blocks of it.
@@ -585,10 +598,30 @@ mod tests {
         let built = HashSet::from([places[0]]);
         assert!(meadow(&built, &none).allows(&walk, 1.5));
 
-        assert_eq!(walk.stopped(1.5).places, places[..3]);
-        assert_eq!(walk.stopped(1.5).at(1.5), walk.at(1.5));
-        assert_eq!(walk.stopped(0.0), Walk::standing(places[0], Facing::East));
-        assert_eq!(walk.stopped(9.0), walk);
+        let open = meadow(&none, &none);
+        assert_eq!(open.stopped(&walk, 1.5).places, places[..3]);
+        assert_eq!(open.stopped(&walk, 1.5).at(1.5), walk.at(1.5));
+        let standing = Walk::standing(places[0], Facing::East);
+        assert_eq!(open.stopped(&walk, 0.0), standing);
+        assert_eq!(open.stopped(&walk, 9.0), walk);
+
+        // Where it turns at a wall, it does not look into that.
+        let turning = [(40, 40), (41, 40), (41, 41), (41, 42)].map(|(x, z)| place(x, 10, z));
+        let turning = Walk::new(turning.into(), Facing::South).unwrap();
+        let built = HashSet::from([place(42, 10, 40)]);
+        let at_wall = meadow(&built, &none);
+        assert!(at_wall.allows(&turning, 0.0));
+        let stopped = at_wall.stopped(&turning, 0.5);
+        assert_eq!(stopped.end(), turning.places[1]);
+        assert!(at_wall.can_face(stopped.end(), stopped.facing));
+        assert_eq!(at_wall.stopped(&stopped, 0.7), stopped);
+        // In a pit where it can look nowhere, it goes on.
+        let pit = [(40, 10), (41, 9), (42, 10)].map(|(x, y)| place(x, y, 40));
+        let through = Walk::new(pit.into(), Facing::East).unwrap();
+        let sides = [(40, 40), (42, 40), (41, 39), (41, 41)].map(|(x, z)| place(x, 9, z));
+        let built = HashSet::from(sides);
+        let in_pit = meadow(&built, &none);
+        assert_eq!(in_pit.stopped(&through, 0.5), through);
 
         let built = HashSet::from([place(41, 10, 40)]);
         let meadow = meadow(&built, &none);
@@ -608,10 +641,13 @@ mod tests {
             let [x, _, z] = facing.direction().map(f64::from);
             let from = |ahead: f64| [10.0 + x * ahead, 9.0, 10.0 + z * ahead];
             let stand = stand(facing);
-            let head = stand.meets(from(1.0), down, 0.0).unwrap();
+            let (head, _) = stand.meets(from(1.0), down, 0.0).unwrap();
             assert!((head - 2.9).abs() < 1e-9, "{head}");
             assert_eq!(stand.meets(from(-1.0), down, 0.0), None);
-            assert!(stand.meets(from(-1.0), down, 0.3).is_some());
+            // The nearest place of the animal is the end of its back.
+            let (_, nearest) = stand.meets(from(-1.0), down, 0.3).unwrap();
+            let back = [10.0 - x * 0.75, 6.1, 10.0 - z * 0.75];
+            assert!((0..3).all(|axis| (nearest[axis] - back[axis]).abs() < 1e-9));
             // Away from it.
             assert_eq!(stand.meets(from(0.0), [0.0, 1.0, 0.0], 0.0), None);
         }

@@ -73,9 +73,9 @@ Players gather by hand anywhere. Machines work only where their resource is:
 Wood has no deposits, because it comes from trees that grow back, and stone has none either
 **(chosen by Jake)**. Fiber comes from herds of animals and from single plants.
 
-Ore, coal and herds are clustered by region, forests are spread, and each quarter of the world lacks
+Ore and coal are clustered by region, herds and forests are spread, and each quarter of the world lacks
 one of the four. So no single area has everything and players have reasons to trade. Only the forest
-near the start can also be in the quarter that has no others.
+and the herd near the start can also be in the quarter that has no others.
 
 These places matter because plain land will not be scarce. The world has 4,096 plots, and 20
 players with 30 plots each would use only 600. Start with 12 deposits of each kind, 12 herds and 30 forests,
@@ -110,6 +110,8 @@ so good ones are worth competing for.
 
 ### Herds
 
+- **One herd is 100 to 200 blocks from the start in every world,** and the others are spread over three
+  quarters of it.
 - A herd has 6 animals. They walk around and graze in a meadow, which is one plot without a deposit or a
   forest. They never leave it, and everyone sees them in the same places.
 - **Players shear them by hand,** by holding the button for digging for 2 seconds. This gives 4 fiber. The

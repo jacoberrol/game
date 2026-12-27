@@ -313,7 +313,8 @@ impl Simulation {
         // It waits until the player is done.
         if let Some(herd) = self.herds.animals.get_mut(&plot) {
             let animal = &mut herd.animals[number as usize];
-            let stopped = animal.walk.stopped(way);
+            let meadow = meadow(plot, &self.spaces, &self.world);
+            let stopped = meadow.stopped(&animal.walk, way);
             animal.next = animal.next.max(now + u64::from(TICKS_PER_SECOND));
             if stopped != animal.walk {
                 animal.walk = stopped;
@@ -606,6 +607,121 @@ mod tests {
         game.give(&ann, &[("stone", 996)]);
         ann.send(DOWN);
         assert_eq!(shear(&mut game, &mut ann, plot, 0), Some(40));
+    }
+
+    /// A floor high above the plot, with a wall one block thick 2 blocks to the east of this place.
+    fn build_wall(game: &mut Game, plot: PlotPos) -> (BlockPos, Vec<BlockPos>) {
+        let stone = game.number("stone");
+        let place = beside(ground_of(plot), 16, 99, 16);
+        let floor = (-8..8).flat_map(|x| (-8..8).map(move |z| (x, z)));
+        for (x, z) in floor {
+            let floor = beside(place, x, -1, z);
+            game.simulation.world.set_block(floor, stone);
+        }
+        let wall = (-3..4).flat_map(|z| (0..4).map(move |y| beside(place, 2, y, z)));
+        let wall: Vec<_> = wall.collect();
+        for block in &wall {
+            game.simulation.world.set_block(*block, stone);
+        }
+        (place, wall)
+    }
+
+    /// Lets one animal walk now, and the others stay.
+    fn start_walk(game: &mut Game, plot: PlotPos, walk: Walk) {
+        let now = game.simulation.steps;
+        let animals = herd(game, plot);
+        animals.iter_mut().for_each(|animal| animal.next = u64::MAX);
+        (animals[0].walk, animals[0].started) = (walk, now);
+    }
+
+    #[test]
+    fn nobody_shears_through_a_wall() {
+        let mut game = Game::start();
+        let (mut ann, plot) = join_at_herd(&mut game, "Ann");
+        let (place, wall) = build_wall(&mut game, plot);
+        let id = first_id(&game, plot);
+        let behind_wall = [4.0, 0.0, 0.5];
+        let mut shear_west = |game: &mut Game, count: u32| {
+            let position = [place.x(), place.y(), place.z()].map(f64::from);
+            for _ in 0..count {
+                let position = [0, 1, 2].map(|axis| position[axis] + behind_wall[axis]);
+                stand_at(game, &ann, position);
+                ann.send(Input {
+                    action: Some(Action::Shear(id)),
+                    yaw: -std::f64::consts::FRAC_PI_2,
+                    pitch: -0.25,
+                    ..DOWN
+                });
+                game.simulation.step();
+                ann.read();
+            }
+            game.simulation.herds.is_any_shorn()
+        };
+        // It comes to the wall and turns there, and then stands with its side to it.
+        let turning = [(0, 0), (1, 0), (1, 1), (1, 2)].map(|(x, z)| beside(place, x, 0, z));
+        let turning = Walk::new(turning.into(), Facing::South).unwrap();
+        start_walk(&mut game, plot, turning);
+        assert!(!shear_west(&mut game, 100));
+        let standing = Walk::standing(beside(place, 1, 0, 0), Facing::South);
+        start_walk(&mut game, plot, standing);
+        assert!(!shear_west(&mut game, 60));
+        // It is the wall that is in the way.
+        for block in wall {
+            game.simulation.world.set_block(block, AIR);
+        }
+        assert!(shear_west(&mut game, 40));
+
+        // Not even if it looked into the wall, where its head reaches far.
+        build_wall(&mut game, plot);
+        let into_wall = Walk::standing(beside(place, 1, 0, 0), Facing::East).at(0.0);
+        let eye = [4.0, 0.6, 0.5];
+        let from = [place.x(), place.y(), place.z()].map(f64::from);
+        let eye = [0, 1, 2].map(|axis| from[axis] + eye[axis]);
+        let sees = |game: &Game| {
+            let west = -std::f64::consts::FRAC_PI_2;
+            let block_at = |pos| game.simulation.world.block(pos);
+            let rules = &game.simulation.rules;
+            (rules.sees_animal(eye, west, 0.0, &into_wall, MARGIN, block_at)).is_some()
+        };
+        assert!(!sees(&game));
+        for (y, z) in (0..4).flat_map(|y| (-3..4).map(move |z| (y, z))) {
+            (game.simulation.world).set_block(beside(place, 2, y, z), AIR);
+        }
+        assert!(sees(&game));
+    }
+
+    #[test]
+    fn an_animal_that_is_shorn_at_a_wall_does_not_look_into_it() {
+        let mut game = Game::start();
+        let (mut ann, plot) = join_at_herd(&mut game, "Ann");
+        let (mut ben, _) = join_at_herd(&mut game, "Ben");
+        let (place, _) = build_wall(&mut game, plot);
+        let turning = [(0, 0), (1, 0), (1, 1), (1, 2)].map(|(x, z)| beside(place, x, 0, z));
+        let turning = Walk::new(turning.into(), Facing::South).unwrap();
+        start_walk(&mut game, plot, turning);
+        // On its way to the wall.
+        (0..8).for_each(|_| game.simulation.step());
+        for _ in 0..40 {
+            assert!(!game.simulation.herds.is_any_shorn());
+            // From the side without the wall.
+            let mut input = aim(&mut game, &ann, plot, 0);
+            game.player(&ann).body.position[0] -= 2.0;
+            input.yaw = std::f64::consts::FRAC_PI_4;
+            ann.send(input);
+            game.simulation.step();
+            ann.read();
+        }
+        assert!(game.simulation.herds.is_any_shorn());
+
+        let walk = herd(&mut game, plot)[0].walk.clone();
+        assert_eq!(walk.end(), beside(place, 1, 0, 0));
+        assert_ne!(walk.facing(), Facing::East);
+        catch_up(&mut game, &mut [&mut ann, &mut ben]);
+        let id = first_id(&game, plot);
+        for client in [&ann, &ben] {
+            assert_eq!(client.animals[&id].facing, walk.facing() as u32);
+            assert_eq!(feet(&client.animals[&id]), walk.end());
+        }
     }
 
     #[test]
