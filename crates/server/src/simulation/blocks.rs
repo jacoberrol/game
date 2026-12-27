@@ -7,7 +7,7 @@ use game_core::catalog::{AIR, ItemCounts};
 use game_core::position::BlockPos;
 use game_proto::{BlockPosition, Place, Refusal, TurnDoor};
 
-use super::player::Digging;
+use super::player::{Digging, Work};
 use super::{Simulation, block_pos};
 use crate::world::ColumnPos;
 
@@ -25,13 +25,11 @@ impl Simulation {
         let Some(dig) = block_there.and_then(|block| self.rules.dig(block)) else {
             return;
         };
-        let steps = match digging {
-            Some(digging) if digging.block == pos => digging.steps + 1,
-            _ => 1,
-        };
+        let work = Work::Dig(pos);
+        let steps = Digging::count(digging, work);
         let player = &mut self.players[index];
         if steps < player.inventory.dig_steps(&self.catalog, dig) {
-            player.digging = Some(Digging { block: pos, steps });
+            player.digging = Some(Digging { work, steps });
         } else if self.storages.contains_key(&pos) {
             // What is in a block would be lost, also if it is no storage any more.
             player.refuse(Refusal::StorageNotEmpty);
@@ -125,7 +123,9 @@ impl Simulation {
         let column = ColumnPos::of(pos.chunk());
         for player in &mut self.players {
             // Even if the next block there is of the same kind, it is a new one.
-            player.digging.take_if(|digging| digging.block == pos);
+            player
+                .digging
+                .take_if(|digging| digging.work == Work::Dig(pos));
             if player.open_storage == Some(pos) {
                 player.lose_storage();
             }
@@ -134,6 +134,7 @@ impl Simulation {
                 player.changed.insert(pos, block);
             }
         }
+        self.make_room_for_animals(pos);
     }
 }
 

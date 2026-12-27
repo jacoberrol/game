@@ -67,6 +67,7 @@ fn save_until_killed() {
                 },
             )],
             cut_trees: vec![(BlockPos::new(96, 0, 96).unwrap(), Some(count.into()))],
+            shorn_animals: Vec::new(),
             steps: Some(count.into()),
         });
         saver.wait().unwrap();

@@ -111,8 +111,8 @@ const FIRST_FOREST: [u32; 2] = [100, 200];
 const FIRST_FOREST_TRIES: usize = 1000;
 const FOREST_TRIES: usize = 50;
 
-/// The world is split into this many quadrants, and each lacks a kind of resource: a deposit, or
-/// wood from forests.
+/// The world is split into this many quadrants, and each lacks a kind of resource: a deposit,
+/// wood from forests, or what the animals of herds give.
 const QUADRANTS: usize = 4;
 /// Width of a quadrant in plots.
 const QUADRANT_PLOTS: u32 = WORLD_SIZE / PLOT_SIZE / 2;
@@ -136,6 +136,7 @@ pub struct Settings<B = String> {
     forests: Forests,
     plants: Plants<B>,
     deposits: Deposits<B>,
+    herds: Herds,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -213,6 +214,12 @@ struct Deposits<B> {
 #[serde(deny_unknown_fields)]
 struct DepositKind<B> {
     block: B,
+    count: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Herds {
     count: u8,
 }
 
@@ -308,18 +315,19 @@ impl Settings {
             "deposit width must be from 1 to the plot size and depth at least 1",
         )?;
         check(
-            deposits.kinds.len() + 1 >= QUADRANTS,
-            "there must be at least 3 kinds of deposit besides forests, so each quadrant can lack \
-             a resource",
+            deposits.kinds.len() + 2 >= QUADRANTS,
+            "there must be at least 2 kinds of deposit besides herds and forests, so each quadrant \
+             can lack a resource",
         )?;
         // Leaves plenty of free plots in every quadrant, even with spawn next to it.
         check(
             (deposits.kinds.iter())
                 .map(|kind| u32::from(kind.count))
                 .sum::<u32>()
+                + u32::from(self.herds.count)
                 + forests.widths().map(|width| width.pow(2)).sum::<u32>()
                 <= 256,
-            "deposits and forests must take up at most 256 plots",
+            "deposits, herds and forests must take up at most 256 plots",
         )
     }
 }
@@ -370,6 +378,7 @@ impl<B> Settings<B> {
                     })
                     .collect::<Result<_, _>>()?,
             },
+            herds: self.herds.clone(),
         })
     }
 }
@@ -626,6 +635,7 @@ pub struct WorldGenerator {
     settings: Settings<u16>,
     spawn: BlockPos,
     deposits: Vec<Deposit>,
+    herds: Vec<PlotPos>,
     forests: Vec<Forest>,
 }
 
@@ -640,14 +650,15 @@ impl WorldGenerator {
         let spawn = find_spawn(seed, &settings);
         let mut quadrants = [0, 1, 2, 3];
         Random::new(seed, Purpose::Quadrants, [0; 4]).shuffle(&mut quadrants);
-        let deposits = place_deposits(seed, &settings, spawn, quadrants);
-        // The kinds of deposit lack at least the first three.
-        let forests = place_forests(seed, &settings, spawn, &deposits, quadrants[3]);
+        let (deposits, herds) = place_deposits_and_herds(seed, &settings, spawn, quadrants);
+        // The kinds of deposit and the herds lack at least the first three.
+        let forests = place_forests(seed, &settings, spawn, &deposits, &herds, quadrants[3]);
         Ok(Self {
             seed,
             settings,
             spawn,
             deposits,
+            herds,
             forests,
         })
     }
@@ -659,6 +670,16 @@ impl WorldGenerator {
 
     pub fn deposits(&self) -> &[Deposit] {
         &self.deposits
+    }
+
+    /// The plot of each herd. No two are the same.
+    pub fn herds(&self) -> &[PlotPos] {
+        &self.herds
+    }
+
+    /// Height of the highest ground block at `x`, `z`, as it was generated.
+    pub fn ground(&self, x: u32, z: u32) -> u32 {
+        ground_height(self.seed, &self.settings, x, z)
     }
 
     pub fn forests(&self) -> &[Forest] {
@@ -1220,34 +1241,41 @@ fn find_spawn<B>(seed: u64, settings: &Settings<B>) -> BlockPos {
         .expect("settings keep the ground below the top of the world")
 }
 
-/// Places all deposits so that, with the forests, no quadrant has every resource.
+/// Places all deposits and herds so that, with the forests, no quadrant has every resource.
 ///
 /// Each kind skips one quadrant and forms one cluster in each of the others. With the forests,
 /// there are at least as many kinds as quadrants, so every quadrant is skipped by some kind.
-fn place_deposits(
+fn place_deposits_and_herds(
     seed: u64,
     settings: &Settings<u16>,
     spawn: BlockPos,
     quadrants: [u32; QUADRANTS],
-) -> Vec<Deposit> {
+) -> (Vec<Deposit>, Vec<PlotPos>) {
     let mut random = Random::new(seed, Purpose::Deposits, [0; 4]);
     let width = u32::from(settings.deposits.width);
-    let mut deposits = Vec::new();
+    let (mut deposits, mut herds) = (Vec::new(), Vec::new());
     let mut free = Free {
         spawn,
         spawn_distance: settings.deposits.spawn_distance.into(),
         taken: HashSet::new(),
     };
-    for (position, kind) in settings.deposits.kinds.iter().enumerate() {
+    let kinds = settings.deposits.kinds.iter();
+    let kinds = kinds.map(|kind| (Some(kind.block), kind.count));
+    let kinds = kinds.chain([(None, settings.herds.count)]);
+    for (position, (block, count)) in kinds.enumerate() {
         let skipped = quadrants[position % QUADRANTS];
-        let mut remaining = usize::from(kind.count);
+        let mut remaining = usize::from(count);
         let used = (0..QUADRANTS as u32).filter(|&quadrant| quadrant != skipped);
         for (clusters_left, quadrant) in (1..QUADRANTS).rev().zip(used) {
             let size = remaining.div_ceil(clusters_left);
             remaining -= size;
             for plot in cluster(&mut random, quadrant, size, &mut free) {
+                let Some(block) = block else {
+                    herds.push(plot);
+                    continue;
+                };
                 deposits.push(Deposit {
-                    block: kind.block,
+                    block,
                     plot,
                     x: plot.x() * PLOT_SIZE + random.below(PLOT_SIZE - width + 1),
                     z: plot.z() * PLOT_SIZE + random.below(PLOT_SIZE - width + 1),
@@ -1256,10 +1284,10 @@ fn place_deposits(
             }
         }
     }
-    deposits
+    (deposits, herds)
 }
 
-/// Which plots can still get a deposit.
+/// Which plots can still get a deposit or a herd.
 struct Free {
     spawn: BlockPos,
     spawn_distance: u32,
@@ -1304,6 +1332,7 @@ fn place_forests(
     settings: &Settings<u16>,
     spawn: BlockPos,
     deposits: &[Deposit],
+    herds: &[PlotPos],
     skipped: u32,
 ) -> Vec<Forest> {
     let mut random = Random::new(seed, Purpose::Forests, [0; 4]);
@@ -1321,11 +1350,17 @@ fn place_forests(
                 let middle = [deposit.x, deposit.z].map(|at| at + deposit.width / 2);
                 forest.is_near(middle[0], middle[1], deposit.width)
             };
+            // Animals need open land.
+            let has_herd = |herd: &PlotPos| {
+                let middle = [herd.x(), herd.z()].map(|at| at * PLOT_SIZE + PLOT_SIZE / 2);
+                forest.is_near(middle[0], middle[1], PLOT_SIZE / 2)
+            };
             is_away(spawn, from_spawn)
                 && forests
                     .iter()
                     .all(|other| is_away(other.middle, other.reach()))
                 && !deposits.iter().any(hides)
+                && !herds.iter().any(has_herd)
         };
         let forest = if forests.is_empty() {
             let [nearest, farthest] = FIRST_FOREST;

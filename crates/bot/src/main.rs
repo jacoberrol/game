@@ -376,7 +376,7 @@ async fn play(
                 Message::Refused(refused) => if let Some(claimer) = &claimer {
                     claimer.refused(&refused);
                 },
-                Message::PlayerList(_) => {}
+                Message::PlayerList(_) | Message::Animals(_) => {}
                 Message::Welcome(_) => return Err("welcomed twice".into()),
                 Message::StorageContents(_)
                 | Message::StorageClosed(_) => return Err("an answer without a request".into()),

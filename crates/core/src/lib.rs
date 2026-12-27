@@ -6,6 +6,7 @@ pub mod building;
 pub mod catalog;
 pub mod chunk;
 pub mod clock;
+pub mod herds;
 pub mod inventory;
 pub mod movement;
 pub mod name;

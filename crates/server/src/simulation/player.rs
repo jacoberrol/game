@@ -16,6 +16,7 @@ use prost::bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
+use super::herds::Herds;
 use super::{KEEP_REACH, position};
 use crate::encode;
 use crate::pace::Pace;
@@ -52,7 +53,7 @@ pub(super) struct Player {
     pub(super) inventory: Inventory,
     /// What the player really carries, while `inventory` is endless.
     set_aside: Option<Inventory>,
-    /// What the last input dug, unless it is done.
+    /// What the last input dug or sheared, unless it is done.
     pub(super) digging: Option<Digging>,
     /// From the player's network task.
     requests: mpsc::Receiver<PlayerRequest>,
@@ -80,6 +81,9 @@ pub(super) struct Player {
     pub(super) columns: HashSet<ColumnPos>,
     /// Blocks in those columns that changed since they were sent.
     pub(super) changed: BTreeMap<BlockPos, u16>,
+    /// The animals of which the player does not know the newest state, by ID. Some can be in columns
+    /// that the player no longer has.
+    pub(super) animals: BTreeSet<u32>,
     /// The player does not know the newest inventory.
     pub(super) needs_inventory: bool,
     /// The player gets its contents after each change.
@@ -95,10 +99,27 @@ pub(super) struct Player {
     pub(super) new_estates: BTreeSet<String>,
 }
 
+/// What takes a player several inputs.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Work {
+    Dig(BlockPos),
+    /// The ID of the animal.
+    Shear(u32),
+}
+
 pub(super) struct Digging {
-    pub(super) block: BlockPos,
-    /// How many inputs in a row have dug this block.
+    pub(super) work: Work,
+    /// How many inputs in a row have done this.
     pub(super) steps: u32,
+}
+
+impl Digging {
+    /// How many inputs in a row have done this, with the one that runs now. `last` is what the input
+    /// before did.
+    pub(super) fn count(last: Option<Self>, work: Work) -> u32 {
+        last.filter(|last| last.work == work)
+            .map_or(1, |last| last.steps + 1)
+    }
 }
 
 impl Player {
@@ -142,6 +163,7 @@ impl Player {
             needs_clock: false,
             columns: HashSet::new(),
             changed: BTreeMap::new(),
+            animals: BTreeSet::new(),
             needs_inventory: false,
             open_storage: None,
             needs_storage: false,
@@ -231,6 +253,7 @@ impl Player {
     /// How many messages it takes to tell the player everything that changed.
     pub(super) fn messages_waiting(&self) -> usize {
         self.changed.len().div_ceil(MAX_CHANGED_BLOCKS)
+            + usize::from(!self.animals.is_empty())
             + usize::from(self.needs_inventory)
             + usize::from(self.needs_storage && self.open_storage.is_some())
             + usize::from(self.lost_storage.is_some())
@@ -346,7 +369,7 @@ impl Player {
     }
 
     /// Sends the closest columns the player lacks, in order.
-    pub(super) fn send_columns(&mut self, view: &[(i32, i32)], world: &mut World) {
+    pub(super) fn send_columns(&mut self, view: &[(i32, i32)], world: &mut World, herds: &Herds) {
         let center = self.column();
         let missing: Vec<_> = (view.iter())
             .map(|(x, z)| ColumnPos {
@@ -369,6 +392,7 @@ impl Player {
                 sending && message.is_some_and(|message| self.outbound.try_send(message).is_ok());
             if sending {
                 self.columns.insert(column);
+                self.animals.extend(herds.in_column(column));
                 self.pace.land_sent(size);
             }
         }

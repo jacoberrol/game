@@ -46,6 +46,7 @@ pub mod tests {
     use game_proto::ItemFile;
 
     pub const MOVEMENT: &str = include_str!("../../../../data/movement.toml");
+    pub const HERDS: &str = include_str!("../../../../data/herds.toml");
     pub const BUILDING: &str = include_str!("../../../../data/building.toml");
 
     /// All items, as the server sends them.

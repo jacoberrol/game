@@ -30,6 +30,7 @@ message ServerMessage {
     StorageClosed storage_closed = 11;
     Refused refused = 12;
     Estates estates = 13;
+    Animals animals = 14;
   }
 }
 
@@ -69,6 +70,12 @@ message Welcome {
   double pitch = 11;
   // The secret to join with from now on. Only in the answer to an invite code.
   string token = 12;
+  // Where new players start: the block with their feet.
+  BlockPosition start = 14;
+  // Chosen at random when the world was made. Another world at the same address has another one.
+  fixed64 world = 15;
+  // The text of the server's herds.toml.
+  string herds = 16;
 }
 
 // What one item is, and how to make it.
@@ -131,6 +138,9 @@ message Input {
     PlotPosition claim_plot = 15;
     // Opens a plot of the player to all again, with everything on it.
     PlotPosition give_up_plot = 16;
+    // Shears the animal looked at, by its ID. It is shorn after enough inputs in a row that shear
+    // it.
+    uint32 shear = 17;
   }
   // The player flies instead of walking. Only in a solo game. On a shared server, the player
   // walks all the same.
@@ -267,6 +277,26 @@ message ChangedBlock {
   BlockPosition position = 1;
   // As in chunks. 0 is air.
   uint32 block = 2;
+}
+
+// Some animals, each as it is now. They come after the column that they are in, and each again when
+// it starts to walk, stops, is shorn or has its wool back. An animal never leaves its column, and is
+// gone with it.
+message Animals {
+  repeated Animal animals = 1;
+}
+
+message Animal {
+  // Belongs to the same animal until the server restarts.
+  uint32 id = 1;
+  bool shorn = 2;
+  // The empty blocks with its feet, from where it starts to where it stays. Each is beside the one
+  // before, and at most one higher or lower. It walks as fast as herds.toml says.
+  repeated BlockPosition places = 3;
+  // Where it looks at the end, with the numbers that blocks have for it.
+  uint32 facing = 4;
+  // How long ago it started, in milliseconds.
+  uint32 elapsed = 5;
 }
 
 // Everything that the receiver carries. Sent after each change.

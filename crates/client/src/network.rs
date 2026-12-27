@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use game_core::address::is_this_computer;
+use game_core::block::Facing;
 use game_core::building::{self, BlockRules};
 use game_core::catalog::ItemNumbers;
 use game_core::chunk::Chunk;
 use game_core::clock::Clock;
+use game_core::herds::{self, Walk};
 use game_core::inventory::Inventory;
 use game_core::movement;
 use game_core::name;
@@ -63,6 +65,8 @@ const MAX_WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 const MAX_PLAYERS: usize = 256;
 /// Most columns that a server can drop at once. More than a client ever has.
 const MAX_DROPPED_COLUMNS: usize = 1024;
+/// Most animals that a server can send at once.
+const MAX_ANIMALS: usize = 4096;
 /// Longest description of a problem to keep, in characters. It can quote the server.
 const MAX_DETAILS_LENGTH: usize = 300;
 
@@ -84,6 +88,8 @@ pub enum Event {
     DropColumns(Vec<Column>),
     /// The new number of each block that changed.
     ChangedBlocks(Vec<(BlockPos, u16)>),
+    /// These are new or do something else now.
+    Animals(Vec<Animal>),
     /// Everything that the player carries now.
     Inventory(Inventory),
     /// Everything in a storage that the player opened. The limit is not known here.
@@ -107,6 +113,11 @@ pub struct Joined {
     pub world: World,
     pub rules: BlockRules,
     pub inventory: Inventory,
+    pub herds: herds::Settings,
+    /// Tells this world apart from any other at the same address.
+    pub identity: u64,
+    /// Where new players start: the block with their feet.
+    pub start: BlockPos,
     pub spawn: movement::Player,
     /// Where the player looked when leaving.
     pub look: Look,
@@ -142,6 +153,17 @@ pub struct OtherPlayer {
     pub position: Vec3,
     /// Radians, growing to the right.
     pub yaw: f32,
+}
+
+/// An animal of a herd. All of its way is in one plot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Animal {
+    pub id: u32,
+    pub shorn: bool,
+    pub walk: Walk,
+    /// When it left the first place, which can be long ago.
+    pub started: Instant,
+    pub received: Instant,
 }
 
 /// Why there is no connection. Each holds the details.
@@ -438,6 +460,9 @@ fn read_welcome(
     }
     let joined = Joined {
         id: welcome.player_id,
+        herds: herds::Settings::parse(&welcome.herds, &world.catalog)?,
+        identity: welcome.world,
+        start: read_block(welcome.start)?,
         rules: BlockRules::new(building, &world.catalog, &world.numbers),
         inventory: items.read(welcome.inventory.unwrap_or_default())?,
         world,
@@ -488,6 +513,11 @@ fn read_message(
             check_count(changed.blocks.len(), MAX_CHANGED_BLOCKS, "changed blocks")?;
             let blocks = changed.blocks.iter().map(read_changed_block);
             Ok(Event::ChangedBlocks(blocks.collect::<Result<_, _>>()?))
+        }
+        Message::Animals(message) => {
+            check_count(message.animals.len(), MAX_ANIMALS, "animals")?;
+            let animals = message.animals.into_iter().map(read_animal);
+            Ok(Event::Animals(animals.collect::<Result<_, _>>()?))
         }
         Message::Inventory(inventory) => Ok(Event::Inventory(items.read(inventory)?)),
         Message::StorageContents(StorageContents { position, contents }) => {
@@ -583,6 +613,32 @@ fn read_block(position: Option<BlockPosition>) -> Result<BlockPos, &'static str>
     BlockPos::new(x, y, z).ok_or("a block outside the world")
 }
 
+fn read_animal(animal: game_proto::Animal) -> Result<Animal, &'static str> {
+    let places = animal
+        .places
+        .into_iter()
+        .map(|place| read_block(Some(place)));
+    let facing = usize::try_from(animal.facing).ok();
+    let facing = facing.and_then(|facing| Facing::ALL.get(facing));
+    let walk = Walk::new(
+        places.collect::<Result<_, _>>()?,
+        *facing.ok_or("the facing of an animal")?,
+    );
+    let walk = walk.ok_or("the way of an animal")?;
+    if (walk.places().iter()).any(|place| place.plot() != walk.end().plot()) {
+        return Err("an animal that leaves its plot");
+    }
+    let received = Instant::now();
+    let elapsed = Duration::from_millis(animal.elapsed.into());
+    Ok(Animal {
+        id: animal.id,
+        shorn: animal.shorn,
+        walk,
+        started: received.checked_sub(elapsed).unwrap_or(received),
+        received,
+    })
+}
+
 fn read_estate(estate: Estate) -> Result<(String, plots::Estate), String> {
     for name in estate.allowed.iter().chain([&estate.owner]) {
         name::check(name)?;
@@ -626,7 +682,7 @@ mod tests {
 
     use super::*;
     use crate::address::check_url;
-    use crate::game::world::tests::{BUILDING, MOVEMENT, item_files};
+    use crate::game::world::tests::{BUILDING, HERDS, MOVEMENT, item_files};
 
     const ORIGIN: Option<Vector> = Some(Vector {
         x: 1.0,
@@ -640,6 +696,9 @@ mod tests {
             spawn: ORIGIN,
             items: item_files(),
             movement: MOVEMENT.to_owned(),
+            herds: HERDS.to_owned(),
+            start: Some(BlockPosition { x: 1, y: 2, z: 3 }),
+            world: 7,
             item_numbers: [(1, "something new".to_owned())].into(),
             clock: Some(clock()),
             building: BUILDING.to_owned(),
@@ -711,6 +770,9 @@ mod tests {
         invalid(|welcome| welcome.clock.as_mut().unwrap().year_length = f64::INFINITY);
         invalid(|welcome| welcome.clock.as_mut().unwrap().latitude = 1e300);
         invalid(|welcome| welcome.building = String::new());
+        invalid(|welcome| welcome.herds = String::new());
+        invalid(|welcome| welcome.start = None);
+        invalid(|welcome| welcome.start.as_mut().unwrap().x = 2048);
         invalid(|welcome| welcome.yaw = f64::NAN);
         invalid(|welcome| welcome.pitch = f64::INFINITY);
         invalid(|welcome| welcome.inventory = Some(inventory([(2, 1)])));
@@ -751,6 +813,36 @@ mod tests {
                 ..Default::default()
             });
         });
+        let animal = || {
+            let place = |x| BlockPosition { x, y: 2, z: 3 };
+            game_proto::Animal {
+                places: vec![place(30), place(31)],
+                facing: 1,
+                elapsed: u32::MAX,
+                ..Default::default()
+            }
+        };
+        let read_one = |animal| {
+            let animals = vec![animal];
+            read(Message::Animals(game_proto::Animals { animals }))
+        };
+        assert!(read_one(animal()).is_ok());
+        let invalid = |change: fn(&mut game_proto::Animal)| {
+            let mut animal = animal();
+            change(&mut animal);
+            assert!(read_one(animal).is_err());
+        };
+        invalid(|animal| animal.places.clear());
+        invalid(|animal| animal.places[0].x = 29);
+        invalid(|animal| animal.places[0].y = 4);
+        invalid(|animal| animal.places[1].y = 128);
+        invalid(|animal| animal.facing = 4);
+        invalid(|animal| animal.places = vec![animal.places[0]; 100_000]);
+        // Into another plot.
+        invalid(|animal| animal.places.iter_mut().for_each(|place| place.x += 1));
+        let animals = vec![animal(); MAX_ANIMALS + 1];
+        assert!(read(Message::Animals(game_proto::Animals { animals })).is_err());
+
         let invalid = |change: fn(&mut ChunkColumn)| {
             let mut column = column();
             change(&mut column);

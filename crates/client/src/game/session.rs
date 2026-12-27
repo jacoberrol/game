@@ -1,13 +1,14 @@
 //! One game on a server: turns events from the network and the player's input into what the
 //! window shows. Makes no graphics calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use game_core::block::BlockState;
 use game_core::building::{BlockRules, Target};
 use game_core::catalog::{Catalog, Item, ItemNumbers};
 use game_core::clock::Clock as WorldClock;
+use game_core::herds;
 use game_core::inventory::Inventory;
 use game_core::movement::{self, Input, Settings, Spaces};
 use game_core::plots::Plots;
@@ -22,6 +23,7 @@ use glam::{DVec2, DVec3, IVec2, Vec3};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::watch;
 
+use crate::game::animals::Animals;
 use crate::game::noise::{self, Noise, Noises};
 use crate::game::notices::Notices;
 use crate::game::players::Players;
@@ -82,6 +84,12 @@ pub struct Game {
     /// The server has to be told that the player closed the storage.
     closing: bool,
     others: Players,
+    animals: Animals,
+    herds: herds::Settings,
+    /// Tells this world apart from any other at the same address.
+    pub identity: u64,
+    /// The middle of the block where new players start.
+    pub start: Vec3,
     names: HashMap<u32, String>,
     /// The player's own ID.
     id: u32,
@@ -158,10 +166,18 @@ struct Storage {
     contents: Option<Inventory>,
 }
 
-/// What the player digs. Only the server decides when it is gone.
+/// What takes the player several inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    Dig(BlockPos),
+    /// The ID of the animal.
+    Shear(u32),
+}
+
+/// What the player digs or shears. Only the server decides when it is done.
 struct Digging {
-    block: BlockPos,
-    /// The number of the first input that dug it.
+    work: Work,
+    /// The number of the first input that did it.
     first: u64,
     /// Why the server refused it, if it did.
     refusal: Option<Refusal>,
@@ -298,15 +314,15 @@ impl Session {
         Some((feet + DVec3::Y * game.movement.eye_height()).as_vec3())
     }
 
-    /// The block that the player digs, and how far that is, from 0 to 1.
-    pub fn digging(&self, now: Instant) -> Option<(BlockPos, f32)> {
+    /// What the player digs or shears, and how far that is, from 0 to 1.
+    pub fn digging(&self, now: Instant) -> Option<(Work, f32)> {
         let game = self.game.as_ref()?;
-        let Digging { block, first, .. } = game.digging.as_ref()?;
+        let Digging { work, first, .. } = game.digging.as_ref()?;
         // After a refusal, the first one may still have to come.
         let sent = game.prediction.last_number().saturating_sub(*first);
         let steps = sent as f64 + self.clock.progress(now);
-        let part = steps / f64::from(game.dig_steps(*block)?);
-        Some((*block, part.min(1.0) as f32))
+        let part = steps / f64::from(game.work_steps(*work)?);
+        Some((*work, part.min(1.0) as f32))
     }
 
     /// Why there is no connection, and whether another name or invite code can help. `None` if there
@@ -393,6 +409,10 @@ impl Game {
             storage: None,
             closing: false,
             others: Players::default(),
+            animals: Animals::new(joined.herds.walk_speed),
+            herds: joined.herds,
+            identity: joined.identity,
+            start: noise::middle(joined.start),
             names: HashMap::new(),
             id: joined.id,
             plots: Plots::default(),
@@ -417,16 +437,27 @@ impl Game {
             Event::DropColumns(columns) => {
                 for column in columns {
                     self.terrain.remove(column);
+                    self.animals.drop_column(column);
                 }
             }
             Event::ChangedBlocks(blocks) => {
                 for (pos, block) in blocks {
                     // The server starts again, even if the next block is of the same kind.
-                    self.digging.take_if(|digging| digging.block == pos);
+                    (self.digging).take_if(|digging| digging.work == Work::Dig(pos));
                     let before = self.terrain.block(pos);
                     self.terrain.set_block(pos, block);
                     let material = |block| noise::material(&self.catalog, &self.numbers, block);
                     self.noises.block_changed(pos, before, block, material);
+                }
+            }
+            Event::Animals(animals) => {
+                for animal in animals {
+                    let id = animal.id;
+                    let at = self.animals.with_wool(id, animal.received);
+                    if self.animals.update(animal) {
+                        (self.digging).take_if(|digging| digging.work == Work::Shear(id));
+                        self.noises.sheared(at);
+                    }
                 }
             }
             Event::Inventory(inventory) => {
@@ -494,11 +525,10 @@ impl Game {
         (self.asked).retain(|(number, _)| *number > update.last_input);
         // A storage without contents was not opened. The input can also have been skipped.
         (self.storage).take_if(|open| open.contents.is_none() && open.asked <= update.last_input);
-        // So if the last input for a block
-        // changed nothing, the server refused it, such as without room for the items, and the
-        // player starts again.
-        if let Some(block) = self.digging.as_ref().map(|digging| digging.block)
-            && let (Some(steps), Some(digging)) = (self.dig_steps(block), &mut self.digging)
+        // So if the last input for a block or an animal changed nothing, the server refused it, such
+        // as without room for the items, and the player starts again.
+        if let Some(work) = self.digging.as_ref().map(|digging| digging.work)
+            && let (Some(steps), Some(digging)) = (self.work_steps(work), &mut self.digging)
             && let Some(done) = (update.last_input + 1).checked_sub(digging.first)
         {
             let refused = done / u64::from(steps);
@@ -592,6 +622,40 @@ impl Game {
         Some(self.inventory.dig_steps(&self.catalog, dig))
     }
 
+    /// How many inputs in a row something takes, or `None` if it cannot be done.
+    fn work_steps(&self, work: Work) -> Option<u32> {
+        match work {
+            Work::Dig(block) => self.dig_steps(block),
+            Work::Shear(animal) => {
+                let has_wool = self.animals.with_wool(animal, Instant::now()).is_some();
+                has_wool.then(|| self.herds.shear_steps())
+            }
+        }
+    }
+
+    /// The animal that someone looks at whose eyes are here, in front of any block.
+    pub fn target_animal(&self, eye: DVec3, yaw: f64, pitch: f64) -> Option<u32> {
+        let block_at = |pos| self.terrain.block(pos);
+        let animals = self.animals.stands(Instant::now());
+        let seen = animals.filter_map(|(id, stand)| {
+            let away =
+                (self.rules).sees_animal(eye.to_array(), yaw, pitch, &stand, 0.0, block_at)?;
+            Some((id, away))
+        });
+        let nearest = seen.min_by(|(_, one), (_, other)| one.total_cmp(other));
+        nearest.map(|(id, _)| id)
+    }
+
+    /// The animals to draw.
+    pub fn animals(&self, now: Instant) -> impl Iterator<Item = Figure> {
+        self.animals.figures(now)
+    }
+
+    /// The plots of the herds in the land that is here.
+    pub fn herds(&self) -> HashSet<PlotPos> {
+        self.animals.plots()
+    }
+
     /// The block that someone looks at whose eyes are here.
     pub fn target(&self, eye: DVec3, yaw: f64, pitch: f64) -> Option<Target> {
         let block_at = |pos| self.terrain.block(pos);
@@ -645,28 +709,37 @@ impl Game {
             return None;
         }
         let eye = self.movement.eye(self.prediction.body().position);
-        let target = self.target(eye.into(), input.yaw, input.pitch)?;
-        if let (Some(item), Some(place)) = (hands.place, target.in_front()) {
+        let target = self.target(eye.into(), input.yaw, input.pitch);
+        if let (Some(item), Some(place)) = (hands.place, target.and_then(|at| at.in_front())) {
             return Some(Action::Place(Place {
                 item: item.into(),
                 position: Some(position(place)),
             }));
         }
-        let block = target.block;
-        if !hands.dig || self.dig_steps(block).is_none() {
+        if !hands.dig {
             return None;
         }
+        // An animal keeps the player from digging what is behind it, also without its wool.
+        let work = match self.target_animal(eye.into(), input.yaw, input.pitch) {
+            Some(animal) => Work::Shear(animal),
+            None => Work::Dig(target?.block),
+        };
+        self.work_steps(work)?;
         let first = self.prediction.last_number() + 1;
+        let (action, place) = match work {
+            Work::Dig(block) => (Action::Dig(position(block)), Some(block)),
+            Work::Shear(animal) => (Action::Shear(animal), self.animals.place(animal)),
+        };
         self.digging = before
-            .filter(|digging| digging.block == block)
+            .filter(|digging| digging.work == work)
             .or(Some(Digging {
-                block,
+                work,
                 first,
                 refusal: None,
             }))
             // The server says why nothing happens.
-            .filter(|digging| self.may_change(digging.block));
-        Some(Action::Dig(position(block)))
+            .filter(|_| place.is_some_and(|place| self.may_change(place)));
+        Some(action)
     }
 
     fn tick(&mut self, playing: bool, input: Input, hands: Hands) {
@@ -727,18 +800,28 @@ impl Game {
     /// The next input digs. Only the server decides when the block breaks, so there are no more
     /// hits after the last input that it needs.
     fn hear_digging(&mut self) {
-        let Some(Digging { block, first, .. }) = self.digging else {
+        let Some(Digging { work, first, .. }) = self.digging else {
             return;
         };
         // After a refusal, the first one may still have to come.
         let next = self.prediction.last_number() + 1;
-        let (Some(done), Some(steps)) = (next.checked_sub(first), self.dig_steps(block)) else {
+        let (Some(done), Some(steps)) = (next.checked_sub(first), self.work_steps(work)) else {
             return;
         };
-        if done < steps.into() {
-            let kind = self.terrain.block(block);
-            let material = noise::material(&self.catalog, &self.numbers, kind);
-            self.noises.dug(block, done, material);
+        if done >= steps.into() {
+            return;
+        }
+        match work {
+            Work::Dig(block) => {
+                let kind = self.terrain.block(block);
+                let material = noise::material(&self.catalog, &self.numbers, kind);
+                self.noises.dug(noise::middle(block), done, material);
+            }
+            Work::Shear(animal) => {
+                if let Some(at) = self.animals.with_wool(animal, Instant::now()) {
+                    self.noises.dug(at, done, noise::WOOL);
+                }
+            }
         }
     }
 
@@ -802,10 +885,11 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures_util::{SinkExt, StreamExt};
-    use game_core::catalog::AIR;
+    use game_core::catalog::{AIR, ITEMS};
     use game_core::chunk::Chunk;
     use game_core::position::LocalPos;
-    use game_core::{CHUNK_SIZE, WORLD_HEIGHT};
+    use game_core::worldgen::{self, WorldGenerator};
+    use game_core::{CHUNK_SIZE, PLOT_SIZE, WORLD_HEIGHT};
     use game_draw::Camera;
     use game_proto::{
         AllowPlayer, BlockPosition, ChangedBlock, ChangedBlocks, ChunkColumn, ItemFile, PlayerList,
@@ -824,7 +908,7 @@ mod tests {
     use crate::control::Controls;
     use crate::game::bar::Bar;
     use crate::game::notices::Notice;
-    use crate::game::world::tests::{BUILDING, MOVEMENT, item_files};
+    use crate::game::world::tests::{BUILDING, HERDS, MOVEMENT, item_files};
     use crate::login::Store;
     use crate::screens::icons::Icons;
     use crate::screens::land;
@@ -1519,6 +1603,8 @@ mod tests {
             items: item_files(),
             movement: MOVEMENT.to_owned(),
             building: BUILDING.to_owned(),
+            herds: HERDS.to_owned(),
+            start: Some(Default::default()),
             item_numbers: [(1, "thing".to_owned())].into(),
             yaw: 1.0,
             pitch: 0.5,
@@ -1688,7 +1774,7 @@ mod tests {
         take(&mut session);
         let half = |session: &Session| {
             let digging = session.digging(Instant::now());
-            digging.is_some_and(|(at, part)| at == ground && part > 0.5)
+            digging.is_some_and(|(at, part)| at == Work::Dig(ground) && part > 0.5)
         };
         hold(&mut session, down, dig, half).await;
         assert_eq!(block(&session), kind);
@@ -2099,7 +2185,7 @@ mod tests {
         let part = |session: &Session| {
             let digging = session.digging(Instant::now());
             digging.map_or(0.0, |(block, part)| {
-                assert_eq!(block, ground);
+                assert_eq!(block, Work::Dig(ground));
                 part
             })
         };
@@ -2191,6 +2277,96 @@ mod tests {
         ann.game.as_ref().unwrap().outbound.send(allow).unwrap();
         let has_dug = |session: &Session| session.game.as_ref().unwrap().inventory.total() > 0;
         hold(&mut ben, down, dig, has_dug).await;
+        drop((ann, ben));
+        stop().await;
+    }
+
+    /// On a real server, with animals that walk around.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_shears_an_animal_and_everyone_sees_it() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let world = folder.path().join("test.world");
+        drop(WorldFile::open(&world, None).unwrap());
+        let catalog = Catalog::parse(&ITEMS).unwrap();
+        let mut numbers = ItemNumbers::default();
+        numbers.extend(&catalog).unwrap();
+        let settings = include_str!("../../../../data/worldgen.toml");
+        let settings = worldgen::Settings::parse(settings, &catalog).unwrap();
+        let generator = WorldGenerator::new(1, &settings, &numbers).unwrap();
+        let herd = generator.herds()[0];
+        let [x, z] = [herd.x(), herd.z()].map(|plot| plot * PLOT_SIZE + PLOT_SIZE / 2);
+        let file = rusqlite::Connection::open(&world).unwrap();
+        for name in ["Ann", "Ben"] {
+            let sql = "INSERT INTO players VALUES (?, ?, ?, ?, 0, 0)";
+            let place = (f64::from(x) + 0.5, generator.ground(x, z) + 1, z);
+            (file.execute(sql, (name, place.0, f64::from(place.1), f64::from(place.2)))).unwrap();
+        }
+        file.close().unwrap();
+        let (address, stop) = start_saving_server(&world).await;
+        let (mut ann, mut ben) = (join(address, "Ann"), join(address, "Ben"));
+        for session in [&mut ann, &mut ben] {
+            play_until(session, "land", can_walk).await;
+            play_until(session, "the herd", |session| {
+                let game = session.game.as_ref().unwrap();
+                game.herds().contains(&herd)
+            })
+            .await;
+        }
+        let game = ann.game.as_ref().unwrap();
+        let spawn = generator.spawn();
+        assert_eq!(game.start, noise::middle(spawn));
+        assert_eq!(game.identity, ben.game.as_ref().unwrap().identity);
+
+        // Goes to the nearest one and holds the button, as the window does.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut has_seen_progress = false;
+        while ann.game.as_ref().unwrap().inventory.total() == 0 {
+            let now = Instant::now();
+            assert!(now < deadline, "nothing was shorn");
+            ann.receive();
+            ben.receive();
+            let eyes = ann.eyes(now).unwrap().as_dvec3();
+            let game = ann.game.as_ref().unwrap();
+            let away = game.animals.stands(now).map(|(id, stand)| {
+                let middle = DVec3::from(stand.position) + 0.6 * DVec3::Y;
+                (id, middle - eyes)
+            });
+            let nearest =
+                away.min_by(|(_, one), (_, other)| one.length().total_cmp(&other.length()));
+            let (id, away) = nearest.unwrap();
+            let is_far = away.length() > 2.5;
+            let input = Input {
+                yaw: away.x.atan2(-away.z),
+                pitch: away.normalize().y.asin(),
+                forward: f64::from(u8::from(is_far)),
+                jump: is_far,
+                ..Input::default()
+            };
+            if !is_far {
+                assert_eq!(game.target_animal(eyes, input.yaw, input.pitch), Some(id));
+            }
+            let hands = Hands {
+                dig: !is_far,
+                ..Hands::default()
+            };
+            ann.tick(now, input, hands);
+            if let Some((work, part)) = ann.digging(now) {
+                assert_eq!(work, Work::Shear(id));
+                has_seen_progress |= part > 0.5;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(has_seen_progress);
+        assert_eq!(ann.game.as_ref().unwrap().inventory.count("fiber"), 4);
+        for session in [&mut ann, &mut ben] {
+            play_until(session, "the news", |session| {
+                let animals = &session.game.as_ref().unwrap().animals;
+                let mut ids = animals.stands(Instant::now()).map(|(id, _)| id);
+                ids.any(|id| animals.with_wool(id, Instant::now()).is_none())
+            })
+            .await;
+        }
+        assert!(ann.digging(Instant::now()).is_none());
         drop((ann, ben));
         stop().await;
     }

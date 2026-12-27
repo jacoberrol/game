@@ -62,6 +62,7 @@ const MARGIN: f32 = 16.0;
 /// To find out what a map shows, which does not depend on its place or size.
 const ANYWHERE: Rect = Rect::from_min_max(Pos2::ZERO, pos2(SMALL, SMALL));
 
+const HERD: Color32 = Color32::from_rgb(244, 234, 212);
 /// For other players, and for north.
 const OTHER: Color32 = Color32::from_rgb(84, 116, 146);
 const NORTH: Color32 = Color32::from_rgb(196, 62, 40);
@@ -70,9 +71,9 @@ const BRIGHT: Color32 = Color32::from_rgb(255, 74, 44);
 /// For the other directions.
 const SIDES: Color32 = Color32::from_rgb(112, 84, 80);
 
-/// How a deposit is shown.
+/// How a deposit or a herd is shown.
 pub struct Mark {
-    /// Of the item.
+    /// Of the item, or what else it is.
     id: String,
     pub name: String,
     letter: String,
@@ -104,6 +105,8 @@ pub struct Map {
     colors: Vec<Option<Color>>,
     /// By block number, for deposits.
     marks: Vec<Option<Mark>>,
+    /// For herds.
+    herd: Mark,
     /// What is where in the picture.
     tiles: Vec<Option<Tile>>,
     /// Parts of the picture that are not on the graphics card yet, at most one for each place.
@@ -240,6 +243,12 @@ impl Map {
             explored: Explored::open(path),
             colors: Vec::new(),
             marks: Vec::new(),
+            herd: Mark {
+                id: "herd".to_owned(),
+                name: "Herd".to_owned(),
+                letter: "H".to_owned(),
+                color: HERD,
+            },
             tiles: Vec::new(),
             new: Vec::new(),
             picture: None,
@@ -280,6 +289,14 @@ impl Map {
         self.new.clear();
         self.deposits.clear();
         self.picture = None;
+    }
+
+    /// The player enters the world with this identity, where new players start here.
+    pub fn enter(&mut self, world: u64, start: glam::Vec2) {
+        if self.explored.enter(world, start) {
+            // Made again without what was explored.
+            self.world = None;
+        }
     }
 
     /// The player is here. Explores the land around, also while the map is hidden.
@@ -495,15 +512,15 @@ impl Map {
         self.marks.get(usize::from(number))?.as_ref()
     }
 
-    /// The marks of deposits found in the land that this map shows, and where they are.
+    /// The marks of deposits and herds found in the land that this map shows, and where they are.
     fn deposits(&self, view: View) -> impl Iterator<Item = (&Mark, glam::Vec2)> {
         let shown = move |at: glam::Vec2| view.distance(view.turn(at - view.middle)) < view.radius;
-        let all = self.explored.deposits();
-        all.filter(move |(_, at)| shown(*at))
-            .filter_map(|(id, at)| {
-                let mut marks = self.marks.iter().flatten();
-                Some((marks.find(|mark| mark.id == *id)?, *at))
-            })
+        let deposits = self.explored.deposits().filter_map(|(id, at)| {
+            let mut marks = self.marks.iter().flatten();
+            Some((marks.find(|mark| mark.id == *id)?, *at))
+        });
+        let herds = self.explored.herds().map(|at| (&self.herd, at));
+        (deposits.chain(herds)).filter(move |(_, at)| shown(*at))
     }
 
     /// Where new players start, if this map shows that. The round one never does.
@@ -516,7 +533,7 @@ impl Map {
         (self.view(ANYWHERE, zoom)).is_some_and(|view| self.start_in(&view).is_some())
     }
 
-    /// Each kind of deposit that is on the map, once.
+    /// Each kind of deposit that is on the map, once, and herds.
     pub fn kinds(&self, zoom: u32) -> Vec<&Mark> {
         let view = self.view(ANYWHERE, zoom);
         let marks = view.into_iter().flat_map(|view| self.deposits(view));
@@ -1002,7 +1019,7 @@ pub mod tests {
     use game_core::catalog::ITEMS;
     use game_core::chunk::Chunk;
     use game_core::movement::Spaces;
-    use game_core::position::BlockPos;
+    use game_core::position::{BlockPos, PlotPos};
     use game_draw::{Camera, looks};
     use glam::{Vec3, Vec3Swizzles};
 
@@ -1010,11 +1027,13 @@ pub mod tests {
 
     /// The plot of the player, who is in its middle.
     pub const HERE: IVec2 = IVec2::new(20, 30);
+    /// The plot of a herd.
+    const MEADOW: IVec2 = IVec2::new(1, -1);
     const DEPOSITS: [(&str, IVec2); 5] = [
         ("coal_deposit", IVec2::new(-1, 1)),
         ("ore_deposit", IVec2::new(1, 1)),
-        ("fiber_deposit", IVec2::new(1, -1)),
-        // Retired, so it is not marked.
+        // Retired, so they are not marked.
+        ("fiber_deposit", IVec2::new(2, 0)),
         ("stone_deposit", IVec2::new(-1, -1)),
         // On the map, 115 blocks away, and not explored.
         ("ore_deposit", IVec2::new(2, -3)),
@@ -1063,6 +1082,8 @@ pub mod tests {
             let mut map = Map::new(None);
             map.start(&catalog, &numbers);
             map.explore(middle_of(HERE), Instant::now());
+            let herds = [HERE + MEADOW, HERE + 9].map(|at| PlotPos::new(at.x, at.y).unwrap());
+            map.explored.meet(herds);
             let mut sample = Self {
                 terrain,
                 catalog,
@@ -1278,9 +1299,9 @@ pub mod tests {
         assert_ne!(sample.color(HERE * SIZE + 5), plain);
         assert_ne!(sample.color((HERE + IVec2::X * 3) * SIZE + 9), plain);
 
-        assert_eq!(letters(&small(&mut sample.map)), ["C", "F", "O"]);
+        assert_eq!(letters(&small(&mut sample.map)), ["C", "H", "O"]);
         let names: Vec<_> = sample.map.kinds(0).iter().map(|mark| &mark.name).collect();
-        assert_eq!(names, ["Coal deposit", "Fiber deposit", "Ore deposit"]);
+        assert_eq!(names, ["Coal deposit", "Herd", "Ore deposit"]);
         assert_eq!(sample.found(0), 3);
 
         // A deposit is found from the distance, and stays on the map.
@@ -1298,6 +1319,7 @@ pub mod tests {
             .marks
             .iter()
             .flatten()
+            .chain([&map.herd])
             .map(|mark| &mark.letter)
             .collect();
         let count = letters.len();

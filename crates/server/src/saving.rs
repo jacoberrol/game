@@ -117,6 +117,19 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (x, y, z)
     ) STRICT, WITHOUT ROWID;
 ",
+    // `identity` tells worlds apart. An animal is one that was shorn, by the plot of its herd and its
+    // number there, and has its wool back at step `due`.
+    "
+    ALTER TABLE world ADD COLUMN identity INTEGER NOT NULL DEFAULT 0;
+    UPDATE world SET identity = random();
+    CREATE TABLE shorn_animals (
+        x INTEGER NOT NULL,
+        z INTEGER NOT NULL,
+        number INTEGER NOT NULL,
+        due INTEGER NOT NULL,
+        PRIMARY KEY (x, z, number)
+    ) STRICT, WITHOUT ROWID;
+",
 ];
 
 /// Marks the file as a world of this game. Spells "game".
@@ -138,6 +151,9 @@ pub struct PlayerState {
     pub inventory: Inventory,
 }
 
+/// An animal, by the plot of its herd and its number there.
+pub type AnimalKey = (PlotPos, u32);
+
 /// Everything that changed since the last write, as it was at the end of one simulation step.
 /// It is written in one transaction, so anything that has to stay consistent with the blocks
 /// and players belongs in here too.
@@ -151,6 +167,8 @@ pub struct Changes {
     pub estates: Vec<(String, Estate)>,
     /// When these cut trees grow back, or `None` if they do not wait any more.
     pub cut_trees: Vec<(BlockPos, Option<u64>)>,
+    /// When these animals have their wool back, or `None` if they have it.
+    pub shorn_animals: Vec<(AnimalKey, Option<u64>)>,
     /// How many steps the world has run. Always there if anything else is.
     pub steps: Option<u64>,
 }
@@ -215,6 +233,10 @@ pub struct WorldFile {
     pub(crate) plots: Plots,
     /// When each cut tree grows back.
     pub(crate) cut_trees: HashMap<BlockPos, u64>,
+    /// When each shorn animal has its wool back.
+    pub(crate) shorn_animals: HashMap<AnimalKey, u64>,
+    /// A random number that no other world has.
+    pub(crate) identity: u64,
     /// How many steps the world has run.
     pub(crate) steps: u64,
     /// One for each generator thread.
@@ -306,6 +328,20 @@ impl Writer {
                 transaction
                     .prepare_cached("DELETE FROM cut_trees WHERE x = ? AND y = ? AND z = ?")?
                     .execute([x, y, z])?;
+            }
+        }
+        for ((plot, number), due) in &changes.shorn_animals {
+            let (x, z) = (plot.x(), plot.z());
+            if let Some(due) = due {
+                let sql = "REPLACE INTO shorn_animals (x, z, number, due) VALUES (?, ?, ?, ?)";
+                let mut statement = transaction.prepare_cached(sql)?;
+                statement.execute(params![x, z, number, due.cast_signed()])?;
+            } else {
+                transaction
+                    .prepare_cached(
+                        "DELETE FROM shorn_animals WHERE x = ? AND z = ? AND number = ?",
+                    )?
+                    .execute([x, z, *number])?;
             }
         }
         if let Some(steps) = changes.steps {
@@ -408,7 +444,11 @@ impl WorldFile {
         let storages = load_storages(&transaction, &numbers)?;
         let plots = load_plots(&transaction)?;
         let cut_trees = load_cut_trees(&transaction)?;
-        let steps = transaction.query_row("SELECT steps FROM world", [], |row| row.get(0))?;
+        let shorn_animals = load_shorn_animals(&transaction)?;
+        let (steps, identity) =
+            transaction.query_row("SELECT steps, identity FROM world", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
         transaction.commit()?;
 
         let readers = (0..GENERATOR_THREADS)
@@ -422,6 +462,8 @@ impl WorldFile {
             storages,
             plots,
             cut_trees,
+            shorn_animals,
+            identity: i64::cast_unsigned(identity),
             steps: i64::cast_unsigned(steps),
             readers,
             writer: Writer {
@@ -535,7 +577,7 @@ fn load_seed(transaction: &Transaction, new: bool, wanted: Option<u64>) -> Resul
     if new {
         let seed = wanted.unwrap_or(DEFAULT_SEED);
         // SQLite has only signed numbers. The bits stay the same.
-        let sql = "INSERT INTO world (id, seed) VALUES (1, ?)";
+        let sql = "INSERT INTO world (id, seed, identity) VALUES (1, ?, random())";
         transaction.execute(sql, [seed.cast_signed()])?;
         return Ok(seed);
     }
@@ -657,6 +699,18 @@ fn load_cut_trees(transaction: &Transaction) -> Result<HashMap<BlockPos, u64>, E
         trees.insert(tree, i64::cast_unsigned(row.get(3)?));
     }
     Ok(trees)
+}
+
+fn load_shorn_animals(transaction: &Transaction) -> Result<HashMap<AnimalKey, u64>, Error> {
+    let mut animals = HashMap::new();
+    let mut statement = transaction.prepare("SELECT x, z, number, due FROM shorn_animals")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let plot = PlotPos::new(row.get(0)?, row.get(1)?);
+        let plot = plot.ok_or("it is damaged: an animal is outside the world")?;
+        animals.insert((plot, row.get(2)?), i64::cast_unsigned(row.get(3)?));
+    }
+    Ok(animals)
 }
 
 fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
@@ -810,6 +864,7 @@ mod tests {
     const VERSION_5: &str = include_str!("../tests/worlds/version-5.sql");
     const VERSION_6: &str = include_str!("../tests/worlds/version-6.sql");
     const VERSION_7: &str = include_str!("../tests/worlds/version-7.sql");
+    const VERSION_8: &str = include_str!("../tests/worlds/version-8.sql");
 
     fn items(ids: &[&str]) -> ItemFiles {
         let text = "name = \"\"\ncategory = \"\"";
@@ -1051,7 +1106,7 @@ mod tests {
         let logins = "SELECT number || name FROM accounts UNION ALL SELECT state FROM invites";
         assert_eq!(read(&path, logins), ["7Ben", "used", "open", "takenback"]);
         // It has the same tables as a newer world after its migration.
-        let (_folder, newer) = world_from(VERSION_7);
+        let (_folder, newer) = world_from(VERSION_8);
         let tables = "SELECT sql FROM sqlite_schema WHERE sql NOT NULL ORDER BY name";
         assert_eq!(read(&path, tables), read(&newer, tables));
     }
@@ -1108,7 +1163,13 @@ mod tests {
 
         assert_eq!(
             files(&folder),
-            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+            [
+                "world.db",
+                "world.db-shm",
+                "world.db-wal",
+                "world.db.lock",
+                "world.db.v7-backup"
+            ]
         );
         assert_eq!((world.players.len(), world.plots.owners().count()), (2, 2));
         assert_eq!(world.steps, 5_000_000_000);
@@ -1119,10 +1180,63 @@ mod tests {
         ];
         assert_eq!(world.cut_trees, HashMap::from(cut_trees));
 
+        // Its animals have their wool, and it gets an identity that it keeps.
+        assert_eq!(world.shorn_animals.len(), 0);
+        let identity = world.identity;
+        assert_ne!(identity, 0);
+        drop(world);
+        assert_eq!(WorldFile::open(&path, None).unwrap().identity, identity);
+
         let sql = format!("{VERSION_7}; INSERT INTO cut_trees VALUES (1, 128, 1, 1)");
         let (_folder, path) = world_from(&sql);
         let error = error(WorldFile::open(&path, None));
         assert!(error.contains("a tree is outside the world"), "{error}");
+    }
+
+    #[test]
+    fn a_world_of_version_8_opens_with_its_identity_and_shorn_animals() {
+        let (folder, path) = world_from(VERSION_8);
+
+        let mut world = WorldFile::open(&path, None).unwrap();
+
+        assert_eq!(
+            files(&folder),
+            ["world.db", "world.db-shm", "world.db-wal", "world.db.lock"]
+        );
+        assert_eq!(
+            world.identity,
+            i64::cast_unsigned(-7_000_000_000_000_000_001)
+        );
+        assert_eq!((world.steps, world.cut_trees.len()), (5_000_000_000, 2));
+        let animals = [
+            ((plot(5, 60), 0), 5_000_000_001),
+            ((plot(5, 60), 5), 5_000_024_000),
+        ];
+        assert_eq!(world.shorn_animals, HashMap::from(animals));
+
+        // One has its wool back, and another one is shorn.
+        let changes = Changes {
+            shorn_animals: vec![((plot(5, 60), 0), None), ((plot(63, 0), 3), Some(7))],
+            ..Changes::default()
+        };
+        world.writer.write(&changes).unwrap();
+        drop(world);
+        let world = WorldFile::open(&path, None).unwrap();
+        let animals = [animals[1], ((plot(63, 0), 3), 7)];
+        assert_eq!(world.shorn_animals, HashMap::from(animals));
+        drop(world);
+
+        let sql = format!("{VERSION_8}; INSERT INTO shorn_animals VALUES (64, 1, 1, 1)");
+        let (_folder, path) = world_from(&sql);
+        let error = error(WorldFile::open(&path, None));
+        assert!(error.contains("an animal is outside the world"), "{error}");
+    }
+
+    #[test]
+    fn every_new_world_has_another_identity() {
+        let folder = TempDir::new().unwrap();
+        let open = |name: &str| WorldFile::open(&folder.path().join(name), None).unwrap();
+        assert_ne!(open("one.db").identity, open("other.db").identity);
     }
 
     #[test]
@@ -1223,6 +1337,7 @@ mod tests {
             MIGRATIONS[4],
             MIGRATIONS[5],
             MIGRATIONS[6],
+            MIGRATIONS[7],
             "ALTER TABLE players ADD COLUMN coins INTEGER NOT NULL DEFAULT 5",
         ];
         let open = |seed| WorldFile::open_with(&path, seed, items(&["stone"]), &newer);
@@ -1255,6 +1370,7 @@ mod tests {
             MIGRATIONS[4],
             MIGRATIONS[5],
             MIGRATIONS[6],
+            MIGRATIONS[7],
             "DROP TABLE players; DROP TABLE missing",
         ];
 

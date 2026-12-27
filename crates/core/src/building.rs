@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::block::{BlockState, Facing};
 use crate::catalog::{AIR, Block, Catalog, Dig, Item, ItemNumbers};
+use crate::herds::{self, Stand};
 use crate::movement::{self, Input, Space, Spaces};
 use crate::position::BlockPos;
 
@@ -150,15 +151,7 @@ impl BlockRules {
         if !eye.iter().all(|value| value.abs() < 1e6) {
             return None;
         }
-        let look = Input {
-            yaw,
-            pitch,
-            ..Input::default()
-        }
-        .limited();
-        let (sin, cos) = look.yaw.sin_cos();
-        let (up, level) = look.pitch.sin_cos();
-        let direction = [sin * level, up, -cos * level];
+        let direction = direction(yaw, pitch);
 
         let mut place = eye.map(|value| value.floor() as i32);
         let mut side = None;
@@ -210,6 +203,31 @@ impl BlockRules {
             hit[axis] = -next;
             side = Some(hit);
         }
+    }
+
+    /// How far away a player sees an animal in the look direction, if it is within reach and no
+    /// block is in front of it. It counts as larger by `margin` on all sides. Any values are safe.
+    pub fn sees_animal(
+        &self,
+        eye: [f64; 3],
+        yaw: f64,
+        pitch: f64,
+        animal: &Stand,
+        margin: f64,
+        block_at: impl Fn(BlockPos) -> Option<u16>,
+    ) -> Option<f64> {
+        let direction = direction(yaw, pitch);
+        let away = animal.meets(eye, direction, margin)?;
+        if away > self.settings.reach {
+            return None;
+        }
+        let target = self.find_target(eye, yaw, pitch, block_at);
+        let is_hidden = target.is_some_and(|target| {
+            let low = [target.block.x(), target.block.y(), target.block.z()].map(f64::from);
+            let high = low.map(|low| low + 1.0);
+            herds::meets(eye, direction, low, high).is_some_and(|block| block < away)
+        });
+        (!is_hidden).then_some(away)
     }
 
     /// Whether a player can place a block: in an empty place within reach, next to another block,
@@ -320,6 +338,19 @@ impl BlockRules {
         let value = BlockState { open, ..door }.value();
         Some(parts.into_iter().map(|part| (part, value)).collect())
     }
+}
+
+/// One block along a look direction, whose angles are those of [`Input`].
+fn direction(yaw: f64, pitch: f64) -> [f64; 3] {
+    let look = Input {
+        yaw,
+        pitch,
+        ..Input::default()
+    }
+    .limited();
+    let (sin, cos) = look.yaw.sin_cos();
+    let (up, level) = look.pitch.sin_cos();
+    [sin * level, up, -cos * level]
 }
 
 /// The block a player looks at.

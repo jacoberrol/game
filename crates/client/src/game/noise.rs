@@ -52,10 +52,9 @@ impl Noise {
         }
     }
 
-    fn at_block(sound: Sound, pos: BlockPos) -> Self {
-        let corner = Vec3::new(pos.x() as f32, pos.y() as f32, pos.z() as f32);
+    fn at(sound: Sound, place: Vec3) -> Self {
         Self {
-            at: Some(corner + 0.5),
+            at: Some(place),
             ..Self::own(sound)
         }
     }
@@ -99,7 +98,7 @@ impl Noises {
             Some(_) if after != AIR => Sound::Place(material(Some(after))),
             Some(_) => Sound::Break(material(before)),
         };
-        let noise = Noise::at_block(sound, pos);
+        let noise = Noise::at(sound, middle(pos));
         // A door of several blocks opens with one sound.
         let is_turned = before.is_some_and(|it| BlockState::of(it).matches(BlockState::of(after)));
         let is_same_door = |other: &Noise| {
@@ -122,11 +121,17 @@ impl Noises {
         self.waiting.push(Noise::own(Sound::PickUp));
     }
 
-    /// The player digs a block, after `done` inputs in a row that did so too.
-    pub fn dug(&mut self, block: BlockPos, done: u64, material: Material) {
+    /// Someone has shorn an animal here.
+    pub fn sheared(&mut self, at: Option<Vec3>) {
+        let noise = at.map(|at| Noise::at(Sound::Break(WOOL), at));
+        self.waiting.extend(noise);
+    }
+
+    /// The player digs or shears something here, after `done` inputs in a row that did so too.
+    pub fn dug(&mut self, at: Vec3, done: u64, material: Material) {
         if done.is_multiple_of(HIT_EVERY) {
             let sound = Sound::Hit(material);
-            self.waiting.push(Noise::at_block(sound, block));
+            self.waiting.push(Noise::at(sound, at));
         }
     }
 
@@ -179,6 +184,14 @@ impl Noises {
             self.moved(&falling, after, |_| ground);
         }
     }
+}
+
+/// What shearing sounds like.
+pub const WOOL: Material = Material::Cloth;
+
+/// The middle of a block.
+pub fn middle(block: BlockPos) -> Vec3 {
+    Vec3::new(block.x() as f32, block.y() as f32, block.z() as f32) + 0.5
 }
 
 /// What a block sounds like.
@@ -354,7 +367,7 @@ pub mod tests {
         let mut noises = Noises::default();
         let mut hits = Vec::new();
         for done in 0..u64::from(TICKS_PER_SECOND) {
-            noises.dug(pos(1, 2, 3), done, STONE);
+            noises.dug(middle(pos(1, 2, 3)), done, STONE);
             let heard = noises.take();
             if !heard.is_empty() {
                 let at = Some(Vec3::new(1.5, 2.5, 3.5));

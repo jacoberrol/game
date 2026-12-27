@@ -6,6 +6,7 @@ mod blocks;
 mod claims;
 mod crafting;
 mod forests;
+mod herds;
 mod joining;
 mod player;
 mod saves;
@@ -31,8 +32,10 @@ use game_proto::{
     server_message,
 };
 use prost::bytes::Bytes;
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
+use self::herds::Herds;
 pub use self::joining::{Accepted, Join};
 use self::player::Player;
 pub use self::player::PlayerRequest;
@@ -45,6 +48,7 @@ const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 const MOVEMENT: &str = include_str!("../../../data/movement.toml");
 const BUILDING: &str = include_str!("../../../data/building.toml");
 const PLOTS: &str = include_str!("../../../data/plots.toml");
+const HERDS: &str = include_str!("../../../data/herds.toml");
 
 const STEP: Duration = Duration::from_millis(1000 / TICKS_PER_SECOND as u64);
 /// Positions go out 10 times a second.
@@ -162,6 +166,7 @@ struct Simulation {
     cut_trees: HashMap<BlockPos, u64>,
     /// The cut trees that differ from the file.
     unsaved_trees: Unsaved<BlockPos>,
+    herds: Herds,
     /// `None` if the world has no file.
     saver: Option<Saver>,
     /// The first step that may write again.
@@ -180,11 +185,13 @@ impl Simulation {
     ///
     /// If the catalog or another file in `data/`, which is built in, is invalid.
     fn new(config: Config, joins: Receiver<Join>) -> Self {
-        let (mut steps, mut cut_trees) = (0, HashMap::new());
+        let (mut steps, mut cut_trees, mut shorn_animals) = (0, HashMap::new(), HashMap::new());
+        let mut identity = random_identity();
         let (items, seed, numbers, known, storages, plots, readers, saver) = match config.world {
             Some(file) => {
                 let saver = Saver::start(file.writer);
                 (steps, cut_trees) = (file.steps, file.cut_trees);
+                (identity, shorn_animals) = (file.identity, file.shorn_animals);
                 (
                     file.items,
                     file.seed,
@@ -216,6 +223,10 @@ impl Simulation {
         let movement =
             movement::Settings::parse(MOVEMENT).expect("the movement settings are valid");
 
+        let herds = game_core::herds::Settings::parse(HERDS, &catalog);
+        let herds = herds.expect("the herd settings are valid");
+        let herds = Herds::new(herds, seed, shorn_animals);
+
         let block = generator.spawn();
         let spawn = movement::Player {
             position: [
@@ -236,6 +247,9 @@ impl Simulation {
                 .map(|(number, id)| (number.into(), id.to_owned()))
                 .collect(),
             building: BUILDING.to_owned(),
+            herds: HERDS.to_owned(),
+            start: Some(position(block)),
+            world: identity,
             // Each player has their own.
             clock: None,
             inventory: None,
@@ -272,6 +286,7 @@ impl Simulation {
             spawn_plot: block.plot(),
             cut_trees,
             unsaved_trees: Unsaved::default(),
+            herds,
             saver,
             next_save: 0,
             next_time_save: 0,
@@ -287,6 +302,7 @@ impl Simulation {
         self.world.receive();
         // Before new land goes out to players.
         self.grow_trees();
+        self.move_animals();
 
         let left: Vec<_> = (self.players)
             .extract_if(.., |player| {
@@ -333,7 +349,7 @@ impl Simulation {
         for player in &mut self.players {
             player.send_player_list(&self.player_list);
             player.drop_columns();
-            player.send_columns(&self.view, &mut self.world);
+            player.send_columns(&self.view, &mut self.world, &self.herds);
             player.send_ping(self.steps);
         }
 
@@ -410,6 +426,7 @@ impl Simulation {
             Some(Action::TurnDoor(door)) => self.turn_door(index, door),
             Some(Action::ClaimPlot(plot)) => self.claim_plot(index, plot),
             Some(Action::GiveUpPlot(plot)) => self.give_up_plot(index, plot),
+            Some(Action::Shear(animal)) => self.shear(index, animal, digging),
             None => {}
         }
     }
@@ -439,6 +456,7 @@ impl Simulation {
         self.players[index].send_refused();
         self.players[index].send_estates(&self.plots);
         self.players[index].send_changed_blocks();
+        self.send_animals(index);
         if self.players[index].needs_inventory {
             let inventory = self.inventory_message(&self.players[index].inventory);
             let message = encode(server_message::Message::Inventory(inventory));
@@ -495,6 +513,16 @@ impl Simulation {
             clock: player.needs_clock.then(|| self.clock.message()),
         }))
     }
+}
+
+/// A number that no other world has. For a world without a file.
+fn random_identity() -> u64 {
+    let mut bytes = [0; 8];
+    let random = SystemRandom::new();
+    random
+        .fill(&mut bytes)
+        .expect("the system has random numbers");
+    u64::from_le_bytes(bytes)
 }
 
 /// Whether it is known what is around a player at `position`, which can be up to four columns: the

@@ -10,7 +10,7 @@ use game_core::worldgen::{Forest, MissingNumber, Settings, SettingsError, WorldG
 
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 
-const DEPOSITS: [&str; 3] = ["ore_deposit", "fiber_deposit", "coal_deposit"];
+const DEPOSITS: [&str; 2] = ["ore_deposit", "coal_deposit"];
 
 fn catalog() -> Catalog {
     Catalog::parse(&ITEMS).unwrap()
@@ -114,7 +114,8 @@ fn fixed_seed_gives_the_expected_world() {
     let generator = generator(42);
     let deposits = generator.deposits().iter().map(|deposit| deposit.plot());
     let forests = generator.forests().iter().flat_map(plots_of);
-    let resource_chunks = (deposits.chain(forests))
+    let herds = generator.herds().iter().copied();
+    let resource_chunks = (deposits.chain(herds).chain(forests))
         .map(|plot| ChunkPos::new(plot.x() as i32, 1, plot.z() as i32).unwrap());
     // FNV-1a over the compact form of all chunks.
     let checksum = sample_chunks()
@@ -395,6 +396,22 @@ fn no_quarter_of_the_world_is_rich_in_every_resource() {
                 }
             }
         }
+        for plot in generator.herds() {
+            assert!(plots.insert(*plot), "seed {seed}: a herd at a deposit");
+            let quadrant = plot.x() / 32 + plot.z() / 32 * 2;
+            *counts.entry(("herd", quadrant)).or_default() += 1;
+            let [x, z] = [plot.x(), plot.z()].map(|plot| plot * 32);
+            let columns = (0..32 * 32).map(|i| (x + i % 32, z + i / 32));
+            let in_forest = columns.filter(|&(x, z)| {
+                let mut forests = generator.forests().iter();
+                forests.any(|forest| forest.covers(x, z))
+            });
+            let in_forest = in_forest.count();
+            assert!(
+                in_forest < 100,
+                "seed {seed}: {in_forest} blocks in a forest"
+            );
+        }
         for (i, forest) in generator.forests().iter().enumerate() {
             let ([x, z], reach) = (forest.middle(), forest.reach());
             let quadrant = x / 1024 + z / 1024 * 2;
@@ -415,8 +432,8 @@ fn no_quarter_of_the_world_is_rich_in_every_resource() {
             }
         }
         let count = |id, quadrant| counts.get(&(id, quadrant)).copied().unwrap_or(0);
-        let resources = || DEPOSITS.into_iter().chain(["forest"]);
-        for id in DEPOSITS {
+        let resources = || DEPOSITS.into_iter().chain(["herd", "forest"]);
+        for id in DEPOSITS.into_iter().chain(["herd"]) {
             let total: u32 = (0..4).map(|quadrant| count(id, quadrant)).sum();
             assert_eq!(total, 12, "seed {seed}: {id}");
         }

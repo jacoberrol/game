@@ -23,6 +23,7 @@ block.look.lumps.color = "amber"
 
 [item.fiber_deposit]
 name = "Fiber deposit"
+retired = true
 block.look.lumps.color = "eggshell"
 
 [item.coal_deposit]

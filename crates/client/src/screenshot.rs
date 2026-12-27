@@ -303,9 +303,9 @@ enum Group {
     Walking,
     /// A few people in the landscape
     Landscape,
-    /// A sheep with its wool and a shorn one, beside a person
-    Sheep,
-    /// A herd of sheep in a meadow
+    /// An animal with its wool and a shorn one, beside a person
+    Animals,
+    /// A herd in a meadow
     Herd,
 }
 
@@ -654,13 +654,13 @@ impl Studio {
                 (camera.yaw, camera.pitch) = (2.2, -0.13);
                 people_in_landscape(on_ground, &camera)
             }
-            Some(Group::Sheep) => {
+            Some(Group::Animals) => {
                 // Nearer to the meadow that is in front of the camera.
                 let ahead = camera.direction().with_y(0.0).normalize();
                 let at = camera.position + ahead * 14.3;
                 camera.position = on_ground(at.x, at.z) + Vec3::Y * 1.4;
                 camera.pitch = -0.10;
-                sheep(on_ground, &camera)
+                animals(on_ground, &camera)
             }
             Some(Group::Herd) => herd(on_ground, &camera),
             Some(group) => line_up(&camera, group == Group::Walking),
@@ -726,7 +726,7 @@ impl Studio {
                 if options.zoom.is_some() {
                     let mut land = Terrain::new(looks(&catalog, &numbers, &world.spaces).0, 0.0);
                     walk_far(&mut map, &mut land, &generator, &sample);
-                    map.explored.enter(spawn.xz());
+                    map.enter(0, spawn.xz());
                 }
                 let here = camera.position.xz();
                 // The player came from the southwest.
@@ -735,6 +735,7 @@ impl Studio {
                 }
                 let others = [(30.0, 45.0), (-70.0, 12.0), (190.0, -160.0)];
                 let others = others.map(|(x, z)| here + vec2(x, z));
+                map.explored.meet(generator.herds().iter().copied());
                 map.show(&terrain, &sample, camera.yaw, others.into(), usize::MAX);
             }
             if options.entered {
@@ -1099,8 +1100,8 @@ fn people_in_landscape(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) ->
         .collect()
 }
 
-/// A sheep with its wool and a shorn one on both sides of a person, in front of the camera.
-fn sheep(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
+/// An animal with its wool and a shorn one on both sides of a person, in front of the camera.
+fn animals(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
     let ahead = camera.direction().with_y(0.0).normalize();
     let place = |away: f32, right: f32| {
         let at = camera.position + ahead * away + camera.right() * right;
@@ -1132,11 +1133,11 @@ fn sheep(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
     figures
 }
 
-/// Six sheep about 20 blocks in front of the camera. Two are shorn, and some graze or walk.
+/// Six animals about 20 blocks in front of the camera. Two are shorn, and some graze or walk.
 fn herd(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
     // How far ahead of the camera and to its right, where they look, whether they are shorn, how
     // far the head is down, and how large the steps are.
-    let sheep = [
+    let animals = [
         (18.5, -3.2, 1.3, false, 1.0, 0.0),
         (20.5, -0.8, -1.8, false, 0.0, 0.0),
         (18.8, 1.2, 1.9, true, 0.0, 1.0),
@@ -1161,7 +1162,7 @@ fn herd(on_ground: impl Fn(f32, f32) -> Vec3, camera: &Camera) -> Vec<Figure> {
         let feet = on_ground(at.x, at.z);
         Figure::animal(Animal { shorn }, feet, camera.yaw + turn, &bearing)
     };
-    (0..).zip(sheep).map(place).collect()
+    (0..).zip(animals).map(place).collect()
 }
 
 /// Where the camera is and which blocks are placed by hand, from a file like
