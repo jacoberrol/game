@@ -496,6 +496,7 @@ mod tests {
         let mut game = Game::start();
         let mut client = game.join("Ann");
         game.load(&mut client);
+        game.keep_animals_still(&mut [&mut client]);
         let capacity = client.messages.max_capacity();
         // Reads nothing.
         while client.messages.len() < capacity {

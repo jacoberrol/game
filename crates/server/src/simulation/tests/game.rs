@@ -205,6 +205,15 @@ impl Game {
     }
 }
 
+impl Game {
+    /// From now on, no animal of the land that is here walks, and everyone knows where they are.
+    pub fn keep_animals_still(&mut self, clients: &mut [&mut Client]) {
+        self.simulation.herds.keep_still();
+        self.simulation.step();
+        clients.iter_mut().for_each(|client| client.read());
+    }
+}
+
 impl Client {
     pub fn send(&mut self, input: Input) {
         self.last_number += 1;

@@ -999,6 +999,7 @@ mod tests {
         let (mut slow, mut fast) = (game.join("slow"), game.join("fast"));
         game.load(&mut slow);
         game.load(&mut fast);
+        game.keep_animals_still(&mut [&mut slow, &mut fast]);
         let ground = ground(&game);
         // The queue fills up with positions.
         for _ in 0..3 * OUTBOUND_QUEUE as u64 * STEPS_PER_POSITIONS {

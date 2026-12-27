@@ -69,6 +69,12 @@ impl Herds {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn keep_still(&mut self) {
+        let animals = self.animals.values_mut().flat_map(|herd| &mut herd.animals);
+        animals.for_each(|animal| animal.next = u64::MAX);
+    }
+
     pub(super) fn is_any_shorn(&self) -> bool {
         !self.shorn.is_empty()
     }
@@ -447,14 +453,28 @@ mod tests {
         let animal = &herd(game, plot)[number];
         let stand = animal.walk.at(animal.way(&settings, now));
         let [x, y, z] = stand.position;
-        // Diagonally above it, so that hills are not in the way.
-        stand_at(game, client, [x + 1.0, y + 1.0, z + 1.0]);
-        Input {
-            action: Some(Action::Shear(id)),
-            yaw: -std::f64::consts::FRAC_PI_4,
-            pitch: -0.9,
-            ..DOWN
-        }
+        // Diagonally above it, so that hills are not in the way, and where no tree is.
+        let sides = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+        let sides = sides.map(|(by_x, by_z): (f64, f64)| {
+            let input = Input {
+                action: Some(Action::Shear(id)),
+                yaw: (-by_x).atan2(by_z),
+                pitch: -0.9,
+                ..DOWN
+            };
+            ([x + by_x, y + 1.0, z + by_z], input)
+        });
+        let is_open = |(position, input): &([f64; 3], Input)| {
+            let simulation = &game.simulation;
+            let eye = simulation.movement.eye(*position);
+            let block_at = |pos| simulation.world.block(pos);
+            let rules = &simulation.rules;
+            (rules.sees_animal(eye, input.yaw, input.pitch, &stand, 0.0, block_at)).is_some()
+        };
+        let open = sides.iter().find(|side| is_open(side));
+        let (position, input) = open.unwrap_or(&sides[0]).clone();
+        stand_at(game, client, position);
+        input
     }
 
     /// Shears until the animal is shorn, and returns how many inputs that took.
@@ -629,8 +649,8 @@ mod tests {
     /// Lets one animal walk now, and the others stay.
     fn start_walk(game: &mut Game, plot: PlotPos, walk: Walk) {
         let now = game.simulation.steps;
+        game.simulation.herds.keep_still();
         let animals = herd(game, plot);
-        animals.iter_mut().for_each(|animal| animal.next = u64::MAX);
         (animals[0].walk, animals[0].started) = (walk, now);
     }
 
@@ -703,10 +723,8 @@ mod tests {
         (0..8).for_each(|_| game.simulation.step());
         for _ in 0..40 {
             assert!(!game.simulation.herds.is_any_shorn());
-            // From the side without the wall.
-            let mut input = aim(&mut game, &ann, plot, 0);
-            game.player(&ann).body.position[0] -= 2.0;
-            input.yaw = std::f64::consts::FRAC_PI_4;
+            // From a side without the wall.
+            let input = aim(&mut game, &ann, plot, 0);
             ann.send(input);
             game.simulation.step();
             ann.read();
