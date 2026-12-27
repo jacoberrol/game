@@ -25,7 +25,7 @@ mod shaders;
 mod slopes;
 mod terrain;
 
-pub use animal::{Animal, Bearing};
+pub use animal::Bearing;
 pub use camera::Camera;
 pub use figure::Figure;
 pub use highlight::Highlight;

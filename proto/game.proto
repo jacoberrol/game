@@ -289,7 +289,8 @@ message Animals {
 message Animal {
   // Belongs to the same animal until the server restarts.
   uint32 id = 1;
-  bool shorn = 2;
+  // How long until its wool is back, in milliseconds. 0 if it has its wool.
+  uint32 regrows = 2;
   // The empty blocks with its feet, from where it starts to where it stays. Each is beside the one
   // before, and at most one higher or lower. It walks as fast as herds.toml says.
   repeated BlockPosition places = 3;

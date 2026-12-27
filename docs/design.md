@@ -113,8 +113,10 @@ so good ones are worth competing for.
 - A herd has 6 animals. They walk around and graze in a meadow, which is one plot without a deposit or a
   forest. They never leave it, and everyone sees them in the same places.
 - **Players shear them by hand,** by holding the button for digging for 2 seconds. This gives 4 fiber. The
-  animal stands still meanwhile, looks shorn afterwards, and has its wool back after 20 minutes. This time
+  animal stands still meanwhile, flakes of wool fly, and it gives nothing more for 20 minutes. This time
   counts only while the server runs, but also with nobody near.
+- An animal looks the same without its wool **(chosen by Jake)**. Whoever looks at one reads "Shear", or in how
+  many minutes its wool is back.
 - On claimed land, only those who may change the land can shear.
 - Nobody can hurt, move or lose an animal. They walk only where they fit, climb one block at most, and do not
   go through walls. If someone builds where an animal is, it goes to the nearest free place of its plot,

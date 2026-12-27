@@ -21,7 +21,7 @@ use crate::game::bar::{self, Bar, BarFile};
 use crate::game::noise::Noise;
 use crate::game::session::{Hands, Session, Work};
 use crate::game::time_skip::TimeSkip;
-use crate::screens::hud::Hud;
+use crate::screens::hud::{self, Hud};
 use crate::screens::icons::Icons;
 use crate::screens::land::Sign;
 use crate::screens::map::{Map, TILES};
@@ -515,7 +515,7 @@ impl GameWindow {
                     let done = progress.unwrap_or(0.0);
                     self.scene.highlighted = Some(Highlight::new(&game.terrain, block, done));
                 }
-                hud = Some(Hud::new(
+                let mut shown = Hud::new(
                     &self.bar,
                     icons,
                     &game.catalog,
@@ -523,7 +523,11 @@ impl GameWindow {
                     progress,
                     &game.notices,
                     now,
-                ));
+                );
+                if let Some(Work::Shear(animal)) = target {
+                    shown.hint = Some(hud::shear_hint(game.animal_regrows(animal, now)));
+                }
+                hud = Some(shown);
             }
         }
 

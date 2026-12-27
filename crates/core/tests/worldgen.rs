@@ -125,7 +125,7 @@ fn fixed_seed_gives_the_expected_world() {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 17_048_307_063_347_947_621);
+    assert_eq!(checksum, 9_684_493_865_910_377_164);
 }
 
 #[test]

@@ -629,6 +629,7 @@ cargo play --server <url>                          # join from then on
   the positions drawn, and the server sends nothing for it. Someone is in the air when no solid
   block is close under their feet.
 - Animals (`animal.rs` in `draw`) are made and drawn like people. Their legs follow the distance walked.
+  All have one look. Without wool, the line under the mark in the middle of the screen says when it is back.
   `game/animals.rs` works out where each one is, and lets it glide there after a correction.
 - Your own body is only drawn while the camera flies.
 - The network has its own thread, which checks everything the server sends. The window takes
@@ -703,8 +704,8 @@ cargo play --server <url>                          # join from then on
   look at graphics changes. With `--close`, it shows a small house from close up, which is
   placed by `crates/client/src/close_scene.toml`. With `--eye`, it shows what a standing player
   sees. With `--figures`, it shows people: `line-up` and `walking` from the front, the side and
-  the back, and `landscape` a few of them outside. `animals` shows an animal with wool and a shorn one,
-  and `herd` a whole herd. `--date 12-21 --time 15:15` chooses the date
+  the back, and `landscape` a few of them outside. `animals` shows two animals, one with flakes of wool,
+  and `herd` a whole herd. With `--building 0`, `animals` also shows when wool is back. `--date 12-21 --time 15:15` chooses the date
   and the time of day, and `--look 225` turns the camera to the southwest.
 - `--doors` shows doors, ladders and chests that face all ways, from
   `crates/client/src/doors_scene.toml`. `--roofs` shows roofs of all shapes, from

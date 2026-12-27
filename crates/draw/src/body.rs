@@ -57,7 +57,6 @@ pub enum Pattern {
     Collar,
     Locs,
     Wool,
-    Shorn,
 }
 
 #[derive(Clone, Copy)]

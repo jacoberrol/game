@@ -123,7 +123,6 @@ const TWEED = 14u;
 const COLLAR = 15u;
 const LOCS = 16u;
 const WOOL = 17u;
-const SHORN = 18u;
 
 // The color of the paint, and how much ink is on it.
 fn paint(input: VertexOutput, pixel: f32) -> vec4f {
@@ -276,12 +275,6 @@ fn paint(input: VertexOutput, pixel: f32) -> vec4f {
             let arc = abs(length(to) - 0.27) * 0.105;
             let is_down = smoothstep(-0.05, 0.05, to.x * sign(p.x) + to.y * (random.y - 0.5));
             return vec4f(color, 0.8 * line(arc, 0.0032, pixel) * is_down * step(0.40, random.x));
-        }
-        case SHORN: {
-            // Rows that the shears left.
-            let row = (fract(p.y / 0.055 + 0.15 * sin(p.x * 9.0)) - 0.5) * 0.055;
-            let drawn = smoothstep(0.45, 0.60, noise(vec2f(p.x * 16.0, floor(p.y / 0.055) * 3.7)));
-            return vec4f(color, 0.45 * line(row, 0.0022, pixel) * drawn);
         }
         case SLEEVE: {
             // Folds inside the elbow, and the seam of the cuff.

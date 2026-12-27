@@ -1,9 +1,9 @@
-//! A player or an animal to draw: who it is, where, and in what pose.
+//! A player, an animal or a flake of its wool to draw: who it is, where, and in what pose.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3, Vec4};
 
-use crate::animal::{self, Animal, Bearing};
+use crate::animal::{self, Bearing};
 use crate::body::{self, Corner, HEAD, HEIGHT};
 use crate::people::Look;
 use crate::pose::{BONES, Bones, Stance, Walk};
@@ -15,14 +15,16 @@ const REACH: f32 = 0.7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
     Person(Look),
-    Animal(Animal),
+    Animal,
+    Flake,
 }
 
 impl Shape {
     pub fn mesh(self, detail: f32) -> (Vec<Corner>, Vec<u16>) {
         match self {
             Self::Person(look) => body::mesh(&look, detail),
-            Self::Animal(animal) => animal::mesh(animal, detail),
+            Self::Animal => animal::mesh(detail),
+            Self::Flake => animal::flake(detail),
         }
     }
 
@@ -30,7 +32,8 @@ impl Shape {
     fn size(self) -> [f32; 3] {
         match self {
             Self::Person(_) => [HEAD.y, HEIGHT, REACH],
-            Self::Animal(_) => [animal::HEAD.y, animal::HEIGHT, animal::REACH],
+            Self::Animal => [animal::HEAD.y, animal::HEIGHT, animal::REACH],
+            Self::Flake => [0.0, 0.0, 0.2],
         }
     }
 }
@@ -66,14 +69,27 @@ impl Figure {
     }
 
     /// `yaw` is in radians, growing to the right.
-    pub fn animal(animal: Animal, feet: Vec3, yaw: f32, bearing: &Bearing) -> Self {
+    pub fn animal(feet: Vec3, yaw: f32, bearing: &Bearing) -> Self {
         let size = Vec3::splat(bearing.size);
         let turn = Quat::from_rotation_y(-yaw);
         let turn = glam::Affine3A::from_scale_rotation_translation(size, turn, Vec3::ZERO);
         Self {
             feet,
-            shape: Shape::Animal(animal),
+            shape: Shape::Animal,
             bones: bearing.bones().map(|bone| turn * bone),
+        }
+    }
+
+    /// A flake of wool that is `size` blocks large, at most 0.3, turned by an angle in radians.
+    pub fn flake(at: Vec3, size: f32, turn: f32) -> Self {
+        let axis = Vec3::new(0.6, 0.0, 0.8);
+        let turn = Quat::from_axis_angle(axis, turn);
+        let bone =
+            glam::Affine3A::from_scale_rotation_translation(Vec3::splat(size), turn, Vec3::ZERO);
+        Self {
+            feet: at,
+            shape: Shape::Flake,
+            bones: [bone; BONES],
         }
     }
 

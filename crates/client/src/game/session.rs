@@ -2,7 +2,7 @@
 //! window shows. Makes no graphics calls.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use game_core::block::BlockState;
 use game_core::building::{BlockRules, Target};
@@ -631,6 +631,11 @@ impl Game {
                 has_wool.then(|| self.herds.shear_steps())
             }
         }
+    }
+
+    /// How long until an animal has its wool back, if it has none.
+    pub fn animal_regrows(&self, id: u32, now: Instant) -> Option<Duration> {
+        self.animals.regrows(id, now)
     }
 
     /// The animal that someone looks at whose eyes are here, in front of any block.

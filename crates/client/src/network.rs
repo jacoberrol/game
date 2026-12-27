@@ -159,7 +159,8 @@ pub struct OtherPlayer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Animal {
     pub id: u32,
-    pub shorn: bool,
+    /// When its wool is back, unless it has it.
+    pub regrown: Option<Instant>,
     pub walk: Walk,
     /// When it left the first place, which can be long ago.
     pub started: Instant,
@@ -632,7 +633,8 @@ fn read_animal(animal: game_proto::Animal) -> Result<Animal, &'static str> {
     let elapsed = Duration::from_millis(animal.elapsed.into());
     Ok(Animal {
         id: animal.id,
-        shorn: animal.shorn,
+        regrown: (animal.regrows > 0)
+            .then(|| received + Duration::from_millis(animal.regrows.into())),
         walk,
         started: received.checked_sub(elapsed).unwrap_or(received),
         received,

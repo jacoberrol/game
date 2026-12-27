@@ -322,7 +322,7 @@ impl Pipelines {
     }
 }
 
-/// The triangles of one person, or of all animals that look the same.
+/// The triangles of one person, or of all animals.
 struct Body {
     corners: wgpu::Buffer,
     indices: wgpu::Buffer,

@@ -21,6 +21,9 @@ const FARTHEST_GLIDE: f32 = 3.0;
 const MOOD: f32 = 5.0;
 /// How often it grazes while it stands.
 const GRAZES: f32 = 0.7;
+/// How many flakes of wool fly when an animal is shorn, and how long.
+const FLAKES: usize = 9;
+const FLIGHT: Duration = Duration::from_millis(1400);
 /// The steps get larger and smaller over so many blocks.
 const START: f32 = 0.3;
 
@@ -30,6 +33,8 @@ pub struct Animals {
     tracks: HashMap<u32, Track>,
     /// In blocks per second.
     speed: f64,
+    /// Where and when animals were shorn just now.
+    flakes: Vec<(Vec3, Instant)>,
     /// What an animal does while it stands depends on the time since then.
     since: Instant,
 }
@@ -55,6 +60,7 @@ impl Animals {
         Self {
             tracks: HashMap::new(),
             speed,
+            flakes: Vec::new(),
             since: Instant::now(),
         }
     }
@@ -63,8 +69,8 @@ impl Animals {
     pub fn update(&mut self, animal: Animal) -> bool {
         let now = animal.received;
         let old = self.tracks.get(&animal.id);
-        let was_shorn = old.is_none_or(|old| old.animal.shorn);
-        let is_new = !was_shorn && animal.shorn;
+        let had_wool = old.is_some_and(|old| old.animal.regrown.is_none());
+        let is_new = had_wool && animal.regrown.is_some();
         let before = old.map(|old| self.pose(old, now));
         let id = animal.id;
         let mut track = Track {
@@ -84,6 +90,11 @@ impl Animals {
                 track.glide = glide;
             }
             track.before = before;
+        }
+        if is_new {
+            let at = track.middle(self.way(&track, now));
+            self.flakes.retain(|(_, start)| now - *start < FLIGHT);
+            self.flakes.push((at, now));
         }
         self.tracks.insert(id, track);
         is_new
@@ -167,9 +178,17 @@ impl Animals {
 
     /// Where the middle of an animal is, if it is here and has its wool.
     pub fn with_wool(&self, id: u32, now: Instant) -> Option<Vec3> {
-        let track = self.tracks.get(&id).filter(|track| !track.animal.shorn)?;
-        let position = track.stand(self.way(track, now)).position;
-        Some(DVec3::from(position).as_vec3() + 0.6 * Vec3::Y)
+        let track = self
+            .tracks
+            .get(&id)
+            .filter(|track| track.animal.regrown.is_none())?;
+        Some(track.middle(self.way(track, now)))
+    }
+
+    /// How long until an animal has its wool back, if it has none.
+    pub fn regrows(&self, id: u32, now: Instant) -> Option<Duration> {
+        let regrown = self.tracks.get(&id)?.animal.regrown?;
+        Some(regrown.saturating_duration_since(now))
     }
 
     /// Where an animal stays after its walk.
@@ -184,7 +203,14 @@ impl Animals {
     }
 
     pub fn figures(&self, now: Instant) -> impl Iterator<Item = Figure> {
-        self.tracks.iter().map(move |(id, track)| {
+        let flakes = self.flakes.iter().flat_map(move |(at, start)| {
+            let part = now
+                .saturating_duration_since(*start)
+                .div_duration_f32(FLIGHT);
+            let count = if part < 1.0 { FLAKES } else { 0 };
+            (0..count).map(move |index| flake(*at, index, part))
+        });
+        let animals = self.tracks.iter().map(move |(id, track)| {
             let Pose {
                 feet,
                 yaw,
@@ -202,11 +228,9 @@ impl Animals {
                 phase: way.fract(),
                 pace: (way.min(length - way) / START).min(1.0),
             };
-            let shape = game_draw::Animal {
-                shorn: track.animal.shorn,
-            };
-            Figure::animal(shape, feet, yaw, &bearing)
-        })
+            Figure::animal(feet, yaw, &bearing)
+        });
+        animals.chain(flakes)
     }
 }
 
@@ -214,6 +238,22 @@ impl Track {
     fn stand(&self, way: f64) -> Stand {
         self.animal.walk.at(way)
     }
+
+    fn middle(&self, way: f64) -> Vec3 {
+        DVec3::from(self.stand(way).position).as_vec3() + 0.6 * Vec3::Y
+    }
+}
+
+/// One of the flakes that fly from here. They burst out, sink slowly and get smaller at the end.
+/// `part` is how much of its flight is over.
+pub fn flake(from: Vec3, index: usize, part: f32) -> Figure {
+    let other = (index as f32 * 0.618_034).fract();
+    let around = TAU * index as f32 / FLAKES as f32 + other;
+    let out = 0.3 + (0.45 + 0.35 * other) * (1.0 - (1.0 - part).powi(3));
+    let up = 0.15 + (0.9 + 0.5 * other) * part - 1.5 * part * part;
+    let at = from + Vec3::new(around.cos() * out, up, around.sin() * out);
+    let size = (0.09 + 0.07 * other) * ((1.0 - part) / 0.3).min(1.0);
+    Figure::flake(at, size, around + 3.0 * part)
 }
 
 /// From 0 to 1, slowly at both ends.
@@ -243,7 +283,7 @@ mod tests {
     fn animal(walk: Walk, started: Instant, received: Instant) -> Animal {
         Animal {
             id: 1,
-            shorn: false,
+            regrown: None,
             walk,
             started,
             received,
@@ -316,5 +356,33 @@ mod tests {
         assert_eq!(animals.stands(now).count(), 1);
         animals.drop_column(Column::new(0, 0));
         assert_eq!(animals.stands(now).count(), 0);
+    }
+
+    #[test]
+    fn flakes_fly_when_an_animal_is_shorn_and_its_wool_comes_back() {
+        let start = Instant::now();
+        let at = |seconds: f32| start + Duration::from_secs_f32(seconds);
+        let standing = |time: f32, regrown| Animal {
+            regrown,
+            ..animal(
+                Walk::standing(place(5, 7, 5), Facing::East),
+                at(0.0),
+                at(time),
+            )
+        };
+        let mut animals = Animals::new(SPEED);
+        // One that was shorn before the player came.
+        assert!(!animals.update(standing(0.0, Some(at(60.0)))));
+        assert_eq!(animals.figures(at(0.1)).count(), 1);
+        assert!(!animals.update(standing(1.0, None)));
+        assert_eq!(animals.regrows(1, at(1.0)), None);
+
+        assert!(animals.update(standing(2.0, Some(at(62.0)))));
+        assert_eq!(animals.figures(at(2.1)).count(), 1 + FLAKES);
+        assert_eq!(animals.figures(at(4.0)).count(), 1);
+        assert_eq!(animals.regrows(1, at(12.0)), Some(Duration::from_secs(50)));
+        assert_eq!(animals.with_wool(1, at(12.0)), None);
+        // Other news of it is not another shearing.
+        assert!(!animals.update(standing(5.0, Some(at(62.0)))));
     }
 }

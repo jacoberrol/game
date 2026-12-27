@@ -1,26 +1,23 @@
-//! The animals of herds: sheep, with their wool or shorn. Made from the same tubes and balls as
+//! The animals of herds, which are sheep, and the wool that flies when they are shorn. Made from the same tubes and balls as
 //! people, and moved by the same bones. All sizes are in blocks, for one that stands at 0 and looks
 //! along negative z.
 
 use std::f32::consts::TAU;
 
 use game_core::catalog::Color;
-use glam::{Affine3A, IVec3, Quat, Vec3};
+use glam::{Affine3A, Quat, Vec3};
 
 use crate::body::{
     Builder, Corner, Paint, Pattern, Ring, Weights, between, mirror, only, step, tube,
 };
-use crate::mesh::hash;
 use crate::pose::{BONES, Bone, Bones, joint};
 
 const WOOL: Color = Color([0xf3, 0xe9, 0xd3]);
-/// The body without wool.
-const SKIN: Color = Color([0xec, 0xc3, 0xa6]);
 const FACE: Color = Color([0x4a, 0x3d, 0x40]);
 const HOOF: Color = Color([0x2b, 0x25, 0x29]);
 
 /// How tall one is, with its ears.
-pub const HEIGHT: f32 = 1.1;
+pub const HEIGHT: f32 = 1.15;
 /// The middle of the head.
 pub const HEAD: Vec3 = Vec3::new(0.0, 0.87, -0.68);
 /// How far it reaches from the middle at most, also with its head down.
@@ -33,12 +30,6 @@ const NAPE: Vec3 = Vec3::new(0.0, 0.92, -0.57);
 const LEGS: [[f32; 2]; 2] = [[0.125, -0.25], [0.125, 0.27]];
 const SHOULDER: f32 = 0.60;
 const KNEE: f32 = 0.27;
-
-/// Which shape an animal has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Animal {
-    pub shorn: bool,
-}
 
 /// How one animal of a herd holds itself.
 #[derive(Clone, Copy, Debug)]
@@ -105,16 +96,30 @@ fn leg(end: usize, side: f32) -> [Bone; 2] {
 }
 
 /// The triangles of an animal. `detail` is 1 up close and less far away.
-pub fn mesh(animal: Animal, detail: f32) -> (Vec<Corner>, Vec<u16>) {
+pub fn mesh(detail: f32) -> (Vec<Corner>, Vec<u16>) {
     let mut builder = Builder::new(detail);
     add_head(&mut builder);
-    add_cap(&mut builder);
-    add_legs(&mut builder, animal);
-    if animal.shorn {
-        add_skin(&mut builder);
-    } else {
-        add_wool(&mut builder);
-    }
+    add_legs(&mut builder);
+    add_wool(&mut builder);
+    builder.finish()
+}
+
+/// The triangles of a flake of wool, about one block large.
+pub fn flake(detail: f32) -> (Vec<Corner>, Vec<u16>) {
+    let mut builder = Builder::new(detail);
+    let flake = [
+        [0.0, 0.0, -0.25, 0.30, 0.22, 0.22],
+        [0.0, 0.0, 0.0, 0.38, 0.26, 0.26],
+        [0.0, 0.0, 0.25, 0.28, 0.20, 0.20],
+    ];
+    add_fleece(
+        &mut builder,
+        Pattern::Plain,
+        [14, 16],
+        (&flake, [0.15, 0.15]),
+        (7, 0.24),
+        |_| only(Bone::Hips),
+    );
     builder.finish()
 }
 
@@ -143,9 +148,9 @@ fn add_head(builder: &mut Builder) {
     builder.tube([20, 22], &face, head, (&skull, [0.034, 0.060], 0.90));
     for side in [-1.0, 1.0] {
         let ear = [
-            [0.075, 0.945, -0.625, 0.018, 0.026, 0.026],
-            [0.155, 0.955, -0.610, 0.022, 0.050, 0.046],
-            [0.245, 0.905, -0.595, 0.015, 0.032, 0.030],
+            [0.090, 0.930, -0.640, 0.018, 0.028, 0.028],
+            [0.210, 0.935, -0.640, 0.024, 0.054, 0.050],
+            [0.310, 0.875, -0.630, 0.016, 0.034, 0.032],
         ];
         builder.tube(
             [12, 12],
@@ -156,18 +161,8 @@ fn add_head(builder: &mut Builder) {
     }
 }
 
-/// The wool between the ears, which stays when the animal is shorn.
-fn add_cap(builder: &mut Builder) {
-    let cap = [
-        [0.0, 0.965, -0.700, 0.040, 0.030, 0.040],
-        [0.0, 0.980, -0.630, 0.066, 0.050, 0.060],
-        [0.0, 0.965, -0.560, 0.058, 0.045, 0.060],
-    ];
-    add_fleece(builder, [24, 32], &cap, [0.03, 0.03], head);
-}
-
-fn add_legs(builder: &mut Builder, animal: Animal) {
-    let [face, hoof, skin] = [FACE, HOOF, SKIN].map(|color| Paint::new(color, Pattern::Plain));
+fn add_legs(builder: &mut Builder) {
+    let [face, hoof] = [FACE, HOOF].map(|color| Paint::new(color, Pattern::Plain));
     for (end, [x, z]) in LEGS.into_iter().enumerate() {
         for side in [-1.0, 1.0] {
             let [upper, lower] = leg(end, side);
@@ -190,93 +185,67 @@ fn add_legs(builder: &mut Builder, animal: Animal) {
                 |_| only(lower),
                 (&foot, [0.010, 0.008], 0.8),
             );
-            if animal.shorn {
-                let [behind, wide] = [0.02 * end as f32, 0.012 * end as f32];
-                let thigh = [
-                    [x, 0.360, z, 0.045, 0.050, 0.050],
-                    [x, 0.470, z + behind, 0.052, 0.066 + wide, 0.066 + wide],
-                    [
-                        x * 0.75,
-                        0.620,
-                        z + behind,
-                        0.056,
-                        0.095 + wide,
-                        0.095 + wide,
-                    ],
-                ];
-                let bends = |at: Vec3| between(upper, Bone::Hips, step(0.48, 0.66, at.y));
-                builder.tube([14, 16], &skin, bends, (&thigh, [0.012, 0.05], 1.0));
-            }
         }
     }
 }
 
-fn add_skin(builder: &mut Builder) {
-    let skin = Paint::new(SKIN, Pattern::Shorn);
+fn add_wool(builder: &mut Builder) {
     let body = [
-        [0.0, 0.700, -0.360, 0.105, 0.120, 0.130],
-        [0.0, 0.680, -0.220, 0.160, 0.150, 0.190],
-        [0.0, 0.670, 0.000, 0.185, 0.148, 0.195],
-        [0.0, 0.680, 0.220, 0.172, 0.155, 0.170],
-        [0.0, 0.700, 0.360, 0.110, 0.115, 0.120],
+        [0.0, 0.690, -0.330, 0.220, 0.205, 0.205],
+        [0.0, 0.670, -0.190, 0.295, 0.265, 0.270],
+        [0.0, 0.665, 0.030, 0.325, 0.290, 0.290],
+        [0.0, 0.670, 0.250, 0.305, 0.280, 0.270],
+        [0.0, 0.685, 0.390, 0.225, 0.210, 0.210],
     ];
-    let body = tube(&body, [0.06, 0.06], 0.95);
-    builder.surface([30, 26], &skin, neck, |along, turn| {
-        let (place, around) = body(along, turn);
-        (place, Vec3::new(around, place.z, 0.0))
-    });
-    let plain = Paint::new(SKIN, Pattern::Plain);
-    let throat = [
-        [0.0, 0.700, -0.300, 0.085, 0.110, 0.100],
-        [0.0, 0.800, -0.450, 0.070, 0.085, 0.080],
-        [0.0, 0.905, -0.585, 0.066, 0.072, 0.068],
+    add_fleece(
+        builder,
+        Pattern::Wool,
+        [96, 110],
+        (&body, [0.12, 0.12]),
+        (38, 0.160),
+        neck,
+    );
+    // From the shoulders over the neck to the forehead, in one piece. The face looks out of it.
+    let head = [
+        [0.0, 0.770, -0.330, 0.150, 0.150, 0.150],
+        [0.0, 0.845, -0.440, 0.105, 0.110, 0.110],
+        [0.0, 0.925, -0.540, 0.100, 0.085, 0.090],
+        [0.0, 0.985, -0.625, 0.098, 0.065, 0.085],
+        [0.0, 0.995, -0.705, 0.055, 0.035, 0.050],
     ];
-    builder.tube([18, 18], &plain, neck, (&throat, [0.02, 0.03], 1.0));
+    add_fleece(
+        builder,
+        Pattern::Wool,
+        [56, 60],
+        (&head, [0.05, 0.045]),
+        (15, 0.115),
+        neck,
+    );
     let tail = [
-        [0.0, 0.560, 0.455, 0.018, 0.018, 0.018],
-        [0.0, 0.650, 0.450, 0.024, 0.024, 0.024],
-        [0.0, 0.750, 0.390, 0.028, 0.028, 0.028],
+        [0.0, 0.580, 0.555, 0.045, 0.045, 0.045],
+        [0.0, 0.660, 0.550, 0.068, 0.065, 0.065],
+        [0.0, 0.750, 0.500, 0.060, 0.060, 0.060],
     ];
-    builder.tube(
-        [10, 10],
-        &plain,
+    add_fleece(
+        builder,
+        Pattern::Wool,
+        [18, 20],
+        (&tail, [0.04, 0.04]),
+        (6, 0.07),
         |_| only(Bone::Hips),
-        (&tail, [0.015; 2], 1.0),
     );
 }
 
-fn add_wool(builder: &mut Builder) {
-    let body = [
-        [0.0, 0.670, -0.340, 0.215, 0.215, 0.215],
-        [0.0, 0.645, -0.200, 0.290, 0.265, 0.270],
-        [0.0, 0.630, 0.030, 0.320, 0.285, 0.285],
-        [0.0, 0.640, 0.260, 0.300, 0.280, 0.270],
-        [0.0, 0.655, 0.400, 0.220, 0.220, 0.215],
-    ];
-    add_fleece(builder, [64, 72], &body, [0.09, 0.09], neck);
-    let throat = [
-        [0.0, 0.720, -0.340, 0.170, 0.170, 0.170],
-        [0.0, 0.800, -0.450, 0.145, 0.145, 0.145],
-        [0.0, 0.880, -0.550, 0.120, 0.115, 0.120],
-    ];
-    add_fleece(builder, [32, 44], &throat, [0.03, 0.06], neck);
-    let tail = [
-        [0.0, 0.560, 0.530, 0.035, 0.035, 0.035],
-        [0.0, 0.640, 0.525, 0.052, 0.050, 0.050],
-        [0.0, 0.730, 0.480, 0.050, 0.050, 0.050],
-    ];
-    add_fleece(builder, [18, 20], &tail, [0.03, 0.03], |_| only(Bone::Hips));
-}
-
-/// A tube with the bumps of thick wool.
+/// A tube covered with `count` balls of thick wool that are `ball` large.
 fn add_fleece(
     builder: &mut Builder,
+    pattern: Pattern,
     size: [u16; 2],
-    rings: &[Ring],
-    ends: [f32; 2],
+    (rings, ends): (&[Ring], [f32; 2]),
+    (count, ball): (u16, f32),
     weights: impl Fn(Vec3) -> Weights,
 ) {
-    let wool = Paint::new(WOOL, Pattern::Wool);
+    let wool = Paint::new(WOOL, pattern);
     let middle = |along: f32| {
         let at = along * (rings.len() - 1) as f32;
         let index = (at as usize).min(rings.len() - 2);
@@ -286,25 +255,18 @@ fn add_fleece(
     // Curls are drawn along the tube, whichever way it goes.
     let way = (middle(1.0) - middle(0.0)).normalize();
     let tube = tube(rings, ends, 1.0);
+    // In a spiral, which spreads them evenly.
+    let balls = (0..count).map(|index| {
+        let along = (f32::from(index) + 0.5) / f32::from(count);
+        tube(along, (f32::from(index) * 0.618_034).fract() - 0.5).0
+    });
+    let balls: Vec<_> = balls.collect();
     builder.surface(size, &wool, weights, |along, turn| {
         let (place, around) = tube(along, turn);
         let out = (place - middle(along)).normalize_or(Vec3::Y);
-        (
-            place + out * tuft(place) * 0.060,
-            Vec3::new(around, place.dot(way), 0.0),
-        )
+        let away = balls.iter().map(|middle| place.distance_squared(*middle));
+        let nearest = away.fold(f32::INFINITY, f32::min) / (ball * ball);
+        let height = 0.8 * ball * (1.0 - nearest).max(0.0).sqrt();
+        (place + out * height, Vec3::new(around, place.dot(way), 0.0))
     });
-}
-
-/// How far the wool stands out at a place, from 0 to 1.
-fn tuft(place: Vec3) -> f32 {
-    const SIZE: f32 = 0.19;
-    let at = place / SIZE;
-    let cell = at.floor().as_ivec3();
-    let away = (0..27).map(|index| {
-        let cell = cell + IVec3::new(index % 3, index / 3 % 3, index / 9) - 1;
-        let within = Vec3::new(hash(cell, 1), hash(cell, 2), hash(cell, 3)) * 0.7 + 0.15;
-        at.distance_squared(cell.as_vec3() + within)
-    });
-    1.0 - away.fold(1.0, f32::min)
 }

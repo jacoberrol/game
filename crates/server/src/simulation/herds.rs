@@ -214,7 +214,11 @@ impl Simulation {
                 .contains(&column)
                 .then(|| game_proto::Animal {
                     id,
-                    shorn: self.herds.shorn.contains_key(&(plot, number)),
+                    regrows: self.herds.shorn.get(&(plot, number)).map_or(0, |due| {
+                        let left = due.saturating_sub(self.steps).max(1) * 1000
+                            / u64::from(TICKS_PER_SECOND);
+                        u32::try_from(left).unwrap_or(u32::MAX)
+                    }),
                     places: animal.walk.places().iter().copied().map(position).collect(),
                     facing: animal.walk.facing() as u32,
                     elapsed: u32::try_from(elapsed).unwrap_or(u32::MAX),
@@ -484,7 +488,7 @@ mod tests {
                 let places: Vec<_> = animal.walk.places().iter().copied().map(position).collect();
                 assert_eq!(known.places, places);
                 assert_eq!(known.facing, animal.walk.facing() as u32);
-                assert!(!known.shorn);
+                assert_eq!(known.regrows, 0);
                 walks.insert(places);
                 for place in animal.walk.places() {
                     assert_eq!(place.plot(), plot);
@@ -525,12 +529,12 @@ mod tests {
         assert_eq!(due, game.simulation.steps + REGROW);
         catch_up(&mut game, &mut [&mut ann, &mut ben]);
         for client in [&ann, &ben] {
-            assert!(client.animals[&id].shorn);
+            assert!((1..=20 * 60 * 1000).contains(&client.animals[&id].regrows));
             assert_eq!(
                 client
                     .animals
                     .values()
-                    .filter(|animal| animal.shorn)
+                    .filter(|animal| animal.regrows > 0)
                     .count(),
                 1
             );
@@ -549,7 +553,8 @@ mod tests {
         game.simulation.step();
         game.simulation.step();
         ann.read();
-        assert!(!ann.animals[&id].shorn && ann.animals[&(id + 1)].shorn);
+        assert_eq!(ann.animals[&id].regrows, 0);
+        assert!(ann.animals[&(id + 1)].regrows > 0);
         assert_eq!(shear(&mut game, &mut ann, plot, 2), Some(40));
     }
 
@@ -725,7 +730,7 @@ mod tests {
         assert_eq!(game.simulation.herds.shorn[&(plot, 4)], due);
         let (mut ann, _) = join_at_herd(&mut game, "Ann");
         assert_eq!(game.carried(&ann), [("fiber".to_owned(), 4)]);
-        assert!(ann.animals[&(first_id(&game, plot) + 4)].shorn);
+        assert!(ann.animals[&(first_id(&game, plot) + 4)].regrows > 0);
         // While an animal waits, time is saved also if nothing else happens.
         ann.read();
         let start = game.simulation.steps;
