@@ -70,6 +70,11 @@ depth = 3
 spawn_distance = 64
 kinds = [
     { block = "ore_deposit", count = 12 },
-    { block = "fiber_deposit", count = 12 },
     { block = "coal_deposit", count = 12 },
 ]
+
+# Meadows with a herd of animals, as large as a plot. The first is near spawn, and the others are far
+# apart and keep as far from it as deposits. Forests keep away from them. herds.toml has
+# everything else about them.
+[herds]
+count = 12

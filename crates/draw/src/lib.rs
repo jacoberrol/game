@@ -2,6 +2,7 @@
 //! look, and nothing about the network, inventories or pages. What is listed here is all that it
 //! offers.
 
+mod animal;
 mod body;
 mod branches;
 mod camera;
@@ -24,6 +25,7 @@ mod shaders;
 mod slopes;
 mod terrain;
 
+pub use animal::Bearing;
 pub use camera::Camera;
 pub use figure::Figure;
 pub use highlight::Highlight;

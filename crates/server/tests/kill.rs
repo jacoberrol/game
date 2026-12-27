@@ -67,6 +67,7 @@ fn save_until_killed() {
                 },
             )],
             cut_trees: vec![(BlockPos::new(96, 0, 96).unwrap(), Some(count.into()))],
+            shorn_animals: vec![((PlotPos::new(1, 1).unwrap(), 0), Some(count.into()))],
             steps: Some(count.into()),
         });
         saver.wait().unwrap();
@@ -105,6 +106,8 @@ fn saved_count(path: &Path) -> u16 {
     let trees = "SELECT due, (SELECT steps FROM world) FROM cut_trees";
     let trees = file.query_row(trees, [], |row| Ok((row.get(0)?, row.get(1)?)));
     assert_eq!(trees.unwrap(), (counts[0], counts[0]));
+    let shorn = file.query_row("SELECT due FROM shorn_animals", [], |row| row.get(0));
+    assert_eq!(shorn, Ok(counts[0]));
     counts[0]
 }
 

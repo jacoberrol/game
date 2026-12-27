@@ -13,9 +13,9 @@ use game_core::position::{BlockPos, PlotPos};
 use game_proto::input::Action;
 use game_proto::server_message::Message;
 use game_proto::{
-    ChangedBlock, ChunkColumn, ColumnPosition, Craft, Input, MAX_CHANGED_BLOCKS, MAX_ESTATES,
-    MoveItems, Place, Positions, Refusal, ServerMessage, StorageClosed, StorageContents, TurnDoor,
-    Vector,
+    Animal, ChangedBlock, ChunkColumn, ColumnPosition, Craft, Input, MAX_CHANGED_BLOCKS,
+    MAX_ESTATES, MoveItems, Place, Positions, Refusal, ServerMessage, StorageClosed,
+    StorageContents, TurnDoor, Vector,
 };
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
@@ -71,6 +71,8 @@ pub struct Client {
     /// The columns as they came, and all blocks in them that changed later.
     pub land: HashMap<(i32, i32), ChunkColumn>,
     pub changed: HashMap<BlockPos, u16>,
+    /// By ID.
+    pub animals: HashMap<u32, Animal>,
     /// By item number.
     pub inventory: HashMap<u32, u32>,
     /// The storage that is open, and what is in it.
@@ -119,6 +121,7 @@ impl Game {
                 && simulation.unsaved_storages.iter().next().is_none()
                 && simulation.unsaved_estates.iter().next().is_none()
                 && simulation.unsaved_trees.iter().next().is_none()
+                && simulation.herds.unsaved.iter().next().is_none()
         });
     }
 
@@ -171,6 +174,7 @@ impl Game {
             dropped: Vec::new(),
             land: HashMap::new(),
             changed: HashMap::new(),
+            animals: HashMap::new(),
             inventory,
             storage: None,
             lost_storages: 0,
@@ -198,6 +202,15 @@ impl Game {
             // Lets the generator threads work.
             thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+impl Game {
+    /// From now on, no animal of the land that is here walks, and everyone knows where they are.
+    pub fn keep_animals_still(&mut self, clients: &mut [&mut Client]) {
+        self.simulation.herds.keep_still();
+        self.simulation.step();
+        clients.iter_mut().for_each(|client| client.read());
     }
 }
 
@@ -243,6 +256,8 @@ impl Client {
                         self.dropped.push((x, z));
                         self.land.remove(&(x, z));
                         self.changed.retain(|pos, _| column_of(*pos) != (x, z));
+                        self.animals
+                            .retain(|_, animal| column_of(feet(animal)) != (x, z));
                     }
                 }
                 Message::ChangedBlocks(changed) => {
@@ -251,6 +266,13 @@ impl Client {
                         let pos = block_pos(position.unwrap()).unwrap();
                         assert!(self.columns.contains(&column_of(pos)));
                         self.changed.insert(pos, block as u16);
+                    }
+                }
+                Message::Animals(message) => {
+                    assert!(!message.animals.is_empty());
+                    for animal in message.animals {
+                        assert!(self.columns.contains(&column_of(feet(&animal))));
+                        self.animals.insert(animal.id, animal);
                     }
                 }
                 Message::Inventory(inventory) => self.inventory = inventory.items,
@@ -289,6 +311,11 @@ impl Client {
     pub fn sees(&self, other: &Self) -> bool {
         self.positions.others.iter().any(|seen| seen.id == other.id)
     }
+}
+
+/// Where an animal stays after its walk.
+pub fn feet(animal: &Animal) -> BlockPos {
+    block_pos(animal.places[animal.places.len() - 1]).unwrap()
 }
 
 pub fn column_of(pos: BlockPos) -> (i32, i32) {

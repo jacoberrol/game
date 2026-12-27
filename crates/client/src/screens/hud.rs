@@ -2,7 +2,7 @@
 //! and the bar of items.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -42,6 +42,8 @@ pub struct Hud {
     pub chosen: usize,
     /// From 0 to 1, while something is dug.
     pub progress: Option<f32>,
+    /// What the player can do with what is looked at, under the mark.
+    pub hint: Option<String>,
     /// Short messages over the bar.
     pub notes: Vec<Note>,
 }
@@ -122,7 +124,19 @@ impl Hud {
             places: slots(bar, icons, catalog, inventory),
             chosen: bar.chosen(),
             progress,
+            hint: None,
             notes: notices.shown(now).filter_map(note).collect(),
+        }
+    }
+}
+
+/// Tells a player who looks at an animal that it can be shorn, or in how long.
+pub fn shear_hint(regrows: Option<Duration>) -> String {
+    match regrows {
+        None => "Shear".to_owned(),
+        Some(left) => {
+            let minutes = left.as_secs().div_ceil(60).max(1);
+            format!("Wool is back in {minutes} min")
         }
     }
 }
@@ -160,6 +174,13 @@ pub fn slots(
 
 pub fn draw(painter: &Painter, screen: Rect, hud: &Hud) {
     draw_mark(painter, screen.center(), hud.progress);
+    if let Some(hint) = &hud.hint {
+        let text = painter.layout_no_wrap(hint.clone(), FontId::proportional(17.0), INK);
+        let top = screen.center() + vec2(0.0, 34.0);
+        let place = Align2::CENTER_TOP.anchor_size(top, text.size());
+        paper(painter, place.expand2(vec2(10.0, 4.0)), 9.0, PAPER, 1.8, 81);
+        painter.galley(place.min, text, INK);
+    }
     draw_bar(painter, screen, hud);
 }
 
@@ -413,6 +434,16 @@ pub fn paper(painter: &Painter, rect: Rect, radius: f32, fill: Color32, line: f3
 mod tests {
     use super::*;
     use crate::game::bar::PLACES;
+
+    #[test]
+    fn a_shorn_animal_says_when_its_wool_is_back() {
+        let back = |seconds| shear_hint(Some(Duration::from_secs(seconds)));
+        assert_eq!(shear_hint(None), "Shear");
+        assert_eq!(back(1200), "Wool is back in 20 min");
+        assert_eq!(back(61), "Wool is back in 2 min");
+        // The news that it is back can take a moment.
+        assert_eq!(back(0), "Wool is back in 1 min");
+    }
 
     #[test]
     fn messages_wrap_where_the_window_is_too_narrow() {

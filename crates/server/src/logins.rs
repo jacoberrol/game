@@ -326,14 +326,14 @@ mod tests {
 
     use super::*;
 
-    const VERSION_7: &str = include_str!("../tests/worlds/version-7.sql");
+    const VERSION_8: &str = include_str!("../tests/worlds/version-8.sql");
 
     /// Has the players Ann, without an account, and Ben, with the token `TOKENOFBEN`.
     fn world() -> (TempDir, PathBuf) {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
         let file = Connection::open(&path).unwrap();
-        file.execute_batch(VERSION_7).unwrap();
+        file.execute_batch(VERSION_8).unwrap();
         (folder, path)
     }
 
@@ -475,8 +475,8 @@ mod tests {
         let folder = TempDir::new().unwrap();
         let path = folder.path().join("world.db");
         assert!(Logins::open(&path).is_err() && !path.exists());
-        for version in [6, 8] {
-            let sql = format!("{VERSION_7}; PRAGMA user_version = {version};");
+        for version in [7, 9] {
+            let sql = format!("{VERSION_8}; PRAGMA user_version = {version};");
             let path = folder.path().join(version.to_string());
             (Connection::open(&path).unwrap())
                 .execute_batch(&sql)

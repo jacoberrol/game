@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::block::{BlockState, Facing};
 use crate::catalog::{AIR, Block, Catalog, Dig, Item, ItemNumbers};
+use crate::herds::{self, Stand};
 use crate::movement::{self, Input, Space, Spaces};
 use crate::position::BlockPos;
 
@@ -146,19 +147,20 @@ impl BlockRules {
         pitch: f64,
         block_at: impl Fn(BlockPos) -> Option<u16>,
     ) -> Option<Target> {
+        self.find_target_along(eye, direction(yaw, pitch), block_at)
+    }
+
+    /// `direction` is one block long.
+    fn find_target_along(
+        &self,
+        eye: [f64; 3],
+        direction: [f64; 3],
+        block_at: impl Fn(BlockPos) -> Option<u16>,
+    ) -> Option<Target> {
         // Far outside the world, block positions could overflow. This refuses NaN too.
         if !eye.iter().all(|value| value.abs() < 1e6) {
             return None;
         }
-        let look = Input {
-            yaw,
-            pitch,
-            ..Input::default()
-        }
-        .limited();
-        let (sin, cos) = look.yaw.sin_cos();
-        let (up, level) = look.pitch.sin_cos();
-        let direction = [sin * level, up, -cos * level];
 
         let mut place = eye.map(|value| value.floor() as i32);
         let mut side = None;
@@ -210,6 +212,39 @@ impl BlockRules {
             hit[axis] = -next;
             side = Some(hit);
         }
+    }
+
+    /// How far away a player sees an animal in the look direction, if it is within reach and no
+    /// block is in front of it. It counts as larger by `margin` on all sides. Any values are safe.
+    pub fn sees_animal(
+        &self,
+        eye: [f64; 3],
+        yaw: f64,
+        pitch: f64,
+        animal: &Stand,
+        margin: f64,
+        block_at: impl Fn(BlockPos) -> Option<u16>,
+    ) -> Option<f64> {
+        let direction = direction(yaw, pitch);
+        let (away, nearest) = animal.meets(eye, direction, margin)?;
+        if away > self.settings.reach {
+            return None;
+        }
+        // The animal itself must be in sight, because the margin can reach past a block.
+        let to = [0, 1, 2].map(|axis| nearest[axis] - eye[axis]);
+        let distance = to.iter().map(|part| part * part).sum::<f64>().sqrt();
+        if distance < 1e-6 {
+            return Some(away);
+        }
+        let direction = to.map(|part| part / distance);
+        let is_hidden = self
+            .find_target_along(eye, direction, block_at)
+            .is_some_and(|target| {
+                let low = [target.block.x(), target.block.y(), target.block.z()].map(f64::from);
+                let high = low.map(|low| low + 1.0);
+                herds::meets(eye, direction, low, high).is_some_and(|block| block < distance - 1e-6)
+            });
+        (!is_hidden).then_some(away)
     }
 
     /// Whether a player can place a block: in an empty place within reach, next to another block,
@@ -320,6 +355,19 @@ impl BlockRules {
         let value = BlockState { open, ..door }.value();
         Some(parts.into_iter().map(|part| (part, value)).collect())
     }
+}
+
+/// One block along a look direction, whose angles are those of [`Input`].
+fn direction(yaw: f64, pitch: f64) -> [f64; 3] {
+    let look = Input {
+        yaw,
+        pitch,
+        ..Input::default()
+    }
+    .limited();
+    let (sin, cos) = look.yaw.sin_cos();
+    let (up, level) = look.pitch.sin_cos();
+    [sin * level, up, -cos * level]
 }
 
 /// The block a player looks at.

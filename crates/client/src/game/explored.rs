@@ -1,12 +1,13 @@
 //! The land that the player has explored, how it looked, and the file that remembers it for the next game.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use game_core::position::PlotPos;
 use game_core::{PLOT_SIZE, WORLD_SIZE};
 use glam::{IVec2, Vec2};
 
@@ -56,8 +57,12 @@ struct Known {
     looks: Vec<Look>,
     /// By plot.
     deposits: BTreeMap<[i32; 2], Deposits>,
+    /// The plots of the herds found so far.
+    herds: BTreeSet<PlotPos>,
     /// Where new players start, once it is known.
     start: Option<Vec2>,
+    /// The identity of the world. `None` in a file from before worlds had one.
+    world: Option<u64>,
 }
 
 impl Known {
@@ -66,7 +71,9 @@ impl Known {
             cells: vec![0; BYTES],
             looks: vec![UNSEEN; BYTES * 8],
             deposits: BTreeMap::new(),
+            herds: BTreeSet::new(),
             start: None,
+            world: None,
         }
     }
 
@@ -81,6 +88,12 @@ impl Known {
         let explored = (0..self.looks.len()).filter(|index| self.has(*index));
         bytes.extend(explored.flat_map(|index| self.looks[index]));
         let mut text = String::new();
+        if let Some(world) = self.world {
+            let _ = writeln!(text, "world {world}");
+        }
+        for plot in &self.herds {
+            let _ = writeln!(text, "herd {} {}", plot.x(), plot.z());
+        }
         if let Some(at) = self.start {
             let _ = writeln!(text, "start {} {}", at.x, at.y);
         }
@@ -113,6 +126,21 @@ impl Known {
         for line in text.lines() {
             let mut words = line.split(' ');
             let id = match words.next()? {
+                "world" => {
+                    known.world = Some(words.next()?.parse().ok()?);
+                    if words.next().is_some() {
+                        return None;
+                    }
+                    continue;
+                }
+                "herd" => {
+                    let mut number = || words.next()?.parse().ok();
+                    known.herds.insert(PlotPos::new(number()?, number()?)?);
+                    if words.next().is_some() {
+                        return None;
+                    }
+                    continue;
+                }
                 "start" => None,
                 "deposit" => Some(words.next()?.to_owned()),
                 _ => return None,
@@ -132,6 +160,10 @@ impl Known {
         }
         Some(known)
     }
+}
+
+fn middle_of(plot: PlotPos) -> Vec2 {
+    (Vec2::new(plot.x() as f32, plot.z() as f32) + 0.5) * PLOT_SIZE as f32
 }
 
 fn read_file(path: &Path) -> io::Result<Vec<u8>> {
@@ -180,17 +212,42 @@ impl Explored {
         self.land.deposits.values().flatten()
     }
 
-    /// Where new players start, if the player has been there.
+    /// The middle of the plot of each herd found so far.
+    pub fn herds(&self) -> impl Iterator<Item = Vec2> {
+        self.land.herds.iter().copied().map(middle_of)
+    }
+
+    /// Remembers the herds whose middle is explored. The others can be found later.
+    pub fn meet(&mut self, herds: impl IntoIterator<Item = PlotPos>) {
+        for plot in herds {
+            if self.has_place(middle_of(plot).as_ivec2()) && self.land.herds.insert(plot) {
+                self.changed.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    /// Where new players start, once the player has been in the world.
     pub fn start(&self) -> Option<Vec2> {
         self.land.start
     }
 
-    /// The player enters the world here. Only new players enter it exactly in the middle of a block.
-    pub fn enter(&mut self, here: Vec2) {
-        if here.fract_gl() == Vec2::splat(0.5) && self.land.start != Some(here) {
-            self.land.start = Some(here);
+    /// The player enters the world with this identity, where new players start here. Returns whether
+    /// everything is forgotten, because it was about another world.
+    pub fn enter(&mut self, world: u64, start: Vec2) -> bool {
+        let known = &self.land;
+        let is_other = match known.world {
+            Some(known) => known != world,
+            None => known.start.is_some_and(|known| known != start),
+        };
+        if is_other {
+            self.land = Known::nothing();
+            self.last = None;
+        }
+        if (self.land.world, self.land.start) != (Some(world), Some(start)) {
+            (self.land.world, self.land.start) = (Some(world), Some(start));
             self.changed.get_or_insert_with(Instant::now);
         }
+        is_other
     }
 
     /// Remembers how the explored cells of a plot look, row by row, and its deposits in explored land.
@@ -332,7 +389,7 @@ mod tests {
         let here = Vec2::new(500.5, 700.5);
         let plot = IVec2::new(15, 21);
         let mut explored = Explored::open(Some(path.clone()));
-        explored.enter(here);
+        assert!(!explored.enter(7, here));
         explored.explore(here, 100.0, Instant::now());
         // Black is a color too. The second cell was not seen, and the other plot is not explored.
         let mut looks = vec![Some([0, 0, 0]), None];
@@ -341,8 +398,9 @@ mod tests {
         explored.see(plot, &looks, std::slice::from_ref(&deposit));
         let hidden = ("ore_deposit".to_owned(), Vec2::new(1610.0, 1610.0));
         explored.see(IVec2::splat(50), &looks, &[hidden]);
-        // Someone who comes back is rarely in the middle of a block.
-        explored.enter(Vec2::new(800.31, 650.5));
+        // Only one of these is in explored land.
+        let herds = [(14, 20), (50, 50)].map(|(x, z)| PlotPos::new(x, z).unwrap());
+        explored.meet(herds);
         explored.save();
 
         let mut known = Explored::open(Some(path.clone()));
@@ -354,6 +412,7 @@ mod tests {
         assert_eq!(known.look(IVec2::splat(50 * IN_PLOT + 1)), None);
         assert_eq!(known.start(), Some(here));
         assert!(known.deposits().eq([&deposit]));
+        assert!(known.herds().eq([Vec2::new(464.0, 656.0)]));
 
         // The deposit is gone, and what was not seen this time keeps its look.
         known.see(plot, &[None; 64], &[]);
@@ -365,12 +424,50 @@ mod tests {
             "deposit coal 5 2048\n",
             "deposit coal NaN 5\n",
             "start 5\n",
+            "world -1\n",
+            "world 1 1\n",
+            "herd 64 1\n",
+            "herd 1\n",
+            "herd 1 1 1\n",
             "x 1 1\n",
             "\n",
         ] {
             std::fs::write(&path, [&bytes, more.as_bytes()].concat()).unwrap();
             let broken = Explored::open(Some(path.clone()));
             assert!(broken.land == Known::nothing(), "{more}");
+        }
+    }
+
+    #[test]
+    fn another_world_at_the_same_address_starts_with_nothing_explored() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let path = folder.path().join("map.txt");
+        let here = Vec2::new(500.5, 700.5);
+        let open = || Explored::open(Some(path.clone()));
+        let mut explored = open();
+        explored.enter(7, here);
+        explored.explore(here, 100.0, Instant::now());
+        explored.save();
+        // The same world, also if the server is another one.
+        let mut explored = open();
+        assert!(!explored.enter(7, here));
+        assert!(explored.has_place(here.as_ivec2()));
+
+        assert!(explored.enter(8, here));
+        assert!(!explored.has_place(here.as_ivec2()));
+        // What is near is explored again, although the player did not move.
+        explored.explore(here, 100.0, Instant::now());
+        assert!(explored.has_place(here.as_ivec2()));
+        explored.save();
+        assert_eq!(open().land.world, Some(8));
+
+        // A file from before worlds had an identity is about this one, unless its start differs.
+        for (start, is_other) in [(None, false), (Some(here), false), (Some(here + 1.0), true)] {
+            let mut explored = open();
+            (explored.land.world, explored.land.start) = (None, start);
+            assert_eq!(explored.enter(9, here), is_other);
+            assert_eq!(explored.has_place(here.as_ivec2()), !is_other);
+            assert_eq!(explored.start(), Some(here));
         }
     }
 

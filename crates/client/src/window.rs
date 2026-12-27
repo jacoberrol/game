@@ -19,9 +19,9 @@ use crate::control::Controls;
 use crate::control::keys::{KeyUse, use_of};
 use crate::game::bar::{self, Bar, BarFile};
 use crate::game::noise::Noise;
-use crate::game::session::{Hands, Session};
+use crate::game::session::{Hands, Session, Work};
 use crate::game::time_skip::TimeSkip;
-use crate::screens::hud::Hud;
+use crate::screens::hud::{self, Hud};
 use crate::screens::icons::Icons;
 use crate::screens::land::Sign;
 use crate::screens::map::{Map, TILES};
@@ -338,7 +338,7 @@ impl GameWindow {
         self.sign = Sign::default();
         if let Some(game) = self.session.game_mut() {
             self.map.start(&game.catalog, &game.numbers);
-            self.map.explored.enter(game.place().0.xz());
+            self.map.enter(game.identity, game.start.xz());
             let renderer = &mut self.canvas.egui_renderer;
             let icons = Icons::new(&self.canvas.gpu, &self.scene, renderer, &game.catalog);
             if let Some(old) = self.icons.replace(icons) {
@@ -475,6 +475,7 @@ impl GameWindow {
         let mut hud = None;
         self.scene.highlighted = None;
         let mut players = Vec::new();
+        let mut animals = Vec::new();
         let mut names = Vec::new();
         let mut daylight = Daylight::default();
         if let Some(game) = self.session.game_mut() {
@@ -493,21 +494,28 @@ impl GameWindow {
                 names.extend(Name::above(&player, name, &self.camera, &game.terrain));
                 players.push(player);
             }
+            animals.extend(game.animals(now));
             self.map.explore(self.camera.position.xz(), now);
+            self.map.explored.meet(game.herds());
             let others = players.iter().map(|player| player.head().xz()).collect();
             let (terrain, owners) = (&game.terrain, game.owners());
             (self.map).show(terrain, owners, self.camera.yaw, others, TILES);
             if let (false, Some(icons)) = (self.page.is_some(), &self.icons) {
                 let eye = self.camera.position.as_dvec3();
                 let (yaw, pitch) = (self.camera.yaw.into(), self.camera.pitch.into());
-                let target = game.target(eye, yaw, pitch).map(|target| target.block);
+                let target = match game.target_animal(eye, yaw, pitch) {
+                    Some(animal) => Some(Work::Shear(animal)),
+                    None => (game.target(eye, yaw, pitch)).map(|target| Work::Dig(target.block)),
+                };
                 // While walking, this can be ahead of what is dug for a moment.
                 let progress = digging
-                    .filter(|(block, _)| target == Some(*block))
+                    .filter(|(work, _)| target == Some(*work))
                     .map(|(_, part)| part);
-                self.scene.highlighted = target
-                    .map(|block| Highlight::new(&game.terrain, block, progress.unwrap_or(0.0)));
-                hud = Some(Hud::new(
+                if let Some(Work::Dig(block)) = target {
+                    let done = progress.unwrap_or(0.0);
+                    self.scene.highlighted = Some(Highlight::new(&game.terrain, block, done));
+                }
+                let mut shown = Hud::new(
                     &self.bar,
                     icons,
                     &game.catalog,
@@ -515,10 +523,16 @@ impl GameWindow {
                     progress,
                     &game.notices,
                     now,
-                ));
+                );
+                if let Some(Work::Shear(animal)) = target {
+                    shown.hint = Some(hud::shear_hint(game.animal_regrows(animal, now)));
+                }
+                hud = Some(shown);
             }
         }
 
+        let mut figures = players;
+        figures.append(&mut animals);
         let mut encoder = self
             .canvas
             .gpu
@@ -530,7 +544,7 @@ impl GameWindow {
             &frame.texture,
             &self.camera,
             &daylight,
-            &players,
+            &figures,
         );
         let platform_output = overlay::draw(
             &self.canvas.egui_input.egui_ctx().clone(),

@@ -76,7 +76,8 @@ end the game, close its window.
 The round map in the corner shows the land that you have explored, up to 100 blocks around where you
 have been. What is ahead of you is up, and N, E, S and W on its ring are the directions. The bright circles
 in the middle are you, and the blue ones are other players. Those on the edge are farther away. The
-letters in colored circles are deposits. M hides and shows the map. L makes it larger and gives you the
+letters in colored circles are deposits, and H is a herd: hold the left mouse button on an animal to shear it for
+fiber. M hides and shows the map. L makes it larger and gives you the
 mouse: click a plot to see whose it is, to claim it or to give it up. L again goes back.
 
 When you play alone, F starts and stops flying: space goes up, and Shift goes down. T goes on to the next

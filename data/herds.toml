@@ -1,0 +1,14 @@
+# Herds of animals that players shear. `count` in worldgen.toml says how many herds there are.
+# The client gets this file from the server.
+
+# How many animals each herd has.
+animals = 6
+# What one animal gives each time, how long that takes, and how long until its wool is back. Only
+# the time that the server runs counts.
+gives = { fiber = 4 }
+shear_seconds = 2.0
+regrow_minutes = 20
+# In blocks per second.
+walk_speed = 1.1
+# How long an animal stays in its place before it walks on.
+rest_seconds = { least = 4.0, most = 14.0 }

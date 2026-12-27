@@ -59,25 +59,26 @@ as wind and birds, mobile clients.
   the head turns, follows from the name too.
 - NPC traders will be made from the same parts, so they belong to the same world.
 
-## Resources, deposits and forests
+## Resources, deposits, forests and herds
 
 Players gather by hand anywhere. Machines work only where their resource is:
 
 | Resource | Where machines will work |
 |---|---|
-| Ore, coal, fiber | On a **deposit**: a marked rich spot of one resource that never runs out |
+| Ore, coal | On a **deposit**: a marked rich spot of one resource that never runs out |
+| Fiber | At a **herd** |
 | Wood | In a **forest** |
 | Stone | On any rock of one's own land, because stone is under every plot |
 
 Wood has no deposits, because it comes from trees that grow back, and stone has none either
-**(chosen by Jake)**. Herds of animals will replace the fiber deposits.
+**(chosen by Jake)**. Fiber comes from herds of animals and from single plants.
 
-Ore, coal and fiber are clustered by region, forests are spread, and each quarter of the world lacks
+Ore and coal are clustered by region, herds and forests are spread, and each quarter of the world lacks
 one of the four. So no single area has everything and players have reasons to trade. Only the forest
-near the start can also be in the quarter that has no others.
+and the herd near the start can also be in the quarter that has no others.
 
 These places matter because plain land will not be scarce. The world has 4,096 plots, and 20
-players with 30 plots each would use only 600. Start with 12 deposits of each kind and 30 forests,
+players with 30 plots each would use only 600. Start with 12 deposits of each kind, 12 herds and 30 forests,
 so good ones are worth competing for.
 
 ### Forests
@@ -106,6 +107,24 @@ so good ones are worth competing for.
 - This is the same on claimed land and at its border.
 - The time counts only while the server runs, as for machines, but also with nobody near.
 - The numbers are in `data/worldgen.toml`.
+
+### Herds
+
+- **One herd is 100 to 200 blocks from the start in every world,** and the others are spread over three
+  quarters of it.
+- A herd has 6 animals. They walk around and graze in a meadow, which is one plot without a deposit or a
+  forest. They never leave it, and everyone sees them in the same places.
+- **Players shear them by hand,** by holding the button for digging for 2 seconds. This gives 4 fiber. The
+  animal stands still meanwhile, flakes of wool fly, and it gives nothing more for 20 minutes. This time
+  counts only while the server runs, but also with nobody near.
+- An animal looks the same without its wool **(chosen by Jake)**. Whoever looks at one reads "Shear", or in how
+  many minutes its wool is back.
+- On claimed land, only those who may change the land can shear.
+- Nobody can hurt, move or lose an animal. They walk only where they fit, climb one block at most, and do not
+  go through walls. If someone builds where an animal is, it goes to the nearest free place of its plot,
+  on top of what is built if there is no other. So nobody can shut a herd out of its plot.
+- Players and animals walk through each other.
+- The numbers are in `data/herds.toml`, and how many herds there are is in `data/worldgen.toml`.
 
 ## Digging, placing and carrying
 
@@ -287,20 +306,22 @@ Adding an item or recipe should be a data change, as described in
   have been **(chosen by Jake)**. The rest is gray. The map reaches a little farther, 128 blocks.
 - The player is a bright icon of circles around each other with a soft pulse. Other players are quieter ones.
   Those beyond the map are at its edge, in their direction, as far as the server sends them: 9 plots.
-- Deposits in explored land have a mark with the first letter of their name and their color.
+- Deposits in explored land have a mark with the first letter of their name and their color. A herd has one
+  too, in the middle of its plot.
 - Land of the player and of others is colored, but only where it is explored.
 - L frees the mouse and makes the map larger, with the borders of the plots and a legend. A click on an
   explored plot shows whose it is, with a button to claim it or give it up. L, M or Escape goes back.
 - The wheel zooms the large map out in 3 steps, up to the **whole world**, and in again. The buttons beside
   the map do the same. Zoomed out, it is a square with north at the top. An arrow at the player shows
   where they look. L always starts near the player.
-- Zoomed out, the map shows explored land as the player saw it last, all deposits found there, and whose
-  land it is now. A flag marks the start. Only land near the player can be claimed or given up. For
+- Zoomed out, the map shows explored land as the player saw it last, all deposits and herds found there, and
+  whose land it is now. A flag always marks the start. Only land near the player can be claimed or given up. For
   other land, the map says whose it is.
 - Land that was explored before the game remembered its look has the color of sand, until the player comes
   there again.
 - M hides and shows the small map. Land is explored meanwhile. Each game starts with the map shown.
-- Explored land, its look and its deposits are remembered on the player's computer, for each server and name and for the own world.
+- Explored land, its look, its deposits and its herds are remembered on the player's computer, for each server
+  and name and for the own world. In a new world at the same address, the map starts empty.
 - The numbers are in `data/map.toml`.
 
 ### Upkeep

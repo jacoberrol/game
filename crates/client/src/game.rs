@@ -1,5 +1,6 @@
 //! What the client knows about the game. Draws nothing and knows no keys.
 
+pub mod animals;
 pub mod bar;
 pub mod explored;
 pub mod noise;

@@ -105,14 +105,16 @@ const FOREST_EDGE: f64 = 0.4;
 const FOREST_BAYS: u32 = 24;
 /// The longest forests are this many times as long as wide.
 const FOREST_STRETCH: f64 = 2.2;
-/// How far from spawn the first forest is, in blocks: its edge at least and its middle at most.
-const FIRST_FOREST: [u32; 2] = [100, 200];
-/// The first forest gets the first of these random places that is good, and the others the best.
-const FIRST_FOREST_TRIES: usize = 1000;
-const FOREST_TRIES: usize = 50;
+/// How far from spawn the first forest and the first herd are, in blocks: the edge at least and the
+/// middle at most.
+const FIRST: [u32; 2] = [100, 200];
+/// The first forest and herd get the first of these random places that is good, and the others the
+/// best.
+const FIRST_TRIES: usize = 1000;
+const TRIES: usize = 50;
 
-/// The world is split into this many quadrants, and each lacks a kind of resource: a deposit, or
-/// wood from forests.
+/// The world is split into this many quadrants, and each lacks a kind of resource: a deposit,
+/// wood from forests, or what the animals of herds give.
 const QUADRANTS: usize = 4;
 /// Width of a quadrant in plots.
 const QUADRANT_PLOTS: u32 = WORLD_SIZE / PLOT_SIZE / 2;
@@ -136,6 +138,7 @@ pub struct Settings<B = String> {
     forests: Forests,
     plants: Plants<B>,
     deposits: Deposits<B>,
+    herds: Herds,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -222,6 +225,12 @@ struct Deposits<B> {
 #[serde(deny_unknown_fields)]
 struct DepositKind<B> {
     block: B,
+    count: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Herds {
     count: u8,
 }
 
@@ -325,18 +334,19 @@ impl Settings {
             "deposit width must be from 1 to the plot size and depth at least 1",
         )?;
         check(
-            deposits.kinds.len() + 1 >= QUADRANTS,
-            "there must be at least 3 kinds of deposit besides forests, so each quadrant can lack \
-             a resource",
+            deposits.kinds.len() + 2 >= QUADRANTS,
+            "there must be at least 2 kinds of deposit besides herds and forests, so each quadrant \
+             can lack a resource",
         )?;
         // Leaves plenty of free plots in every quadrant, even with spawn next to it.
         check(
             (deposits.kinds.iter())
                 .map(|kind| u32::from(kind.count))
                 .sum::<u32>()
+                + u32::from(self.herds.count)
                 + forests.widths().map(|width| width.pow(2)).sum::<u32>()
                 <= 256,
-            "deposits and forests must take up at most 256 plots",
+            "deposits, herds and forests must take up at most 256 plots",
         )
     }
 }
@@ -397,6 +407,7 @@ impl<B> Settings<B> {
                     })
                     .collect::<Result<_, _>>()?,
             },
+            herds: self.herds.clone(),
         })
     }
 }
@@ -653,6 +664,7 @@ pub struct WorldGenerator {
     settings: Settings<u16>,
     spawn: BlockPos,
     deposits: Vec<Deposit>,
+    herds: Vec<PlotPos>,
     forests: Vec<Forest>,
 }
 
@@ -667,14 +679,16 @@ impl WorldGenerator {
         let spawn = find_spawn(seed, &settings);
         let mut quadrants = [0, 1, 2, 3];
         Random::new(seed, Purpose::Quadrants, [0; 4]).shuffle(&mut quadrants);
+        // The kinds of deposit lack at least the first two.
         let deposits = place_deposits(seed, &settings, spawn, quadrants);
-        // The kinds of deposit lack at least the first three.
-        let forests = place_forests(seed, &settings, spawn, &deposits, quadrants[3]);
+        let herds = place_herds(seed, &settings, spawn, &deposits, quadrants[2]);
+        let forests = place_forests(seed, &settings, spawn, &deposits, &herds, quadrants[3]);
         Ok(Self {
             seed,
             settings,
             spawn,
             deposits,
+            herds,
             forests,
         })
     }
@@ -686,6 +700,16 @@ impl WorldGenerator {
 
     pub fn deposits(&self) -> &[Deposit] {
         &self.deposits
+    }
+
+    /// The plot of each herd. No two are the same.
+    pub fn herds(&self) -> &[PlotPos] {
+        &self.herds
+    }
+
+    /// Height of the highest ground block at `x`, `z`, as it was generated.
+    pub fn ground(&self, x: u32, z: u32) -> u32 {
+        ground_height(self.seed, &self.settings, x, z)
     }
 
     pub fn forests(&self) -> &[Forest] {
@@ -1258,9 +1282,9 @@ fn find_spawn<B>(seed: u64, settings: &Settings<B>) -> BlockPos {
         .expect("settings keep the ground below the top of the world")
 }
 
-/// Places all deposits so that, with the forests, no quadrant has every resource.
+/// Places all deposits so that, with the herds and forests, no quadrant has every resource.
 ///
-/// Each kind skips one quadrant and forms one cluster in each of the others. With the forests,
+/// Each kind skips one quadrant and forms one cluster in each of the others. With herds and forests,
 /// there are at least as many kinds as quadrants, so every quadrant is skipped by some kind.
 fn place_deposits(
     seed: u64,
@@ -1335,6 +1359,79 @@ fn cluster(random: &mut Random, quadrant: u32, count: usize, free: &mut Free) ->
     picked
 }
 
+fn distance_squared(a: [u32; 2], b: [u32; 2]) -> u32 {
+    a[0].abs_diff(b[0]).pow(2) + a[1].abs_diff(b[1]).pow(2)
+}
+
+/// A random place in the square around spawn where the first forest and the first herd can be.
+fn near(spawn: [u32; 2], random: &mut Random) -> [u32; 2] {
+    spawn.map(|at| at - FIRST[1] + random.below(2 * FIRST[1] + 1))
+}
+
+/// Whether the middle of the first forest or herd is not too far from spawn.
+fn is_first(middle: [u32; 2], spawn: [u32; 2]) -> bool {
+    distance_squared(middle, spawn) <= FIRST[1].pow(2)
+}
+
+/// The one of these whose middle is farthest from all others.
+fn farthest<T>(
+    tries: impl Iterator<Item = T>,
+    others: &[T],
+    middle: impl Fn(&T) -> [u32; 2],
+) -> Option<T> {
+    tries.max_by_key(|one| {
+        let others = others.iter();
+        others
+            .map(|other| distance_squared(middle(other), middle(one)))
+            .min()
+    })
+}
+
+/// The column in the middle of a plot.
+fn middle_of(plot: &PlotPos) -> [u32; 2] {
+    [plot.x(), plot.z()].map(|at| at * PLOT_SIZE + PLOT_SIZE / 2)
+}
+
+/// Places the first herd near spawn, in any quadrant, and spreads the others over all quadrants but
+/// one, like forests.
+fn place_herds(
+    seed: u64,
+    settings: &Settings<u16>,
+    spawn: BlockPos,
+    deposits: &[Deposit],
+    skipped: u32,
+) -> Vec<PlotPos> {
+    let mut random = Random::new(seed, Purpose::Herds, [0; 4]);
+    let quadrants: Vec<_> = (0..QUADRANTS as u32).filter(|&q| q != skipped).collect();
+    let mut herds: Vec<PlotPos> = Vec::new();
+    for _ in 0..settings.herds.count {
+        let is_free = |plot: &PlotPos, from_spawn: u32| {
+            plot_distance_squared(*plot, spawn) >= from_spawn.pow(2)
+                && !herds.contains(plot)
+                && !deposits.iter().any(|deposit| deposit.plot == *plot)
+        };
+        let herd = if herds.is_empty() {
+            let spawn = [spawn.x(), spawn.z()];
+            let mut tries = (0..FIRST_TRIES).filter_map(|_| {
+                let [x, z] = near(spawn, &mut random).map(|at| (at / PLOT_SIZE) as i32);
+                PlotPos::new(x, z)
+            });
+            tries.find(|plot| is_first(middle_of(plot), spawn) && is_free(plot, FIRST[0]))
+        } else {
+            let tries = (0..TRIES).filter_map(|_| {
+                let quadrant = quadrants[random.below(quadrants.len() as u32) as usize];
+                let [x, z] = [quadrant % 2, quadrant / 2]
+                    .map(|start| (start * QUADRANT_PLOTS + random.below(QUADRANT_PLOTS)) as i32);
+                PlotPos::new(x, z)
+            });
+            let tries = tries.filter(|plot| is_free(plot, settings.deposits.spawn_distance.into()));
+            farthest(tries, &herds, middle_of)
+        };
+        herds.extend(herd);
+    }
+    herds
+}
+
 /// Places the first forest near spawn, in any quadrant, and spreads the others over all quadrants
 /// but one.
 fn place_forests(
@@ -1342,13 +1439,12 @@ fn place_forests(
     settings: &Settings<u16>,
     spawn: BlockPos,
     deposits: &[Deposit],
+    herds: &[PlotPos],
     skipped: u32,
 ) -> Vec<Forest> {
     let mut random = Random::new(seed, Purpose::Forests, [0; 4]);
     let quadrants: Vec<_> = (0..QUADRANTS as u32).filter(|&q| q != skipped).collect();
     let spawn = [spawn.x(), spawn.z()];
-    let distance_squared =
-        |a: [u32; 2], b: [u32; 2]| a[0].abs_diff(b[0]).pow(2) + a[1].abs_diff(b[1]).pow(2);
     let mut forests: Vec<Forest> = Vec::new();
     for plots in settings.forests.widths() {
         let is_free = |forest: &Forest, from_spawn: u32| {
@@ -1359,24 +1455,26 @@ fn place_forests(
                 let middle = [deposit.x, deposit.z].map(|at| at + deposit.width / 2);
                 forest.is_near(middle[0], middle[1], deposit.width)
             };
+            // Animals need open land.
+            let has_herd = |herd: &PlotPos| {
+                let [x, z] = middle_of(herd);
+                forest.is_near(x, z, PLOT_SIZE / 2)
+            };
             is_away(spawn, from_spawn)
                 && forests
                     .iter()
                     .all(|other| is_away(other.middle, other.reach()))
                 && !deposits.iter().any(hides)
+                && !herds.iter().any(has_herd)
         };
         let forest = if forests.is_empty() {
-            let [nearest, farthest] = FIRST_FOREST;
-            let mut tries = (0..FIRST_FOREST_TRIES).map(|_| {
-                let middle = spawn.map(|at| at - farthest + random.below(2 * farthest + 1));
+            let mut tries = (0..FIRST_TRIES).map(|_| {
+                let middle = near(spawn, &mut random);
                 Forest::new(seed, &mut random, middle, plots)
             });
-            tries.find(|forest| {
-                distance_squared(forest.middle, spawn) <= farthest.pow(2)
-                    && is_free(forest, nearest)
-            })
+            tries.find(|forest| is_first(forest.middle, spawn) && is_free(forest, FIRST[0]))
         } else {
-            let tries = (0..FOREST_TRIES).map(|_| {
+            let tries = (0..TRIES).map(|_| {
                 let quadrant = quadrants[random.below(quadrants.len() as u32) as usize];
                 let mut forest = Forest::new(seed, &mut random, [0; 2], plots);
                 // All of it is in the quadrant.
@@ -1386,14 +1484,9 @@ fn place_forests(
                     .map(|start| start * width + reach + random.below(width - 2 * reach));
                 forest
             });
-            // The one farthest from all others.
-            (tries.filter(|forest| is_free(forest, settings.deposits.spawn_distance.into())))
-                .max_by_key(|forest| {
-                    let others = forests.iter();
-                    others
-                        .map(|other| distance_squared(other.middle, forest.middle))
-                        .min()
-                })
+            let tries =
+                tries.filter(|forest| is_free(forest, settings.deposits.spawn_distance.into()));
+            farthest(tries, &forests, Forest::middle)
         };
         forests.extend(forest);
     }
@@ -1422,6 +1515,7 @@ enum Purpose {
     OldTree,
     Forests,
     Quadrants,
+    Herds,
 }
 
 /// Random numbers that depend only on the seed, purpose and place.

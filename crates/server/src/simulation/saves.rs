@@ -52,10 +52,12 @@ impl Simulation {
             cut_trees: (self.unsaved_trees.start_writing())
                 .map(|&tree| (tree, self.cut_trees.get(&tree).copied()))
                 .collect(),
+            shorn_animals: self.herds.start_writing(),
             steps: None,
         };
         // On its own, the time matters only to what waits for it.
-        let is_due = !self.cut_trees.is_empty() && self.steps >= self.next_time_save;
+        let waits = !self.cut_trees.is_empty() || self.herds.is_any_shorn();
+        let is_due = waits && self.steps >= self.next_time_save;
         if is_due || !changes.is_empty() {
             changes.steps = Some(self.steps);
             self.next_time_save = self.steps + STEPS_PER_TIME_SAVE;
@@ -70,6 +72,7 @@ impl Simulation {
         self.unsaved_storages.finish_writing(written);
         self.unsaved_estates.finish_writing(written);
         self.unsaved_trees.finish_writing(written);
+        self.herds.unsaved.finish_writing(written);
     }
 
     pub(super) fn remember(&mut self, name: String, state: PlayerState) {

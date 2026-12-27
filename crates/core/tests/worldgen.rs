@@ -10,7 +10,7 @@ use game_core::worldgen::{Forest, MissingNumber, Settings, SettingsError, WorldG
 
 const WORLDGEN: &str = include_str!("../../../data/worldgen.toml");
 
-const DEPOSITS: [&str; 3] = ["ore_deposit", "fiber_deposit", "coal_deposit"];
+const DEPOSITS: [&str; 2] = ["ore_deposit", "coal_deposit"];
 
 fn catalog() -> Catalog {
     Catalog::parse(&ITEMS).unwrap()
@@ -114,7 +114,8 @@ fn fixed_seed_gives_the_expected_world() {
     let generator = generator(42);
     let deposits = generator.deposits().iter().map(|deposit| deposit.plot());
     let forests = generator.forests().iter().flat_map(plots_of);
-    let resource_chunks = (deposits.chain(forests))
+    let herds = generator.herds().iter().copied();
+    let resource_chunks = (deposits.chain(herds).chain(forests))
         .map(|plot| ChunkPos::new(plot.x() as i32, 1, plot.z() as i32).unwrap());
     // FNV-1a over the compact form of all chunks.
     let checksum = sample_chunks()
@@ -124,7 +125,7 @@ fn fixed_seed_gives_the_expected_world() {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    assert_eq!(checksum, 7_366_702_935_468_584_266);
+    assert_eq!(checksum, 1_765_948_055_606_865_670);
 }
 
 #[test]
@@ -395,6 +396,25 @@ fn no_quarter_of_the_world_is_rich_in_every_resource() {
                 }
             }
         }
+        for (i, plot) in generator.herds().iter().enumerate() {
+            assert!(plots.insert(*plot), "seed {seed}: a herd at a deposit");
+            let quadrant = plot.x() / 32 + plot.z() / 32 * 2;
+            // The one near spawn can be anywhere.
+            if i > 0 {
+                *counts.entry(("herd", quadrant)).or_default() += 1;
+            }
+            let [x, z] = [plot.x(), plot.z()].map(|plot| plot * 32);
+            let columns = (0..32 * 32).map(|i| (x + i % 32, z + i / 32));
+            let in_forest = columns.filter(|&(x, z)| {
+                let mut forests = generator.forests().iter();
+                forests.any(|forest| forest.covers(x, z))
+            });
+            let in_forest = in_forest.count();
+            assert!(
+                in_forest < 100,
+                "seed {seed}: {in_forest} blocks in a forest"
+            );
+        }
         for (i, forest) in generator.forests().iter().enumerate() {
             let ([x, z], reach) = (forest.middle(), forest.reach());
             let quadrant = x / 1024 + z / 1024 * 2;
@@ -415,13 +435,16 @@ fn no_quarter_of_the_world_is_rich_in_every_resource() {
             }
         }
         let count = |id, quadrant| counts.get(&(id, quadrant)).copied().unwrap_or(0);
-        let resources = || DEPOSITS.into_iter().chain(["forest"]);
+        let resources = || DEPOSITS.into_iter().chain(["herd", "forest"]);
+        assert_eq!(generator.herds().len(), 12, "seed {seed}");
         for id in DEPOSITS {
             let total: u32 = (0..4).map(|quadrant| count(id, quadrant)).sum();
             assert_eq!(total, 12, "seed {seed}: {id}");
         }
-        let empty = (0..4).filter(|&quadrant| count("forest", quadrant) == 0);
-        assert_eq!(empty.count(), 1, "seed {seed}: quarters without a forest");
+        for id in ["herd", "forest"] {
+            let empty = (0..4).filter(|&quadrant| count(id, quadrant) == 0);
+            assert_eq!(empty.count(), 1, "seed {seed}: quarters without a {id}");
+        }
         for quadrant in 0..4 {
             assert!(
                 resources().any(|id| count(id, quadrant) == 0),
@@ -487,6 +510,30 @@ fn a_forest_is_near_spawn_and_others_are_never_far() {
         );
         let large = sizes.iter().filter(|&&size| size > 6.5).count();
         assert!((3..=8).contains(&large), "seed {seed}: {sizes:?}");
+    }
+}
+
+#[test]
+fn a_herd_is_near_spawn_and_the_others_are_spread() {
+    for seed in 0..100 {
+        let generator = generator(seed);
+        let spawn = [generator.spawn().x(), generator.spawn().z()];
+        let distance = |[x, z]: [u32; 2], [other_x, other_z]: [u32; 2]| {
+            f64::from(x.abs_diff(other_x)).hypot(f64::from(z.abs_diff(other_z)))
+        };
+        let herds = generator.herds().iter();
+        let herds: Vec<_> = (herds.map(|plot| [plot.x() * 32 + 16, plot.z() * 32 + 16])).collect();
+        let mut from_spawn: Vec<_> = herds.iter().map(|&herd| distance(herd, spawn)).collect();
+        from_spawn.sort_by(f64::total_cmp);
+        let near = from_spawn
+            .iter()
+            .filter(|away| (100.0..=200.0).contains(*away));
+        assert!(near.count() >= 1, "seed {seed}: {from_spawn:?}");
+        for (i, &herd) in herds.iter().enumerate() {
+            let mut others = herds[..i].iter();
+            let apart = others.all(|&other| distance(herd, other) > 200.0);
+            assert!(apart, "seed {seed}: two herds at {herd:?}");
+        }
     }
 }
 
