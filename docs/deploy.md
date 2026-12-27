@@ -89,6 +89,10 @@ and say so.
 2. The output says where the world of the interrupted version is kept. Usually nobody played in it.
 3. Deploy again.
 
+If only the deploy was killed, before it started the new version, the game stays stopped, and `undo`
+says that there is nothing to undo. Nothing was changed. The game starts again with the next deploy, a
+restart of the machine, or `ssh game sudo systemctl start game game-backup.timer`.
+
 ## Backups
 
 The server makes one every hour and before each deploy, and checks each one. It keeps the newest
@@ -108,7 +112,9 @@ A restore replaces the whole world for everyone. The world from before moves to
 stops in the middle of a restore, the game does not start again until you repeat the restore.
 
 Backups and restores refuse to start if less than 100 MB would be left for the game to save. A deploy
-needs space for five copies of the world on top of that, so that going back always works.
+needs space for five copies of the world on top of that. Going back then needs no more, even if the
+disk is full by then. But the game may not start or save on a full disk: delete old worlds in
+`/var/lib/game/replaced`, and it starts by itself.
 
 **Backups are only on the server itself.** If its disk is lost, so are they. A copy in S3 comes
 later and needs a bucket from Jake's `jacoberrol/infrastructure` repository. Until then, copy one

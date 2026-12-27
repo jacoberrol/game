@@ -229,6 +229,24 @@ fn sending_nothing_again_and_again_gives_no_new_time_in_the_air() {
     }
 }
 
+#[test]
+fn a_long_silent_fall_takes_no_wait_from_the_next_jump() {
+    let mut field = Field::new(FLAT);
+    field.start.position[1] += 5.0;
+    field.start.on_ground = false;
+    field.restart(MAX_ALLOWANCE);
+    field.come_to_rest(STAND, 0);
+    // Each step on the ground makes up for one of the wait.
+    (0..MAX_BEHIND).for_each(|_| _ = field.step(STAND, 1));
+
+    let jumping = field.step(HOP, 1);
+    assert!(!jumping.on_ground);
+    for _ in 0..MAX_BEHIND {
+        assert_eq!(field.step(STAND, 0), jumping);
+    }
+    assert_ne!(field.step(STAND, 0), jumping);
+}
+
 /// There, the body still counts as on the ground, where a step makes up for a wait.
 #[test]
 fn an_input_at_an_edge_gives_no_new_time() {
