@@ -472,7 +472,7 @@ mod tests {
             (rules.sees_animal(eye, input.yaw, input.pitch, &stand, 0.0, block_at)).is_some()
         };
         let open = sides.iter().find(|side| is_open(side));
-        let (position, input) = open.unwrap_or(&sides[0]).clone();
+        let (position, input) = *open.unwrap_or(&sides[0]);
         stand_at(game, client, position);
         input
     }
