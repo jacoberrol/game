@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use common::{Player, frame};
+use common::{Player, frame, hello};
 use game_proto::server_message::Message as Received;
 use game_proto::{Hello, PROTOCOL_VERSION, Ping, Pong, Welcome, client_message};
 use rusqlite::{Connection, TransactionBehavior};
@@ -207,6 +207,18 @@ async fn connections_that_never_join_keep_nobody_out() {
     let world = &folder.path().join("world.db");
     let log = File::create(folder.path().join("log")).unwrap();
     let server = start(world, &log);
+
+    // A refused login loses its place to others while it waits for the answer.
+    let mut refused = server.connect().await;
+    let began = Instant::now();
+    refused.send(hello(PROTOCOL_VERSION, "Ann")).await;
+    let mut idles = JoinSet::new();
+    for _ in 0..150 {
+        idles.spawn(idle(server.address.clone()));
+    }
+    assert!(refused.is_cut_off().await);
+    assert!(began.elapsed() < Duration::from_secs(1));
+    drop(idles);
 
     // A login that waits for the disk goes on, although so many newer connections come.
     let code = &new_code(world, &[]);

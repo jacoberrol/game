@@ -24,10 +24,15 @@ fi
 # Covers Cargo's own warnings too, which clippy's "-D warnings" does not.
 export CARGO_BUILD_WARNINGS=deny
 
-names=() pids=()
+names=() pids=() failed=0
 # Every check names the part it is in. The parts take about as long.
 start() {
   local name=$2
+  # Otherwise it would run in no part of CI, and nobody would notice.
+  case $1 in
+    programs | rest | "$part") ;;
+    *) echo "FAIL  $name: there is no part named $1" && failed=1 && return ;;
+  esac
   if [ "$part" != all ] && [ "$part" != "$1" ]; then return; fi
   shift 2
   (
@@ -76,7 +81,6 @@ if wait "$!"; then
   start programs test-others cargo test --workspace --locked --test '[!b]*'
 fi
 
-failed=0
 for i in "${!names[@]}"; do
   if wait "${pids[$i]}"; then
     echo "ok    ${names[$i]} $(cat "$logs/${names[$i]}.time")"

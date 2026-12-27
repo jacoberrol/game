@@ -68,6 +68,11 @@ impl Player {
         }
     }
 
+    /// Waits for what comes next, and returns whether the connection ended without a reason.
+    pub async fn is_cut_off(&mut self) -> bool {
+        matches!(self.0.next().await, None | Some(Err(_)))
+    }
+
     /// Like [`receive_any`](Self::receive_any), but skips what the server sends on its own.
     pub async fn receive(&mut self) -> Result<Received, (u16, String)> {
         loop {
