@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use game_core::block::Facing;
-use game_core::herds::{MAX_ANIMALS, Meadow, Settings, Walk};
+use game_core::herds::{MAX_ANIMALS, Meadow, Settings, Stand, Walk};
 use game_core::movement::{Space, Spaces};
 use game_core::position::{BlockPos, PlotPos};
 use game_core::random::Random;
@@ -290,6 +290,17 @@ impl Simulation {
         }
     }
 
+    /// Whether a player may see an animal here. `look` is the yaw and the pitch.
+    fn sees_animal(&self, eye: [f64; 3], [yaw, pitch]: [f64; 2], animal: &Stand) -> bool {
+        // Without a margin first, as the client does, because the place of the animal that is nearest
+        // to a look with one can be hidden although the look meets the animal.
+        [0.0, MARGIN].into_iter().any(|margin| {
+            let block_at = |pos| self.world.block(pos);
+            let sees = (self.rules).sees_animal(eye, yaw, pitch, animal, margin, block_at);
+            sees.is_some()
+        })
+    }
+
     /// Shears for one step. `last` is what the player's last input did.
     pub(super) fn shear(&mut self, index: usize, id: u32, last: Option<Digging>) {
         let Some((plot, number)) = self.find_animal(id) else {
@@ -300,18 +311,11 @@ impl Simulation {
         let herd = &self.herds.animals[&plot];
         let animal = &herd.animals[number as usize];
         let way = animal.way(&self.herds.settings, now);
-        let sees = self.rules.sees_animal(
-            self.movement.eye(player.body.position),
-            player.look.yaw,
-            player.look.pitch,
-            &animal.walk.at(way),
-            MARGIN,
-            |pos| self.world.block(pos),
-        );
+        let eye = self.movement.eye(player.body.position);
+        let look = [player.look.yaw, player.look.pitch];
+        let sees = self.sees_animal(eye, look, &animal.walk.at(way));
         let place = animal.walk.end();
-        if sees.is_none()
-            || self.herds.shorn.contains_key(&(plot, number))
-            || !self.may_change(index, place)
+        if !sees || self.herds.shorn.contains_key(&(plot, number)) || !self.may_change(index, place)
         {
             return;
         }
@@ -699,15 +703,62 @@ mod tests {
         let eye = [0, 1, 2].map(|axis| from[axis] + eye[axis]);
         let sees = |game: &Game| {
             let west = -std::f64::consts::FRAC_PI_2;
-            let block_at = |pos| game.simulation.world.block(pos);
-            let rules = &game.simulation.rules;
-            (rules.sees_animal(eye, west, 0.0, &into_wall, MARGIN, block_at)).is_some()
+            game.simulation.sees_animal(eye, [west, 0.0], &into_wall)
         };
         assert!(!sees(&game));
         for (y, z) in (0..4).flat_map(|y| (-3..4).map(move |z| (y, z))) {
             (game.simulation.world).set_block(beside(place, 2, y, z), AIR);
         }
         assert!(sees(&game));
+    }
+
+    #[test]
+    fn whoever_sees_an_animal_in_the_client_can_shear_it() {
+        let mut game = Game::start();
+        let (_, plot) = join_at_herd(&mut game, "Ann");
+        let stone = game.number("stone");
+        let middle = beside(ground_of(plot), 16, 99, 16);
+        let mut random = Random::from_text("sight");
+        // First at the edge of a ledge 2 blocks high, and then among random blocks.
+        for scene in 0..100 {
+            let columns = (-6..=6).flat_map(|x| (-6..=6).map(move |z| (x, z)));
+            for (x, z) in columns {
+                let height = match scene {
+                    0 if x <= 0 => 2,
+                    0 => 0,
+                    _ if (x, z) == (0, 0) => 0,
+                    _ => random.pick(&[0, 0, 0, 1, 2, 3]),
+                };
+                for y in -1..4 {
+                    let block = if y < height { stone } else { AIR };
+                    (game.simulation.world).set_block(beside(middle, x, y, z), block);
+                }
+            }
+            let place = beside(middle, 0, if scene == 0 { 2 } else { 0 }, 0);
+            let mut seen = 0;
+            for _ in 0..2000 {
+                let animal = Walk::standing(place, random.pick(&Facing::ALL)).at(0.0);
+                let mut near = |at: f64, reach: f32| at + f64::from(random.between(-reach, reach));
+                let [x, y, z] = animal.position;
+                let eye = [near(x, 4.0), near(y + 0.5, 2.0), near(z, 4.0)];
+                let to = [near(x, 1.0), near(y + 0.5, 0.6), near(z, 1.0)];
+                let [east, up, south] = [0, 1, 2].map(|axis| to[axis] - eye[axis]);
+                let look = [east.atan2(-south), up.atan2(east.hypot(south))];
+                let simulation = &game.simulation;
+                let block_at = |pos| simulation.world.block(pos);
+                let rules = &simulation.rules;
+                let client = rules.sees_animal(eye, look[0], look[1], &animal, 0.0, block_at);
+                if client.is_some() {
+                    seen += 1;
+                    let server = simulation.sees_animal(eye, look, &animal);
+                    assert!(
+                        server,
+                        "scene {scene}: from {eye:?} along {look:?} {animal:?}"
+                    );
+                }
+            }
+            assert!(scene > 0 || seen > 100, "{seen}");
+        }
     }
 
     #[test]
