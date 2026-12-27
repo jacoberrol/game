@@ -1046,9 +1046,7 @@ mod tests {
 
         // Changes that wait are forgotten together with their column.
         let mut away = slow;
-        while away.messages.len() < OUTBOUND_QUEUE {
-            game.simulation.step();
-        }
+        game.fill_queue(&away, None);
         game.simulation.change_block(ground, stone);
         let start = game.player(&away).body.position;
         game.player(&away).body.position[0] += 20.0 * 32.0;
@@ -1077,9 +1075,7 @@ mod tests {
             let ground = beside(chest, 1, 0, 0);
             let stone = game.number("rock");
             game.player(&client).open_storage = Some(chest);
-            while client.messages.len() < OUTBOUND_QUEUE {
-                game.simulation.step();
-            }
+            game.fill_queue(&client, None);
 
             let (mut waited, mut longest) = (0, 0);
             for step in 0..400 {

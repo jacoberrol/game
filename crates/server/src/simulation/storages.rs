@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     use crate::simulation::position;
     use crate::simulation::tests::game::*;
-    use crate::{Config, OUTBOUND_QUEUE, WorldFile, built_in_items};
+    use crate::{Config, WorldFile, built_in_items};
 
     #[test]
     fn items_move_both_ways_and_everyone_who_looks_sees_it() {
@@ -466,10 +466,7 @@ mod tests {
         for client in [&mut slow, &mut fast] {
             game.run(client, open(chest));
         }
-        while slow.messages.len() < OUTBOUND_QUEUE {
-            game.simulation.step();
-            fast.read();
-        }
+        game.fill_queue(&slow, Some(&mut fast));
 
         game.run(&mut fast, put(chest, wood, 1));
         game.run(&mut fast, put(chest, wood, 2));
@@ -483,10 +480,7 @@ mod tests {
         assert!(!game.player(&slow).lacks_changes());
 
         // The same when it is closed.
-        while slow.messages.len() < OUTBOUND_QUEUE {
-            game.simulation.step();
-            fast.read();
-        }
+        game.fill_queue(&slow, Some(&mut fast));
         game.simulation.change_block(chest, AIR);
         game.simulation.step();
         game.player(&slow).changed.clear();

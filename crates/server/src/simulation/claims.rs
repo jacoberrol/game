@@ -98,7 +98,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::OUTBOUND_QUEUE;
     use crate::simulation::STEPS_PER_POSITIONS;
     use crate::simulation::player::PlayerRequest;
     use crate::simulation::tests::game::*;
@@ -523,9 +522,7 @@ mod tests {
     fn whoever_joins_knows_all_plots_before_the_first_positions() {
         let mut game = Game::start();
         let slow = game.join("slow");
-        while slow.messages.len() < OUTBOUND_QUEUE {
-            game.simulation.step();
-        }
+        game.fill_queue(&slow, None);
         for number in 0..100 {
             give_land(
                 &mut game,
