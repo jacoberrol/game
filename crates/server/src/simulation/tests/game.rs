@@ -23,7 +23,8 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 
 use crate::simulation::player::Player;
 use crate::simulation::{
-    Accepted, Join, PlayerRequest, Simulation, block_pos, building, columns_in_view, position,
+    Accepted, Join, PlayerRequest, STEPS_PER_POSITIONS, Simulation, block_pos, building,
+    columns_in_view, position,
 };
 use crate::stock::Stock;
 use crate::world::ColumnPos;
@@ -112,6 +113,22 @@ impl Game {
             self.simulation.step();
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Runs steps until the queue of someone who reads nothing is full of positions. Animals stop
+    /// walking, because news of them can wait for more room than is left, and positions behind it.
+    pub fn fill_queue(&mut self, slow: &Client, mut other: Option<&mut Client>) {
+        self.simulation.herds.keep_still();
+        for _ in 0..3 * OUTBOUND_QUEUE as u64 * STEPS_PER_POSITIONS {
+            if slow.messages.len() == OUTBOUND_QUEUE {
+                return;
+            }
+            self.simulation.step();
+            if let Some(other) = &mut other {
+                other.read();
+            }
+        }
+        panic!("the queue never filled up");
     }
 
     pub fn wait_until_saved(&mut self) {
