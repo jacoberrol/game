@@ -601,6 +601,8 @@ cargo play --server <url>                          # join from then on
 - For the graphics card, this light is kept in cubes of 16 blocks, and only for cubes that some
   light reaches. Pages with room for 1024 cubes, 12 MB each, are added when needed and never
   copied. After 8 pages, further cubes stay dark.
+- Shade by day has one flat color. So that lumps of ore stay round where no sun arrives, such as in
+  caves, their paint has a dark, a middle and a light tone there (`lump` in `scene.wgsl`).
 - Outlines are the back of the same triangles, moved outwards a little. They get thinner and
   more see-through further away. The shader fades every pattern before it is finer than a
   pixel, or it would flicker.
